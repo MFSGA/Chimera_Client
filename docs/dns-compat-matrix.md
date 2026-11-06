@@ -41,11 +41,21 @@
 |---|---|---|---|---|
 | `dns.resolver-profiles` | **S01 已新增编译期输入与严格服务器列表校验**，但尚无实际查询执行；可选，不配置时旧行为不变 | implemented (parse/compile only)，执行尚未接线 | 后续 S02/S03 实现实际 resolver/egress；目前只声明 profile 不会改变 DNS 查询 | 指南 §6、§17；`config/def.rs`、`app/dns/policy.rs`、`dns_policy_s01_tests.rs` |
 | `dns.policy-rules` | **S01 已实现 QNAME+QTYPE 有序编译/纯匹配及加载校验**；运行时对非空规则显式拒绝启动（执行器尚未实现），不能宣称 DNS 出口已生效 | implemented (parse/compile only)，runtime gated | S02/S03 完成 DNS query planning/egress 后再开放运行，不静默忽略 `on-failure: fail` | 指南 §6、§17；`app/dns/policy.rs`、`resolver/mod.rs`、`dns_policy_s01_tests.rs` |
-| `fake-ip-filter-mode: rule/whitelist` | 未见实现（未在本轮测试 Mihomo 输入） | C（条件成立） | 不将 Mihomo 原字段偷偷映射成新行为；未来确需支持则另立决策 | 指南 §2.2、§2.4 |
+| `fake-ip-filter-mode: whitelist` | **本地迭代分支已实现** Mihomo IPv4 Fake-IP 白名单语义：仅匹配的域名使用 Fake-IP，其他域名会使用真实 DNS；模式名称大小写不敏感。完整高级域名匹配及 Fake-IPv6 未实机验证 | A（有意 opt-in） | 严格隐私配置仍推荐 `blacklist` + 空过滤列表；`whitelist` 会让未列出的代理域名使用真实解析 | 本地 `ref-mihomo` 63bd52e `component/fakeip/skipper.go`、`constant/dns.go`；新增 FakeDns/resolver/配置测试 |
+| `fake-ip-filter-mode: rule` | 尚未实现，解析时明确拒绝。`fake-ip-filter` 中的 `rule-set:`、`geosite:`、Mihomo 规则表达式也显式拒绝，防止字面匹配导致隐私意外降级 | C（条件成立） | 不允许静默映射到 blacklist / whitelist；需要先完成有序规则及 RuleSet/GeoSite 运行语义 | `config/def.rs`、`app/dns/config.rs`、`dns_legacy_golden_tests.rs` |
 | `proxy-server-nameserver-policy`、`direct-nameserver-follow-policy` | 未见声明/执行 | C（条件成立） | 老配置未支持时必须给未来明确错误/警告，而不是以为生效 | 指南 §2.2 |
 | `cache-algorithm`、`prefer-h3`、`fallback-lazy-query` | 未见原生承诺；不能因此把现存缓存和 fallback 功能标为缺失 | C（条件成立） | 保留实际已有缓存；不要求照搬 Mihomo 的调参名称 | 指南 §2.2 |
 
 **尚未审定的事实**：Mihomo 端具体字段和行为尚未在固定 `ref-mihomo` 对照运行；本矩阵的 Mihomo 语义仅引用上传的 v2.0 设计稿所列候选，**不是经 Mihomo 运行验证的兼容认证**。`#RULES`、跨 Host/Gateway、多网卡真实 DNS 出口、IPv6 Fake-IP 仍需要专门实验，不能以配置解析成功代替运行时验证。
+
+## 2026-11-06 macOS DNS 配置拒绝与节点引导失效关闭（L2 待审）
+
+- 基线：隔离分支 `codex/macos-tun-fakeip-dns-privacy`，开发前 HEAD `78b1d0cda8d231ece2748db44bbdade7c8de0128`；本地 `master=redacted-client-snapshot-1539`，`origin/master=redacted-client-snapshot-0957`；固定只读 Mihomo gitlink `63bd52ec794b7051569b76ede2f6cdbf4c091fda`。同一项目另一隔离分支已有 `2c7fd3469989` 的类似字段拒绝提交；本轮不重置、不 cherry-pick、不改该分支。
+- 参考：固定 Mihomo `config/config.go::RawDNS`、`RawTun`、`parseDNS` 和 `docs/config.yaml`。Mihomo 的节点 DNS 和 fallback 选择语义不能以 Chimera YAML 反序列化成功替代；不支持的敏感选项应当报错。这里只建立 fail-closed 边界，**未实现对应运行时字段语义**。
+- 本轮在 YAML merge 后、反序列化前拒绝 12 项未实现的隐私相关输入：`tun.dns-mode`、`tun.auto-detect-interface`、`tun.include-interface`、`tun.exclude-interface`、`tun.stack`、`tun.route-address`、`dns.proxy-server-nameserver-policy`、`dns.direct-nameserver-follow-policy`、`dns.fake-ip-ttl`、`dns.use-system-hosts`、`dns.fallback-lazy-query`、`dns.fallback-filter.geosite`。保留不相关 vendor 字段兼容；诊断只输出字段名，不输出 DNS policy 值。以上 12 项仍为 unsupported，绝非 implemented。
+- 内部解析器 `EnhancedResolver::new` 的 `proxy_server_nameserver=Some(vec![])` 原先会降级为默认解析器；现在直接拒绝，防止在配置转换之外（内部配置或未来热重载路径）悄然回退。没有配置（`None`）仍保留旧行为。普通 YAML 的空列表在配置转换层已提前拒绝。定向负例先证明旧实现错误地接受 `Some(empty)`，修复后通过。
+- 仍存在的风险：`default-nameserver` 可能为系统/物理出口 DNS，当前系统 service-scoped DNS ownership 与物理 NIC 隔离尚未验证；macOS 真实网络与 TUN 抓包、跨平台测试及 L2 独立 Reviewer/维护者批准均未完成。没有修改系统 DNS、TUN、路由、权限、子模块或远端 Git。
+- 下一步最小切片：隔离构建并测试 `proxy-server-nameserver-policy` 节点域名路由（含 policy 未命中、多个上游及失败时不泄漏到主 DNS），对照固定 Mihomo `parseNameServerPolicy`，测试实际请求的 DNS 客户端选择，再从拒绝列表移除；随后补真实 macOS 授权测试环境的 NIC/TUN DNS 出口抓包。
 
 ## 3. 变更管理与 S01 准入
 
@@ -101,6 +111,42 @@ S01 准入必须满足：金标准用例在目标 HEAD 实际运行；未知新�
 - PR #107 在 2026-11-08 06:20:34 PST 已合并为 `master` `redacted-client-snapshot-1279`。该提交与原 PR HEAD `redacted-client-snapshot-0925` 的 Git tree 相同，虽提交历史 SHA 不同，但七项 DNS 变更的最终源码已进入远端 `master`。
 - 此 TTL 切片原本地提交 `7b9b2bb4649fa14836e21e4528756dadf7ef5510` 保留；已在独立分支 `codex/dns-fake-ip-ttl-post-merge-20261108` 上以新 `master` 为直接父提交单独签名移植（最终 SHA 以该分支 HEAD 为准），不重放 PR #107 已合并的七项提交。
 - 此后续提交与 PR #107 是不同审查对象，不能继承后者的 GitHub Verified、CI、Reviewer 或维护者决定；必须独立核验最终 SHA、运行相关测试并获得 L2 审查/批准。未授权修改本机 DNS、路由、TUN 或进行物理 NIC/utun 抓包。
+
+## 2026-11-09：最新 v0.29.1 主线上的独立 DNS 安全候选批次 1（L2 待审）
+
+- 基线：`origin/master` `redacted-client-snapshot-1645`；固定只读 `ref-mihomo` `63bd52ec794b7051569b76ede2f6cdbf4c091fda`。本地 `master` 有未提交修改且与远端分叉，因此仅在隔离集成分支 `codex/dns-master-batch1-20261109` 提交，不改写或移动 `master`。
+- 第一项：独立移植 `staged_cache_keeps_legacy_symlink_replacement_semantics`，验证 Provider 原子缓存覆盖符号链接路径而不修改其目标文件（源分支 `8cdec18`）；只移植兼容性回归，不复制不相关历史文档。
+- 第二项：内部配置将 `dns.proxy-server-nameserver` 设为显式空列表时，验证阶段直接 `InvalidConfig`，未配置 `None` 则维持旧行为。源分支 `54b80b2` 的独立 P0 修复已适配最新主线；否定测试 `explicit_empty_proxy_node_bootstrap_fails_internal_reload` 先失败（0/1），再实施修复。
+- macOS 本地验证：Rust 1.99.0（由于项目锁定的 1.99.1 安装不完整，需补跑锁定工具链），TUN+Ring、无默认 feature 核心库 834 通过、0 失败、11 忽略；`dns_config_tests` 20/20；严格 all-target Clippy（`-D warnings`）、Cargo fmt 和 Git diff 检查通过。端口占用日志是 DNS listener 失败路径的预期注入。
+- 局限：未进行 macOS 物理 NIC/utun 抓包、Mihomo 二进制互操作、独立 L2 Reviewer 或远端 required CI。不得把本地候选标成已合并至 `master` 或已通过发布审查；未修改系统 DNS、路由、TUN、Network Extension、权限或远端分支。
+
+## 2026-11-09 — 批次 2：内部 default-nameserver 引导安全校验（L2 待审）
+
+- 以最新 `origin/master` `redacted-client-snapshot-1645` 及第一批隔离提交为基线，借鉴原始 `088f487`，只移植可独立应用的 `default-nameserver` 内部配置校验及对应测试；固定 Mihomo gitlink `63bd52ec794b7051569b76ede2f6cdbf4c091fda` 保持只读。
+- 内部配置和热重载拒绝空、非 IP 字面量、`#proxy` 或 `dhcp://` 上游，保留 IP 字面量 DoH 的旧配置；这并非系统级 macOS DNS 零泄漏验收。
+- 独立 L2 审查、Rust 1.99.1 锁定工具链核验、Mihomo 二进制互操作和 NIC/utun 抓包仍待完成；未更新本地 `master` 或远端分支。
+
+## 2026-11-09 — 批次 3：DNS 监听与 TLS 身份字段拼写失效关闭（L2 待审）
+
+- 基于最新 `origin/master` `redacted-client-snapshot-1645` 与前两批本地候选，独立适配原始候选 `377085f` 的 DNS 监听/TLS 隐私字段诊断，不引入其依赖的较大范围配置校验重构。
+- 先写 `dns_listener_typo_must_not_silently_disable_listener`：旧行为会接受 `dns.listen.tpc`（否定测试 0/1）；新增合并后 YAML 校验，拒绝 DNS 监听协议和 DoH/DoT/DoH3 的证书、主机名、地址相关拼写错误，同时保持普通 `vendor-extension` 字段兼容。
+- `dns_tls_certificate_typo_must_not_silently_disable_identity` 断言诊断不会打印 `secret.example`。两个定向测试通过；TUN+Ring 无默认 feature 核心库 837 通过/0 失败/11 忽略，DNS 配置 21/21，严格 all-target Clippy、fmt 和 diff 检查通过（Rust 1.99.0，锁定 1.99.1 安装状态待修复）。
+- 固定 `ref-mihomo` gitlink `63bd52ec794b7051569b76ede2f6cdbf4c091fda` 保持只读；未实际运行 Mihomo 二进制、macOS NIC/utun 抓包、远端 CI 或独立 L2 Review。此批仅保存在隔离集成分支，不将测试结果当成主线发布批准。
+
+## 2026-11-09 — 批次 4：DNS/TUN 隐私配置字段拼写失效关闭（L2 待审）
+
+- 基线为已推送的第 3 批 HEAD `redacted-client-snapshot-0254`，上游 `origin/master` 为 `redacted-client-snapshot-1645`；固定 `ref-mihomo` gitlink `63bd52ec794b7051569b76ede2f6cdbf4c091fda` 保持只读。
+- 独立移植旧 DNS 隐私分支 `0f3ef23` 中可审查的顶层 DNS/TUN 及 `fallback-filter` 字段诊断，并复用已验证的一编辑/相邻交换拼写比较函数。先写负向测试，旧配置会默默接受 `dns.nameserver-polcy`（0/1）；修复后明确拒绝安全敏感的近似拼写、YAML merge 后的错拼、TUN `strict-route`/`strcit-route`（尚无有效运行语义）、未实现的 `dns.fallback-filter.geosite`，同时保留普通 `vendor-extension` 兼容。
+- 验证：Rust 1.99.0、macOS；无默认 feature + TUN/Ring 核心库 **842 通过 / 0 失败 / 11 忽略**，默认 feature + TUN/Ring 核心库 **1034 通过 / 0 失败 / 11 忽略**；两组 DNS 配置集成各 21/21。严格 all-target Clippy（两组）、Cargo fmt 与 Git diff --check 均通过。
+- 此批次为仅本地签名候选，不包含在第 3 批远端推送的 SHA 内；独立 L2 审查、GitHub required CI、锁定 Rust 1.99.1 修复与复测、Mihomo 二进制互操作及 macOS NIC/utun 抓包仍待完成。未修改 `master`、系统 DNS/TUN/路由或其他工作树的未提交内容。
+
+## 2026-11-09 — 批次 5：nameserver-policy 普通域名逗号选择器（L2 待审）
+
+- 基于隔离分支 `codex/dns-master-batch4-20261109` 的 `efa18a1a2d1162e967396c9d8d4f05196b9c5f07`，上游 `origin/master` 快照 `redacted-client-snapshot-1645`；固定 Mihomo 只读 gitlink `63bd52ec794b7051569b76ede2f6cdbf4c091fda` 的 `config/config.go::parseNameServerPolicy` 对普通域名键以逗号拆分并共用指定 nameservers。此批仅移植 **普通域名选择器展开**，不宣称多 DNS 上游数组、GeoSite、RuleSet 或 Mihomo orderedmap 冲突优先级等价。
+- `clash-lib/src/app/dns/config.rs::parse_nameserver_policy` 将 `example.com,other.test` 展开为两条规范化小写的可匹配键；`resolver/enhanced.rs::match_policy` 将查询域名规范化后查 trie。保持原有单域名/`*.`/`+.` 语法；拒绝空 token、选择器空白、重复及大小写折叠后的冲突、`geosite:` 和 `rule-set:`，不再将普通多域名逗号键拒绝或默默当字面串。
+- 先写 `nameserver_policy_expands_comma_selectors_into_runtime_domains`，原代码确定性失败（0/1），修复后通过；另加 `nameserver_policy_rejects_ambiguous_or_unsupported_comma_keys`、YAML→内部配置集成测试，以及 `comma_delimited_nameserver_policy_uses_dedicated_upstream`，用 mock DNS 证明两个域名命中策略上游、未匹配域名仍走主上游。
+- 本地验证：macOS，Rust 1.99.0；`--no-default-features --features tun,ring` 核心库 **845 pass/0 fail/11 ignored**，默认 features + `tun,ring` 核心库 **1037 pass/0 fail/11 ignored**；两组 `dns_config_tests` **22/22**，严格 `clippy --all-targets -D warnings`、`cargo fmt --check` 和 `git diff --check` 均通过。
+- 未覆盖：policy value 多上游数组（当前 `HashMap<String,String>`）、Mihomo 有序 selector 冲突覆盖语义、实际 Mihomo 二进制互操作、macOS 物理 NIC/utun 抓包、Rust 1.99.1 锁定工具链（本机安装缺少 manifest）、远端 required CI、独立 L2 审查。本批只本地签名提交；不自动推送/合并主线，不修改系统网络。
 
 ## 2026-12-23 精简候选的 DNS 域名策略
 

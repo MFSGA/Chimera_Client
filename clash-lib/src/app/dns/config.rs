@@ -5,7 +5,7 @@ use crate::{
     common::trie,
     config::def::{
         DNSListen, DNSMode, DnsServiceDiscoveryMode, DohListenDef, DotListenDef,
-        EdnsClientSubnet as DefEdnsClientSubnet,
+        EdnsClientSubnet as DefEdnsClientSubnet, FakeIpFilterMode,
     },
 };
 pub use chimera_dns::{DNSListenAddr, DoH3Config, DoHConfig, DoTConfig};
@@ -19,88 +19,6 @@ use std::{
 };
 use tracing::warn;
 use url::Url;
-
-fn valid_nameserver_policy_domain(domain: &str) -> bool {
-    let (parts, valid) = trie::valid_and_split_domain(domain);
-    if !valid || domain.chars().any(char::is_whitespace) {
-        return false;
-    }
-    let Some(parts) = parts else {
-        return false;
-    };
-    parts.iter().enumerate().all(|(index, part)| {
-        (!part.contains('*') || *part == "*")
-            && (!part.contains('+')
-                || (index == 0 && *part == "+" && parts.len() > 1))
-    })
-}
-
-/// Normalize an accepted DNS selector to the ASCII wire representation used
-/// by Hickory query names. Wildcard labels remain syntax markers; ordinary
-/// labels pass through Hickory's IDNA conversion one label at a time.
-fn normalize_dns_domain_pattern(domain: &str) -> Option<String> {
-    if !valid_nameserver_policy_domain(domain) {
-        return None;
-    }
-
-    domain
-        .split('.')
-        .enumerate()
-        .map(|(index, label)| match label {
-            "*" | "+" => Some(label.to_owned()),
-            "" if index == 0 => Some(String::new()),
-            _ => {
-                let ascii =
-                    hickory_proto::rr::Name::from_utf8(label).ok()?.to_ascii();
-                let ascii = ascii.trim_end_matches('.');
-                // A single selector label must not expand into several
-                // labels (for example through a Unicode dot separator).
-                (!ascii.is_empty() && !ascii.contains('.'))
-                    .then(|| ascii.to_ascii_lowercase())
-            }
-        })
-        .collect::<Option<Vec<_>>>()
-        .map(|labels| labels.join("."))
-}
-
-/// Programmatic configs contain individual selectors, never YAML groups.
-pub(crate) fn normalize_policy(
-    policy: HashMap<String, NameServer>,
-) -> Result<HashMap<String, NameServer>, Error> {
-    let mut normalized = HashMap::new();
-    for (selector, ns) in policy {
-        insert_policy(&mut normalized, &selector, ns)?;
-    }
-    Ok(normalized)
-}
-
-fn insert_policy(
-    policy: &mut HashMap<String, NameServer>,
-    selector: &str,
-    ns: NameServer,
-) -> Result<(), Error> {
-    let key = normalize_dns_domain_pattern(selector)
-        .filter(|_| !selector.contains([',', ':', '/', '\\']))
-        .ok_or_else(|| {
-            Error::InvalidConfig(
-                "DNS nameserver-policy selector uses unsupported syntax".into(),
-            )
-        })?;
-    // StringTrie inserts +.example as both example and .example.
-    // An unordered map cannot resolve conflicts by declaration order.
-    let overlaps = if let Some(root) = key.strip_prefix("+.") {
-        policy.contains_key(root) || policy.contains_key(&format!(".{root}"))
-    } else {
-        policy.contains_key(&format!("+.{}", key.strip_prefix('.').unwrap_or(&key)))
-    };
-    if overlaps || policy.contains_key(&key) {
-        return Err(Error::InvalidConfig(
-            "DNS nameserver-policy has duplicate domain selector".into(),
-        ));
-    }
-    policy.insert(key, ns);
-    Ok(())
-}
 
 #[derive(Clone, Debug)]
 pub struct NameServer {
@@ -155,6 +73,7 @@ pub struct Config {
     pub fake_ip_range: ipnet::IpNet,
     pub fake_ip_range6: Option<ipnet::IpNet>,
     pub fake_ip_filter: Vec<String>,
+    pub fake_ip_filter_mode: FakeIpFilterMode,
     pub service_discovery_mode: DnsServiceDiscoveryMode,
     pub store_fake_ip: bool,
     pub store_smart_stats: bool,
@@ -306,15 +225,46 @@ impl Config {
         policy_map: &HashMap<String, String>,
     ) -> Result<HashMap<String, NameServer>, Error> {
         let mut policy = HashMap::new();
-        for (group, server) in policy_map {
-            let servers = Self::parse_nameserver(std::slice::from_ref(server))?;
-            let ns = servers.first().ok_or_else(|| {
-                Error::InvalidConfig(
-                    "DNS nameserver-policy has no usable nameserver".into(),
-                )
-            })?;
-            for selector in group.split(',') {
-                insert_policy(&mut policy, selector, ns.clone())?;
+
+        for (selector_group, server) in policy_map {
+            let nameservers =
+                Config::parse_nameserver(std::slice::from_ref(server))?;
+
+            let Some(nameserver) = nameservers.first() else {
+                return Err(Error::InvalidConfig(format!(
+                    "DNS nameserver-policy for {selector_group} has no usable nameserver"
+                )));
+            };
+
+            // Mihomo expands comma-delimited domain keys into individual
+            // policies. Keep geosite/rule-set unsupported until their
+            // matchers exist; never register inert trie literals for them.
+            for selector in selector_group.split(',') {
+                let lower = selector.to_ascii_lowercase();
+                if selector.is_empty()
+                    || selector.chars().any(char::is_whitespace)
+                    || lower.starts_with("geosite:")
+                    || lower.starts_with("rule-set:")
+                {
+                    return Err(Error::InvalidConfig(
+                        "DNS nameserver-policy selector uses unsupported syntax"
+                            .into(),
+                    ));
+                }
+
+                let (_, valid) = trie::valid_and_split_domain(selector);
+                if !valid {
+                    return Err(Error::InvalidConfig(format!(
+                        "DNS ResolverRule invalid domain: {selector}"
+                    )));
+                }
+                if policy.insert(lower, nameserver.clone()).is_some() {
+                    // The YAML policy map is unordered; conflicting aliases
+                    // must fail closed rather than use iteration order.
+                    return Err(Error::InvalidConfig(format!(
+                        "DNS nameserver-policy has duplicate domain selector: {selector}"
+                    )));
+                }
             }
         }
         Ok(policy)
@@ -433,6 +383,37 @@ impl Config {
     }
 }
 
+/// Reject Mihomo filter expressions whose ordered RuleSet/GeoSite semantics
+/// are not implemented by Chimera's domain-pattern trie. Apply this gate to
+/// both YAML conversion and internal configs to protect runtime reloads.
+pub(crate) fn validate_fake_ip_filter_patterns(
+    patterns: &[String],
+) -> Result<(), Error> {
+    const UNSUPPORTED_FILTER_PREFIXES: &[&str] = &[
+        "rule-set:",
+        "geosite:",
+        "rule-set,",
+        "geosite,",
+        "domain,",
+        "domain-suffix,",
+        "domain-keyword,",
+        "domain-regex,",
+        "match,",
+    ];
+    for pattern in patterns {
+        let lower = pattern.trim().to_ascii_lowercase();
+        if UNSUPPORTED_FILTER_PREFIXES
+            .iter()
+            .any(|prefix| lower.starts_with(prefix))
+        {
+            return Err(Error::InvalidConfig(format!(
+                "dns.fake-ip-filter `{pattern}` uses unsupported Mihomo rule-set/geosite/rule syntax; refusing to silently treat it as a literal domain"
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl TryFrom<crate::config::def::Config> for Config {
     type Error = Error;
 
@@ -446,6 +427,7 @@ impl TryFrom<&crate::config::def::Config> for Config {
 
     fn try_from(c: &crate::config::def::Config) -> Result<Self, Self::Error> {
         let dc = &c.dns;
+        validate_fake_ip_filter_patterns(&dc.fake_ip_filter)?;
         let compiled_policy = super::policy::CompiledDnsPolicy::compile(c)?;
         if dc.enable && dc.nameserver.is_empty() {
             return Err(Error::InvalidConfig(String::from(
@@ -628,6 +610,7 @@ impl TryFrom<&crate::config::def::Config> for Config {
                 })
                 .transpose()?,
             fake_ip_filter: dc.fake_ip_filter.clone(),
+            fake_ip_filter_mode: dc.fake_ip_filter_mode,
             service_discovery_mode: dc.service_discovery_mode,
             store_fake_ip: c.profile.store_fake_ip,
             store_smart_stats: c.profile.store_smart_stats,
@@ -714,35 +697,6 @@ mod tests {
     }
 
     #[test]
-    fn nameserver_policy_normalizes_idna_and_rejects_trie_aliases() {
-        let parse = |group: &str| {
-            Config::parse_nameserver_policy(&HashMap::from([(
-                group.to_owned(),
-                "192.0.2.53".to_owned(),
-            )]))
-        };
-        assert!(
-            parse("bücher.example,other.test")
-                .unwrap()
-                .contains_key("xn--bcher-kva.example")
-        );
-        for group in [
-            "bücher.example,xn--bcher-kva.example",
-            "+.example,example",
-            "example,+.example",
-            ".example,+.example",
-            "+.example,.example",
-            "+",
-            "bad*.test",
-        ] {
-            assert!(parse(group).is_err(), "{group}");
-        }
-        let mut internal = parse("example").unwrap();
-        internal.insert("EXAMPLE".into(), internal["example"].clone());
-        assert!(super::normalize_policy(internal).is_err());
-    }
-
-    #[test]
     fn nameserver_policy_rejects_skipped_system_entry() {
         let policy =
             HashMap::from([("example.com".to_owned(), "system".to_owned())]);
@@ -754,7 +708,9 @@ mod tests {
     }
 
     #[test]
-    fn nameserver_policy_rejects_unsupported_selectors() {
+    fn nameserver_policy_rejects_unimplemented_compound_selectors() {
+        // Mihomo treats comma-delimited and geosite/rule-set keys as selectors;
+        // Chimera's plain domain trie must never accept them as inert literals.
         for selector in [
             "example.com other.test",
             "geosite:private",

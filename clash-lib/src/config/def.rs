@@ -77,7 +77,8 @@ pub struct TunConfig {
     pub inet6_route_exclude_address: Option<Vec<String>>,
     #[serde(default, alias = "route_all", alias = "auto-route")]
     pub route_all: bool,
-    /// Reject unsupported strict routing instead of silently ignoring it.
+    /// Mihomo's strict-route is not implemented by Chimera's platform routing.
+    /// Keep the field explicit so a privacy-sensitive setting cannot be ignored.
     #[serde(default, alias = "strict_route")]
     pub strict_route: bool,
     pub mtu: Option<u16>,
@@ -221,6 +222,257 @@ impl TryFrom<PathBuf> for Config {
     }
 }
 
+/// Detect one-character misspellings and adjacent transpositions in
+/// listener keys without inspecting or echoing secret configuration values.
+fn near_sensitive_key(expected: &str, actual: &str) -> bool {
+    let a = expected.as_bytes();
+    let b = actual.as_bytes();
+    if a.len().abs_diff(b.len()) > 1 {
+        return false;
+    }
+    if a.len() == b.len() {
+        let differing: Vec<_> = a
+            .iter()
+            .zip(b)
+            .enumerate()
+            .filter_map(|(i, (left, right))| (left != right).then_some(i))
+            .collect();
+        return match differing.as_slice() {
+            [_] => true,
+            [first, second]
+                if *second == *first + 1
+                    && a[*first] == b[*second]
+                    && a[*second] == b[*first] =>
+            {
+                true
+            }
+            _ => false,
+        };
+    }
+    let (short, long) = if a.len() < b.len() { (a, b) } else { (b, a) };
+    let (mut i, mut j, mut skipped) = (0, 0, false);
+    while i < short.len() {
+        if short[i] == long[j] {
+            i += 1;
+            j += 1;
+        } else if skipped {
+            return false;
+        } else {
+            skipped = true;
+            j += 1;
+        }
+    }
+    true
+}
+
+fn unknown_sensitive_dns_field(field: &str) -> bool {
+    // DNS remains permissive for unrelated legacy/vendor keys. Only these
+    // recognized controls and their privacy-shaped misspellings are guarded.
+    const KNOWN: &[&str] = &[
+        "enable",
+        "ipv6",
+        "listen",
+        "enhanced-mode",
+        "nameserver",
+        "nameserver-policy",
+        "default-nameserver",
+        "proxy-server-nameserver",
+        "proxy-server-nameserver-policy",
+        "direct-nameserver",
+        "direct-nameserver-follow-policy",
+        "fallback",
+        "fallback-filter",
+        "fake-ip-range",
+        "fake-ip-range6",
+        "fake-ip-filter",
+        "fake-ip-filter-mode",
+        "fake-ip-ttl",
+        "edns-client-subnet",
+        "respect-rules",
+        "use-hosts",
+        "service-discovery-mode",
+        "resolver-profiles",
+        "policy-rules",
+    ];
+    if KNOWN.contains(&field) {
+        return false;
+    }
+    let lower = field.to_ascii_lowercase();
+    const SENSITIVE_PREFIXES: &[&str] = &[
+        "name",
+        "proxy-server",
+        "direct-name",
+        "default-name",
+        "fake-ip",
+        "fakeip",
+        "fallback",
+        "respect",
+        "edns",
+        "enhanc",
+        "resolver-profile",
+        "policy-rule",
+        "dns-hijack",
+    ];
+    SENSITIVE_PREFIXES
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+        || KNOWN
+            .iter()
+            .any(|known| lower == *known || near_sensitive_key(known, &lower))
+}
+
+/// Keep existing TUN aliases and unrelated vendor extensions while refusing
+/// near-misses that would otherwise disable DNS hijacking or strict routing.
+fn unknown_sensitive_tun_field(field: &str) -> bool {
+    const KNOWN: &[&str] = &[
+        "enable",
+        "device-id",
+        "device_id",
+        "device-url",
+        "device",
+        "gateway",
+        "ipv6",
+        "gateway-v6",
+        "gateway_v6",
+        "routes",
+        "route-exclude-address",
+        "route_exclude_address",
+        "inet4-route-exclude-address",
+        "inet4_route_exclude_address",
+        "inet6-route-exclude-address",
+        "inet6_route_exclude_address",
+        "route-all",
+        "route_all",
+        "auto-route",
+        "mtu",
+        "so-mark",
+        "so_mark",
+        "route-table",
+        "route_table",
+        "route-table-v6",
+        "route_table_v6",
+        "dns-hijack",
+        "dns_hijack",
+    ];
+    if KNOWN.contains(&field) {
+        return false;
+    }
+    let lower = field.to_ascii_lowercase();
+    const PREFIXES: &[&str] = &[
+        "dns", "strict", "auto", "route", "include", "exclude", "inet4", "inet6",
+        "gateway", "device", "so-mark", "stack",
+    ];
+    PREFIXES.iter().any(|prefix| lower.starts_with(prefix))
+        || near_sensitive_key("strict-route", &lower)
+        || KNOWN
+            .iter()
+            .any(|known| lower == *known || near_sensitive_key(known, &lower))
+}
+
+fn unknown_sensitive_fallback_filter_field(field: &str) -> bool {
+    const KNOWN: &[&str] = &["geoip", "geoip-code", "ipcidr", "domain", "geosite"];
+    if KNOWN.contains(&field) {
+        // `geosite` has its own existing unsupported-field diagnostic.
+        return false;
+    }
+    let lower = field.to_ascii_lowercase();
+    lower.starts_with("geo")
+        || lower.starts_with("ipci")
+        || lower.starts_with("domain")
+        || KNOWN
+            .iter()
+            .any(|known| lower == *known || near_sensitive_key(known, &lower))
+}
+
+fn suspicious_dns_listener_key(field: &str) -> bool {
+    const KNOWN: &[&str] = &["udp", "tcp", "doh", "dot", "doh3"];
+    if KNOWN.contains(&field) {
+        return false;
+    }
+    let field = field.to_ascii_lowercase();
+    ["udp", "tcp", "doh", "dot", "dns", "http", "tls", "listen"]
+        .iter()
+        .any(|prefix| field.starts_with(prefix))
+        || KNOWN.iter().any(|known| near_sensitive_key(known, &field))
+}
+
+fn suspicious_dns_listener_tls_key(transport: &str, field: &str) -> bool {
+    const COMMON: &[&str] = &["addr", "ca-cert", "ca-key"];
+    if COMMON.contains(&field) || (transport != "dot" && field == "hostname") {
+        return false;
+    }
+    let lower = field.to_ascii_lowercase();
+    ["addr", "ca-", "cert", "key", "host", "tls"]
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+        || COMMON
+            .iter()
+            .chain(std::iter::once(&"hostname"))
+            .any(|known| near_sensitive_key(known, &lower))
+}
+
+/// Some Mihomo options express strong DNS or TUN privacy guarantees.
+/// Until their runtime semantics exist here, accepting them as no-op YAML
+/// entries is more dangerous than rejecting the configuration.
+///
+/// Keep this targeted: legacy vendor keys unrelated to security remain
+/// accepted for backward compatibility.
+fn reject_unsupported_mihomo_privacy_fields(value: &Value) -> Result<(), Error> {
+    const UNSUPPORTED: &[(&str, &[&str])] = &[
+        (
+            "tun",
+            &[
+                "dns-mode",
+                "auto-detect-interface",
+                "include-interface",
+                "exclude-interface",
+                "stack",
+                "route-address",
+            ],
+        ),
+        (
+            "dns",
+            &[
+                "proxy-server-nameserver-policy",
+                "direct-nameserver-follow-policy",
+                "fake-ip-ttl",
+                "use-system-hosts",
+                "fallback-lazy-query",
+            ],
+        ),
+    ];
+
+    for &(section, fields) in UNSUPPORTED {
+        let Some(mapping) = value.get(section).and_then(Value::as_mapping) else {
+            continue;
+        };
+
+        for &field in fields {
+            if mapping.keys().any(|key| key.as_str() == Some(field)) {
+                return Err(Error::InvalidConfig(format!(
+                    "{section}.{field} is not implemented; refusing to silently ignore a Mihomo privacy-sensitive setting"
+                )));
+            }
+        }
+    }
+
+    // A GeoSite fallback selector affects which DNS upstream sees a query.
+    // Ignoring it can expose QNAMEs to an unintended resolver.
+    if value
+        .get("dns")
+        .and_then(|dns| dns.get("fallback-filter"))
+        .and_then(|fallback| fallback.get("geosite"))
+        .is_some()
+    {
+        return Err(Error::InvalidConfig(
+            "dns.fallback-filter.geosite is not implemented; refusing to silently ignore a Mihomo privacy-sensitive setting"
+                .to_owned(),
+        ));
+    }
+
+    Ok(())
+}
+
 impl FromStr for Config {
     type Err = Error;
 
@@ -237,36 +489,71 @@ impl FromStr for Config {
             ))
         })?;
 
-        // Mihomo gives these fields operational DNS privacy semantics. Until
-        // Chimera implements them, accepting them as ignored YAML keys risks
-        // routing proxy-node or Fake-IP lookups through unintended resolvers.
-        // Check the merged YAML before serde silently discards unknown fields.
-        if let Some(Value::Mapping(dns)) = val
-            .as_mapping()
-            .and_then(|root| root.get(Value::String("dns".to_owned())))
-        {
-            for field in [
-                "fake-ip-filter-mode",
-                "fake-ip-ttl",
-                "fake_ip_ttl",
-                "proxy-server-nameserver-policy",
-                "direct-nameserver-follow-policy",
-                // Near-miss spelling must not make the same privacy controls
-                // silently disappear during serde deserialization.
-                "fake_ip_filter_mode",
-                "proxy_server_nameserver_policy",
-                "direct_nameserver_follow_policy",
-                // System hosts and fallback query timing have separate Mihomo
-                // semantics; Chimera's use-hosts is not an equivalent alias.
-                "use-system-hosts",
-                "fallback-lazy-query",
-                "use_system_hosts",
-                "fallback_lazy_query",
-            ] {
-                if dns.contains_key(Value::String(field.to_owned())) {
+        reject_unsupported_mihomo_privacy_fields(&val)?;
+
+        if let Some(tun_fields) = val.get("tun").and_then(Value::as_mapping) {
+            for field in tun_fields.keys().filter_map(Value::as_str) {
+                if unknown_sensitive_tun_field(field) {
                     return Err(Error::InvalidConfig(format!(
-                        "dns.{field} is not implemented; refusing to ignore a privacy-sensitive setting"
+                        "tun.{field} is an unknown privacy-sensitive TUN field; refusing to silently ignore it"
                     )));
+                }
+            }
+        }
+
+        if let Some(dns_fields) = val.get("dns").and_then(Value::as_mapping) {
+            for field in dns_fields.keys().filter_map(Value::as_str) {
+                if unknown_sensitive_dns_field(field) {
+                    return Err(Error::InvalidConfig(format!(
+                        "dns.{field} is an unknown privacy-sensitive DNS field; refusing to silently ignore it"
+                    )));
+                }
+            }
+        }
+
+        if let Some(fallback_fields) = val
+            .get("dns")
+            .and_then(|dns| dns.get("fallback-filter"))
+            .and_then(Value::as_mapping)
+        {
+            for field in fallback_fields.keys().filter_map(Value::as_str) {
+                if field.eq_ignore_ascii_case("geosite")
+                    || unknown_sensitive_fallback_filter_field(field)
+                {
+                    return Err(Error::InvalidConfig(format!(
+                        "dns.fallback-filter.{field} is an unknown privacy-sensitive fallback filter; refusing to silently ignore it"
+                    )));
+                }
+            }
+        }
+
+        // Serde accepts unknown mapping keys. A mistyped DNS listener or
+        // TLS certificate key would silently disable the intended endpoint.
+        // Validate after YAML merges, but before deserialization.
+        if let Some(listeners) = val
+            .get("dns")
+            .and_then(|dns| dns.get("listen"))
+            .and_then(Value::as_mapping)
+        {
+            for (key, definition) in listeners {
+                let Some(protocol) = key.as_str() else {
+                    continue;
+                };
+                if suspicious_dns_listener_key(protocol) {
+                    return Err(Error::InvalidConfig(format!(
+                        "dns.listen.{protocol} is an unknown privacy-sensitive DNS listener field"
+                    )));
+                }
+                if matches!(protocol, "doh" | "dot" | "doh3")
+                    && let Some(fields) = definition.as_mapping()
+                {
+                    for field in fields.keys().filter_map(Value::as_str) {
+                        if suspicious_dns_listener_tls_key(protocol, field) {
+                            return Err(Error::InvalidConfig(format!(
+                                "dns.listen.{protocol}.{field} is an unknown privacy-sensitive TLS listener field"
+                            )));
+                        }
+                    }
                 }
             }
         }
@@ -462,6 +749,9 @@ pub struct DNS {
     pub fake_ip_range6: Option<String>,
     /// Fake IP addresses filter
     pub fake_ip_filter: Vec<String>,
+    /// Only Mihomo's default blacklist semantics are currently implemented.
+    /// Unsupported modes must fail parsing rather than silently fall back.
+    pub fake_ip_filter_mode: FakeIpFilterMode,
     /// Opt-in safe forwarding for SRV service-discovery queries in Fake-IP mode.
     /// The default preserves the legacy empty-answer behavior.
     pub service_discovery_mode: DnsServiceDiscoveryMode,
@@ -484,6 +774,32 @@ pub struct DNS {
     pub resolver_profiles: HashMap<String, DnsResolverProfileDef>,
     /// S01: ordered query policy rules; never changes Business Rules.
     pub policy_rules: Vec<DnsPolicyRuleDef>,
+}
+
+#[derive(Serialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum FakeIpFilterMode {
+    #[default]
+    Blacklist,
+    Whitelist,
+}
+
+impl<'de> Deserialize<'de> for FakeIpFilterMode {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        // Mihomo's FilterMode.UnmarshalText first lowercases the mode name.
+        let mode = String::deserialize(deserializer)?;
+        match mode.to_ascii_lowercase().as_str() {
+            "blacklist" => Ok(Self::Blacklist),
+            "whitelist" => Ok(Self::Whitelist),
+            _ => Err(serde::de::Error::unknown_variant(
+                &mode,
+                &["blacklist", "whitelist"],
+            )),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -647,6 +963,189 @@ mod tests {
     use crate::config::internal::proxy::OutboundProxyProtocol;
 
     #[test]
+    fn dns_listener_typo_must_not_silently_disable_listener() {
+        for typo in ["tpc", "udpp", "dho", "dottt", "doh4"] {
+            let yaml = format!(
+                "dns:\n  enable: false\n  listen:\n    {typo}: 127.0.0.1:5353\n"
+            );
+            let error = match yaml.parse::<Config>() {
+                Ok(_) => panic!("DNS listener typo {typo} silently accepted"),
+                Err(error) => error.to_string(),
+            };
+            assert!(
+                error.contains(&format!("dns.listen.{typo}"))
+                    && error.contains("unknown"),
+                "wrong listener key needs a precise, safe diagnostic: {error}"
+            );
+        }
+        assert!(
+            "dns:\n  enable: false\n  listen:\n    udp: 127.0.0.1:5353\n    vendor-extension: true\n"
+                .parse::<Config>()
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn dns_tls_certificate_typo_must_not_silently_disable_identity() {
+        for (transport, typo) in [
+            ("doh", "ca-kye"),
+            ("dot", "ca-cret"),
+            ("doh3", "hostnamee"),
+            ("doh", "adrd"),
+        ] {
+            let yaml = format!(
+                "dns:\n  enable: false\n  listen:\n    {transport}:\n      addr: 127.0.0.1:5353\n      {typo}: secret.example\n"
+            );
+            let error = match yaml.parse::<Config>() {
+                Ok(_) => panic!("DNS TLS typo {transport}.{typo} silently accepted"),
+                Err(error) => error.to_string(),
+            };
+            assert!(
+                error.contains(&format!("dns.listen.{transport}.{typo}"))
+                    && error.contains("unknown"),
+                "TLS typo needs a precise diagnostic: {error}"
+            );
+            assert!(
+                !error.contains("secret.example"),
+                "diagnostic leaked config value"
+            );
+        }
+        assert!(
+            "dns:\n  listen:\n    doh:\n      addr: 127.0.0.1:5353\n      vendor-extension: true\n"
+                .parse::<Config>()
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn unsupported_tun_strict_route_and_dns_fallback_geosite_fail_closed() {
+        for (yaml, field) in [
+            (
+                "tun:\n  enable: false\n  strict-route: true\n",
+                "tun.strict-route",
+            ),
+            (
+                "tun:\n  enable: false\n  strcit-route: true\n",
+                "tun.strcit-route",
+            ),
+            (
+                "dns:\n  enable: false\n  fallback-filter:\n    geosite: private\n",
+                "dns.fallback-filter.geosite",
+            ),
+        ] {
+            let error = match yaml.parse::<Config>() {
+                Ok(_) => panic!(
+                    "unimplemented security behavior was silently accepted: {field}"
+                ),
+                Err(error) => error.to_string(),
+            };
+            assert!(
+                error.contains(field),
+                "missing fail-closed diagnostic: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_privacy_shaped_dns_field_names_fail_closed() {
+        // A typo in a DNS egress control silently becomes a no-op with the
+        // legacy permissive deserializer. Unrelated vendor keys remain legal.
+        for field in [
+            "nameserver-polcy",
+            "namserver-policy",
+            "proxy-server-nameserver-policiy",
+            "fake-ip-filtre-mode",
+            "drect-nameserver-follow-policy",
+            "respec-rules",
+            "enhance-mode",
+        ] {
+            let yaml = format!("dns:\n  enable: false\n  {field}: secret.example\n");
+            let error = match yaml.parse::<Config>() {
+                Ok(_) => panic!("unknown sensitive DNS field {field} was ignored"),
+                Err(error) => error.to_string(),
+            };
+            assert!(
+                error.contains(&format!("dns.{field}")) && error.contains("unknown"),
+                "missing precise unknown-field diagnostic: {error}"
+            );
+            assert!(
+                !error.contains("secret.example"),
+                "unknown-field error must not disclose private DNS data"
+            );
+        }
+        let vendor_extension = "dns:\n  enable: false\n  vendor-extension: true\n";
+        assert!(
+            vendor_extension.parse::<Config>().is_ok(),
+            "unrelated legacy/vendor DNS keys must remain accepted"
+        );
+    }
+
+    #[test]
+    fn unknown_dns_privacy_typo_in_yaml_merge_fails_closed() {
+        let yaml = "template: &privacy\n  nameserver-polcy: secret.example\ndns:\n  <<: *privacy\n  enable: false\n";
+        let error = match yaml.parse::<Config>() {
+            Ok(_) => panic!("YAML anchor merged unknown DNS privacy key"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("dns.nameserver-polcy"), "{error}");
+        assert!(!error.contains("secret.example"), "{error}");
+    }
+
+    #[test]
+    fn unknown_privacy_shaped_tun_field_names_fail_closed() {
+        for field in [
+            "dns-hijak",
+            "strict-rout",
+            "auto-rout",
+            "route-al",
+            "route-exclude-addres",
+            "include-interfac",
+            "exclude-interfac",
+        ] {
+            let yaml = format!("tun:\n  enable: false\n  {field}: true\n");
+            let error = match yaml.parse::<Config>() {
+                Ok(_) => panic!("unknown sensitive TUN field {field} was ignored"),
+                Err(error) => error.to_string(),
+            };
+            assert!(
+                error.contains(&format!("tun.{field}")) && error.contains("unknown"),
+                "missing precise privacy-field diagnostic: {error}"
+            );
+        }
+        let vendor_extension = "tun:\n  enable: false\n  vendor-extension: true\n";
+        assert!(
+            vendor_extension.parse::<Config>().is_ok(),
+            "unrelated legacy/vendor TUN keys must remain accepted"
+        );
+    }
+
+    #[test]
+    fn fallback_filter_unknown_privacy_fields_fail_closed() {
+        for field in ["geoiip", "geoip-cod", "ipcid", "domai", "geosit"] {
+            let yaml = format!(
+                "dns:\n  enable: false\n  fallback-filter:\n    {field}: secret.example\n"
+            );
+            let error = match yaml.parse::<Config>() {
+                Ok(_) => {
+                    panic!("invalid fallback-filter field {field} silently ignored")
+                }
+                Err(error) => error.to_string(),
+            };
+            assert!(
+                error.contains(&format!("dns.fallback-filter.{field}"))
+                    && error.contains("unknown"),
+                "missing explicit fallback privacy diagnostic: {error}"
+            );
+            assert!(
+                !error.contains("secret.example"),
+                "fallback privacy diagnostic must not expose values"
+            );
+        }
+        let vendor = "dns:\n  fallback-filter:\n    vendor-extension: true\n";
+        assert!(vendor.parse::<Config>().is_ok());
+    }
+
+    #[test]
     fn yaml_compat_merges_aliases_without_overwriting_explicit_values() {
         let yaml = r#"
 shared: &shared
@@ -705,6 +1204,134 @@ proxy:
                 .as_ref()
                 .is_some_and(|exp| exp.proxy_resolve_local)
         );
+    }
+
+    #[test]
+    fn mihomo_fake_ip_filter_blacklist_is_accepted() {
+        let cfg: Config = "dns:\n  fake-ip-filter-mode: blacklist"
+            .parse()
+            .expect("Mihomo default filter mode must work");
+        assert_eq!(
+            cfg.dns.fake_ip_filter_mode,
+            super::FakeIpFilterMode::Blacklist
+        );
+    }
+
+    #[test]
+    fn mihomo_unsupported_fake_ip_filter_modes_are_not_silently_ignored() {
+        for mode in ["rule", "RULE"] {
+            let yaml = format!("dns:\n  fake-ip-filter-mode: {mode}");
+            assert!(
+                yaml.parse::<Config>().is_err(),
+                "unsupported {mode} mode must be rejected rather than treated as blacklist"
+            );
+        }
+    }
+
+    #[test]
+    fn mihomo_fake_ip_whitelist_mode_parses_explicitly() {
+        for mode in ["whitelist", "WhiteList", "WHITELIST"] {
+            let yaml = format!(
+                "dns:\n  fake-ip-filter-mode: {mode}\n  fake-ip-filter:\n    - '*.example.com'"
+            );
+            let cfg: Config = yaml
+                .parse()
+                .expect("Mihomo whitelist mode should be recognized");
+            assert_eq!(
+                cfg.dns.fake_ip_filter_mode,
+                super::FakeIpFilterMode::Whitelist
+            );
+        }
+    }
+
+    #[test]
+    fn mihomo_privacy_fields_fail_closed_instead_of_being_ignored() {
+        // The fixed Mihomo reference uses these to control DNS egress,
+        // Fake-IP and TUN routing. An accepted no-op is unsafe.
+        for (section, key, value) in [
+            ("tun", "dns-mode", "hijack"),
+            ("tun", "auto-detect-interface", "true"),
+            ("tun", "include-interface", "[en0]"),
+            ("tun", "exclude-interface", "[en1]"),
+            ("tun", "stack", "system"),
+            ("tun", "route-address", "[0.0.0.0/0]"),
+            (
+                "dns",
+                "proxy-server-nameserver-policy",
+                "{example.test: 9.9.9.9}",
+            ),
+            ("dns", "direct-nameserver-follow-policy", "false"),
+            ("dns", "fake-ip-ttl", "1"),
+            ("dns", "use-system-hosts", "false"),
+            ("dns", "fallback-lazy-query", "true"),
+        ] {
+            let config = format!("{section}:\n  enable: false\n  {key}: {value}\n");
+            let error = match config.parse::<Config>() {
+                Ok(_) => panic!(
+                    "unsupported {section}.{key} must not be silently accepted"
+                ),
+                Err(error) => error.to_string(),
+            };
+            assert!(
+                error.contains(&format!("{section}.{key}"))
+                    && error.contains("not implemented"),
+                "missing fail-closed diagnostic for {section}.{key}: {error}"
+            );
+            // Errors must not print potentially private DNS policy values.
+            assert!(
+                !error.contains("example.test"),
+                "error leaked a DNS policy value"
+            );
+        }
+    }
+
+    #[test]
+    fn mihomo_privacy_field_guard_applies_after_yaml_merge() {
+        let config = r#"
+common: &unsafe_tun
+  dns-mode: hijack
+tun:
+  <<: *unsafe_tun
+  enable: false
+"#;
+        let error = match config.parse::<Config>() {
+            Ok(_) => panic!("YAML merge must not bypass the privacy field guard"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("tun.dns-mode"), "{error}");
+    }
+
+    #[test]
+    fn unsupported_mihomo_fallback_geosite_is_never_silently_ignored() {
+        let config = r#"
+dns:
+  enable: false
+  fallback-filter:
+    geosite: [private]
+"#;
+        let error = match config.parse::<Config>() {
+            Ok(_) => {
+                panic!("unsupported geosite fallback filter must not be ignored")
+            }
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("dns.fallback-filter.geosite"), "{error}");
+    }
+
+    #[test]
+    fn unrelated_legacy_vendor_extensions_remain_accepted() {
+        let config: Config = r#"
+tun:
+  enable: false
+  custom-vendor-option: 1
+dns:
+  enable: false
+  custom-vendor-option: true
+"#
+        .parse()
+        .expect("do not globally reject unrelated legacy vendor fields");
+        assert!(!config.tun.expect("tun section").enable);
+        assert!(!config.dns.enable);
     }
 
     #[test]
