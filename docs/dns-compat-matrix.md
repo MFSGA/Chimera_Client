@@ -158,9 +158,10 @@
 | `proxy-server-nameserver-policy` | **本地迭代分支已实现普通域名子集的运行时选择**：有序匹配、大小写不敏感、标量/多个上游、逗号分隔规则；未命中节点使用独立 `proxy-server-nameserver`，策略失败不降级至主 DNS。`geosite:`、`rule-set:`、`system`、`#proxy` 暂拒绝；未进行真实 macOS DNS 出口抓包或完整 Mihomo 互操作 | A（部分支持，L2 待审） | 仅此字段从 P0 拒绝列表移除；仍要求独立节点 nameserver | 固定 Mihomo `config/config.go::parseNameServerPolicy`、`dns/resolver.go`；`app/dns/config.rs`、`resolver/enhanced.rs`、`dns_config_tests.rs` |
 | `direct-nameserver-follow-policy` | **本地分支实现运行时语义**：默认 false 保持旧 DIRECT 解析行为；设为 true 且配置 `direct-nameserver` 时，在独立 DIRECT 解析器上共享 `nameserver-policy` 的同一批上游/域名匹配器。匹配规则时优先策略且失败不回退；未命中时走 `direct-nameserver`，该上游失败也不降级为普通 DNS（Mihomo 独立 DirectResolver 语义）；没有 `direct-nameserver` 则和 Mihomo 一样不会生成专用解析器。域名匹配显式转为小写，防止大小写绕过策略 | A（部分等价，L2 待审） | 只有显式 true 更严格；false 下 Chimera 原有 DIRECT→主 DNS fallback 保留以维护既有兼容。尚无真实 macOS NIC/TUN 出口抓包 | 固定 Mihomo `config/config.go::parseDNS`、`dns/resolver.go::ReCreateServer`；`app/dns/config.rs`、`resolver/enhanced.rs`、新增 config/runtime 负例测试 |
 | `dns.fake-ip-ttl` | **本地迭代分支实现**：Mihomo 默认/最小 TTL 为 1 秒，0 和负值规范化到 1；设置正整数时只改变合成 Fake-IP A/AAAA DNS 记录的 TTL，不改变被 `fake-ip-filter` 排除域名的真实 DNS 响应及 TTL。超过 `u32` 的值拒绝。相比原 Chimera 合成 A/AAAA 默认 60 秒，默认值变为 1 秒是有意兼容行为变更，需维护者 L2 审查 | A（合成应答运行时支持；L2 待审） | 不改真实上游 TTL；旧配置如果依赖缓存 60 秒需显式指定 `fake-ip-ttl: 60`；PTR 当前仍使用独立固定 TTL | 固定 Mihomo `config/config.go`、`dns/enhancer.go`、`dns/middleware.go::withFakeIP`；`app/dns/server/handler.rs`、配置/运行时/模拟上游测试 |
-| `cache-algorithm`、`prefer-h3`、`fallback-lazy-query` | 未见原生承诺；不能因此把现存缓存和 fallback 功能标为缺失 | C（条件成立） | 保留实际已有缓存；不要求照搬 Mihomo 的调参名称 | 指南 §2.2 |
+| `dns.prefer-h3`、`dns.cache-algorithm` | 固定 Mihomo 源码声明并使用这两个字段：前者传递 DoH 的 HTTP/3 优先选项，后者选择 ARC 或默认缓存。Chimera 尚未实现这两项语义，当前配置解析会明确拒绝，避免静默忽略 | C（先实现语义再接受） | 保留 Chimera 当前 DNS 缓存行为；此拒绝不表示现有缓存整体缺失 | 固定 `ref-mihomo` `config/config.go`、`dns/resolver.go`；Chimera `config/def.rs::reject_unsupported_mihomo_privacy_fields` 与定向负例 |
+| `dns.fallback-lazy-query` | 固定 Mihomo 源码声明并传入 resolver；Chimera 尚未实现对应语义，当前配置解析会明确拒绝 | C（先实现语义再接受） | 不把字段缺失扩大解释成所有 fallback 功能缺失 | 固定 `ref-mihomo` `config/config.go`、`dns/resolver.go`；Chimera `config/def.rs::reject_unsupported_mihomo_privacy_fields` |
 
-**尚未审定的事实**：Mihomo 端具体字段和行为尚未在固定 `ref-mihomo` 对照运行；本矩阵的 Mihomo 语义仅引用上传的 v2.0 设计稿所列候选，**不是经 Mihomo 运行验证的兼容认证**。`#RULES`、跨 Host/Gateway、多网卡真实 DNS 出口、IPv6 Fake-IP 仍需要专门实验，不能以配置解析成功代替运行时验证。
+**尚未审定的事实**：Mihomo 字段和行为依据固定 `ref-mihomo` 源码或上传的 v2.0 设计稿进行静态核对，尚未通过 Mihomo 二进制对照运行；本矩阵**不是运行时兼容认证**。`#RULES`、跨 Host/Gateway、多网卡真实 DNS 出口、IPv6 Fake-IP 仍需要专门实验，不能以配置解析成功代替运行时验证。
 
 ## 2026-11-06 macOS DNS 配置拒绝与节点引导失效关闭（L2 待审）
 
@@ -178,6 +179,13 @@
 - 运行时还将这套有序策略挂到 DNS 传输层的独立 `outbound_resolver` 上（并非只影响普通 DNS listener），新增该入口下选中专用策略或回退**专用默认节点 DNS**的模拟测试。内部配置绕过 YAML 注入不支持的 GeoSite 等规则也会被拒绝。
 - 不支持且会明确报错：`geosite:`、`rule-set:`、策略值的 `system` 上游及 `#proxy` 指定出站。其它 Mihomo DNS 高级策略、真实 DNS 出口接口选择、系统 service-scoped resolver、TUN/NIC 抓包和跨平台运行仍未验证；不能宣称全部兼容或全系统零泄漏。
 - 对应测试涵盖 YAML→运行时、客户端构造、多个上游、匹配顺序、未知节点默认专用解析器、策略失败无公共 DNS 回退、大小写、网络切换重置及内部热更新校验；既有 `dns_legacy_golden_tests::s00_respect_rules_and_legacy_proxy_modifier_are_preserved` 的前序冲突仍单列，不改旧测试掩盖失败。
+
+### 2026-11-06 macOS TUN 路由排除项失效关闭（L2 待审）
+
+- 基线：独立工作树从 `a734515f5e33027013cc0bb3652272ed49a120e3` 建立；原指定工作树分支已前进到 `9dfd4b327eb6a67f1adfc84796473c518face9cb`，未改动其工作区。固定 Mihomo gitlink 为 `63bd52ec794b7051569b76ede2f6cdbf4c091fda`，本工作树未检出子模块，无法直接读取该提交源码；参考行为只以本地配置字段及已有路由实现为依据，不宣称完整 Mihomo 对照验证。
+- macOS `proxy/tun/routes/mod.rs` 在 `route-all` 下对 `route-exclude-address` 仅警告并忽略；此前转换层仍接受该值。现在 macOS 转换阶段拒绝非空 `route-exclude-address`、`inet4-route-exclude-address`、`inet6-route-exclude-address`，包括 `route-all: false`，避免配置通过后不按预期排除路由。空列表保持旧行为；其他平台转换行为不变。
+- 先增加 `macos_route_exclusions_fail_closed_before_tun_startup` 否定测试并确认旧代码失败；修复后需复测。该切片不实现 macOS 排除路由，也不保证系统 DNS ownership、真实物理网卡无泄漏。L2 审查、维护者批准和实机抓包仍待完成。
+- 2026-11-14 将该单项提交重放到本地 `master` 后，重新运行 `cargo test -p clash-lib --lib --no-default-features --features tun,ring config::internal::convert::tun::tests::macos_route_exclusions_fail_closed_before_tun_startup -- --exact --test-threads=1`，**1 项通过**；严格 `cargo clippy -p clash-lib --no-default-features --features tun,ring --all-targets -- -D warnings`、`cargo fmt --all -- --check` 与 `git diff --check` 通过。测试只转换合成配置，未启动 TUN、安装路由或接触真实网卡；本地结果不证明系统级路由隔离。最终 SHA 独立复审与维护者验收仍待完成。
 
 ## 3. 变更管理与 S01 准入
 
@@ -1114,6 +1122,17 @@ S01 准入必须满足：金标准用例在目标 HEAD 实际运行；未知新�
 - Added deterministic offline regression `concurrent_dhcp_queries_share_one_discovery_and_refresh_lease_ttl`: it holds the first probe open while a second query arrives, verifies the second waits and does not run another probe, then checks both queries receive the first installed DNS client and the lease timestamps are refreshed.
 - Validation: `cargo test -p clash-lib --lib --no-default-features --features tun,ring app::dns::dhcp::tests:: -- --test-threads=1` — **13 passed, 0 failed**; `cargo clippy -p clash-lib --no-default-features --features tun,ring --all-targets -- -D warnings` passed; `cargo fmt --all -- --check` and `git diff --check` passed.
 - Tests use synthetic DNS clients and an in-memory interface snapshot; no DHCP packets, host DNS, routes, TUN, or real NIC were used. Independent review of the updated final SHA and maintainer acceptance remain pending; this does not verify real interface-switch behavior or system-level DNS egress.
+
+### 2026-11-07：Mihomo DNS 传输/缓存字段显式拒绝（隔离切片）
+
+固定只读 `ref-mihomo` 基线 `63bd52ec794b7051569b76ede2f6cdbf4c091fda` 的 `config/config.go` 声明 `dns.prefer-h3` 和 `dns.cache-algorithm`，并在解析 DNS 配置时使用它们。Chimera 尚未实现对应 HTTP/3 优先选择及缓存算法的运行时语义。新增 `mihomo_dns_transport_preferences_must_not_be_silent_noops` 负例：修复前 `prefer-h3: true` 被静默接受（红灯）；现在两字段均在配置解析时明确拒绝，不把 YAML 兼容误报为语义兼容。既有 vendor 扩展仍可保留。该切片不改变任何系统 DNS、路由或 TUN 状态，也不证明 Mihomo 二进制互操作。
+- 2026-11-14 rebased-candidate validation: `cargo test -p clash-lib --lib --no-default-features --features tun,ring config::def::tests::mihomo_dns_transport_preferences_must_not_be_silent_noops -- --exact --test-threads=1` passed (1/1); `cargo clippy -p clash-lib --no-default-features --features tun,ring --all-targets -- -D warnings`, `cargo fmt --all -- --check`, and `git diff --check master..HEAD` passed. Independent review of code candidate `redacted-client-snapshot-1132` passed; no Mihomo binary interoperability or real DNS/TUN network test was run.
+
+## 2026-11-14: fail closed on partial node DNS bootstrap initialization
+
+- In `make_clients`, `proxy_server` groups now reject the entire group if any configured bootstrap upstream cannot initialize, rather than silently keeping only a subset. Ordinary DNS groups retain their existing best-effort behavior.
+- Added deterministic resolver-mock regressions for an unresolved hostname and a bootstrap timeout, each paired with a healthy IP-literal upstream. Both cases must return an error containing the failed hostname and reason. These tests do not exercise a real network timeout or NIC/TUN packet capture.
+- The change affects DNS configuration/runtime behavior (L2). Independent review, maintainer acceptance and cross-platform/real-network validation remain pending; no system DNS, routes or TUN state were changed.
 
 ## 2026-12-23 精简候选的 DNS 域名策略
 
