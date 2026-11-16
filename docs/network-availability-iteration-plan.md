@@ -1198,6 +1198,12 @@ TCP 临时端口，再尝试绑定同号 UDP 端口；当该端口属于 Windows
 - HTTP Upgrade 现在复用 WebSocket 的 early-data 编码逻辑：有 header 名时以 `HeaderMap::insert` 替换所有已有同名值，避免残留用户 header/占位符导致重复 header；为空时把数据追加到 path 且保留 query。新增重复配置 header、路径含 query 的握手、尾部数据与回包回归。
 - `cargo test -p clash-lib --lib --features ws --locked early_data_`：8 passed；包含 HTTP Upgrade header/path 两种模式与原 WebSocket early-data 用例。未进行 Mihomo/Xray 远端互操作或长连接压测。
 
+### 2026-11-16：REALITY 调试日志移除密钥材料（L2）
+
+- 基线：本地 `master` `redacted-client-snapshot-1637`。REALITY 的 debug 日志此前输出认证密钥、nonce、Session ID 明文/密文、握手流量密钥、TLS 派生 secret、Finished 校验数据及证书 HMAC 内容；启用 debug 并保留日志会暴露可用于还原会话加密材料的数据。
+- 移除上述字节内容日志，保留 cipher suite、长度、消息阶段及验证成功/失败状态，分别覆盖 ClientHello/握手、TLS 1.3 key schedule 与证书验证代码；不改变握手计算和验证行为。
+- `cargo test -p clash-lib --lib --locked reality`：151 passed。对 REALITY 目录执行字节格式占位符与关键字段日志静态检索，未发现原始密钥/secret 输出。未做运行时日志采集或远端互操作验证。
+
 ### 2026-12-23 REALITY 调试日志脱敏
 
 基于 v0.29.2 移植 1d646a5e 的日志修复。握手、证书校验和 TLS 1.3 密钥派生不再输出原始密钥、会话字节和校验数据。保留阶段与长度信息。已有日志不会被清除。
