@@ -1,6 +1,6 @@
 # Core / Router 渐进式重构迭代计划
 
-日期：2026-10-02。状态：暂缓，实施尚未开始。
+日期：2026-10-02。状态：R0–R3 方案仍暂缓；2026-11-30 完成了一个独立的 Router 执行层切片，但不代表 R0–R3 已实施，详见第 8 节。
 
 用户已将当前目标调整为主机网络变化后的可用性。下一轮执行 [网络变化可用性计划](network-availability-iteration-plan.md)；本记录保留作为后续架构设计参考，R0–R3 不再是当前实施队列，也不是网络恢复的前置依赖。
 
@@ -184,3 +184,33 @@ Shadow 必须显式启用，生产结果继续来自 Legacy；比较 target、�
 本次计划交付检查：`git diff --check` 通过；两份计划文件的存在与行尾空白检查通过；`git status --short` 确认新记录未被忽略，已有用户改动保留。未运行 Rust 编译、测试或任何网络实例，R0–R3 不计为已验证完成。
 
 实施时在本节追加：起止提交、实际改动文件、验证命令与测试数量、失败/未运行项、本地偏离及下一最小切片。不要仅修改状态为“完成”而省略证据。
+
+## 8. 2026-11-30：Router 执行层独立切片
+
+本轮目标是将规则匹配执行与 Router/provider 构造职责分开，并把 `ref-meow` 子模块指针同步到远端 `main`。候选基于 `origin/master` `67ef973096791520c7a519b3f8cbeffa890110a8`，不包含本地 `master` 中远端不可达的 126 个提交；原本地 `master` `afba9086e574cc6cdb6f52d74a0f60e1923df798` 及工作区中的三个子模块指针改动保留在原处。参考基线为 `ref/` `2f62452678211746348b97e72fee0e78b8dc1b40`、`ref-mihomo/` `100ff73ae769c15562d6e174e88bf0da401ec4e2`、`ref-meow/` `c0bf1bd6763b9784fa7c85a0ae13dfe372981526`；已核对远端 `ref-meow` `origin/main` 最新为 `78eda596eda76d3f4df00aa0cb56a8cad4d3b0c9`（2026-11-30，`perf(anytls): bound client receive queue with a four-frame window (#1040)`）。
+
+代码分为三个可独立审查的批次：
+
+| 批次 | 提交 | 变化 |
+| --- | --- | --- |
+| 1 | `de676df794bdd74c915e4c95a83223050035e776` | 更新 `ref-meow` gitlink：`c0bf1bd6` → `78eda596`。 |
+| 2 | `ea7ab42613c6e6afcce956c45930eb819eeb68b5` | 新增 `app/router/execution.rs::RuleExecution`，承接有序规则扫描、按需 DNS 解析、GeoIP/ASN 补充及匹配日志；`Router` 保留规则/provider 初始化并委托执行。保留 first-match 顺序、Session 更新及现有匹配接口。 |
+| 3 | `222f76a03e01342eb1d499179b459114c84b765b` | 稳定 reload 回归测试的探测时序：首轮即可探测候选 Controller；只有观测到 reload 窗口时才要求已执行 API 探测，移除无条件最少探测次数。 |
+
+该切片没有新增 Core 类型、`RouteEngine`、Shadow 执行、Cargo feature 或配置字段；原计划中的 R0 characterization 与 R1–R3 仍未完成。`RuleExecution` 是现有 `Router` 的内部执行边界，不改变 DNS/provider 生命周期或调用方 API。
+
+### 验证与边界
+
+以下检查在代码与测试树相同的候选 `c0a74be9fcbdd9b044ddc187f227ccb9de3fdb53` 上执行；分批候选的代码树与该树一致：
+
+- `cargo fmt --all -- --check`：通过。
+- `cargo check --workspace`：通过。执行前构建了 Dashboard 资源；出现 vendor lint 配置和未使用依赖的既有警告。
+- `cargo test -p clash-lib --test api_reload_tests failed_data_plane_reload_preserves_active_fake_ip_dns_owner -- --exact`：1 passed。
+- `cargo test -p clash-lib --test composite_rule_integration_tests composite_tcp_rule_routes_matching_traffic -- --exact`：1 passed。
+- `git diff --check origin/master..HEAD`：通过。
+
+跨平台运行、真实协议互操作和远端 CI 未验证。此分支提交均通过本地 `git verify-commit`，`%G?=G`；尚未推送，因此 GitHub `Verified` 状态未知。未推送、未将候选合入本地 `master`；本地 `master` 仍被另一工作树占用且原工作区有未提交子模块指针改动。
+
+### 下一步
+
+若继续扩大路由分层，先补足 R0 characterization 并核对 resolver 调用、Session 副作用和 provider 更新可见性，再评估 RouteEngine 边界；不要把本切片描述为已经实现 Core/CompiledRouter。提交或合并前仍需解决 `master` 工作树占用与未提交指针的处理，并遵守远端 Verified 与分支保护门禁。
