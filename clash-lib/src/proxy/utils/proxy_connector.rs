@@ -704,6 +704,18 @@ pub trait RemoteConnector: Send + Sync + Debug {
         false
     }
 
+    /// Recommend an Hysteria2 UDP receive buffer for a connector-managed
+    /// direct socket. Connectors that cannot safely tune their socket keep
+    /// the operating-system default.
+    #[cfg(feature = "hysteria")]
+    #[doc(hidden)]
+    fn recommended_hysteria2_udp_recv_buffer_size(
+        &self,
+        _quic_connections: usize,
+    ) -> Option<usize> {
+        None
+    }
+
     async fn connect_stream(
         &self,
         resolver: ThreadSafeDNSResolver,

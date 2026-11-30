@@ -102,6 +102,14 @@ pub struct Handler {
     support_udp: RwLock<bool>,
 }
 
+fn effective_udp_recv_buffer_size(
+    configured: Option<usize>,
+    recommended: Option<usize>,
+    port_hopping: bool,
+) -> Option<usize> {
+    configured.or(if port_hopping { None } else { recommended })
+}
+
 #[cfg(feature = "transport-bench-api")]
 fn validate_socket2_abstract_socket_bench_context(
     server_socket_addr: SocketAddr,
@@ -400,6 +408,23 @@ impl Handler {
         cancellation: tokio_util::sync::CancellationToken,
         server_socket_addr: SocketAddr,
     ) -> anyhow::Result<(Vec<AuthenticatedConnection>, NetworkPoolContext)> {
+        let configured_udp_recv_buffer_size = self.opts.udp_recv_buffer_size;
+        let recommended_udp_recv_buffer_size = if configured_udp_recv_buffer_size
+            .is_none()
+            && self.opts.ports.is_none()
+        {
+            connector.recommended_hysteria2_udp_recv_buffer_size(
+                self.opts.quic_connections.get(),
+            )
+        } else {
+            None
+        };
+        let udp_recv_buffer_size = effective_udp_recv_buffer_size(
+            configured_udp_recv_buffer_size,
+            recommended_udp_recv_buffer_size,
+            self.opts.ports.is_some(),
+        );
+
         #[cfg(feature = "transport-bench-api")]
         if self.should_use_socket2_abstract_socket_for_bench() {
             validate_socket2_abstract_socket_bench_context(
@@ -443,7 +468,7 @@ impl Handler {
                     iface: sess.iface.clone(),
                     #[cfg(target_os = "linux")]
                     so_mark: sess.so_mark,
-                    udp_recv_buffer_size: self.opts.udp_recv_buffer_size,
+                    udp_recv_buffer_size,
                     requested_context,
                     connection_cancellation: cancellation,
                     interval: None,
@@ -490,7 +515,7 @@ impl Handler {
                         #[cfg(target_os = "linux")]
                         sess.so_mark,
                         UdpSocketConnectOptions {
-                            udp_recv_buffer_size: self.opts.udp_recv_buffer_size,
+                            udp_recv_buffer_size,
                             pool_context: requested_context.clone(),
                         },
                     )
@@ -510,7 +535,7 @@ impl Handler {
                             #[cfg(target_os = "linux")]
                             sess.so_mark,
                             UdpSocketConnectOptions {
-                                udp_recv_buffer_size: self.opts.udp_recv_buffer_size,
+                                udp_recv_buffer_size,
                                 pool_context: requested_context,
                             },
                         )
@@ -1013,9 +1038,30 @@ mod udp_receive_tests {
 
     use super::{
         UdpPacketDisposition, codec, datagram::UdpSession, deliver_udp_packet,
-        prepare_udp_delivery,
+        effective_udp_recv_buffer_size, prepare_udp_delivery,
     };
     use crate::{proxy::datagram::UdpPacket, session::SocksAddr};
+
+    #[test]
+    fn explicit_hysteria2_receive_buffer_overrides_recommendation() {
+        assert_eq!(
+            effective_udp_recv_buffer_size(
+                Some(256 * 1024),
+                Some(1024 * 1024),
+                false
+            ),
+            Some(256 * 1024)
+        );
+        assert_eq!(
+            effective_udp_recv_buffer_size(None, Some(1024 * 1024), false),
+            Some(1024 * 1024)
+        );
+        assert_eq!(
+            effective_udp_recv_buffer_size(None, Some(1024 * 1024), true),
+            None
+        );
+        assert_eq!(effective_udp_recv_buffer_size(None, None, false), None);
+    }
 
     #[tokio::test]
     async fn blocked_udp_delivery_releases_map_and_stops_after_connection_close() {
