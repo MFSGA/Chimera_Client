@@ -187,7 +187,7 @@ Shadow 必须显式启用，生产结果继续来自 Legacy；比较 target、�
 
 ## 8. 2026-11-30：Router 执行层独立切片
 
-本轮目标是将规则匹配执行与 Router/provider 构造职责分开，并把 `ref-meow` 子模块指针同步到远端 `main`。候选基于 `origin/master` `redacted-client-snapshot-0687`，不包含本地 `master` 中远端不可达的 126 个提交；原本地 `master` `redacted-client-snapshot-1180` 及工作区中的三个子模块指针改动保留在原处。参考基线为 `ref/` `2f62452678211746348b97e72fee0e78b8dc1b40`、`ref-mihomo/` `100ff73ae769c15562d6e174e88bf0da401ec4e2`、`ref-meow/` `c0bf1bd6763b9784fa7c85a0ae13dfe372981526`；已核对远端 `ref-meow` `origin/main` 最新为 `78eda596eda76d3f4df00aa0cb56a8cad4d3b0c9`（2026-11-30，`perf(anytls): bound client receive queue with a four-frame window (#1040)`）。
+本轮目标是将规则匹配执行与 Router/provider 构造职责分开，并把 `ref-meow` 子模块指针同步到远端 `main`。候选基于 `origin/master` `redacted-client-snapshot-0687`，不包含本地 `master` 相对 `origin/master` 多出的 126 个提交；原本地 `master` `redacted-client-snapshot-1180` 及工作区中的三个子模块指针改动保留在原处。参考基线为 `ref/` `2f62452678211746348b97e72fee0e78b8dc1b40`、`ref-mihomo/` `100ff73ae769c15562d6e174e88bf0da401ec4e2`、`ref-meow/` `c0bf1bd6763b9784fa7c85a0ae13dfe372981526`；已核对远端 `ref-meow` `origin/main` 最新为 `78eda596eda76d3f4df00aa0cb56a8cad4d3b0c9`（2026-11-30，`perf(anytls): bound client receive queue with a four-frame window (#1040)`）。
 
 代码分为三个可独立审查的批次：
 
