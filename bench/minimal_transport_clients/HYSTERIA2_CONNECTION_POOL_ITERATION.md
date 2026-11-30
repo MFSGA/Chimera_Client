@@ -97,3 +97,56 @@ Server 使用 `codex/hy2-gso-master-recheck-20261125`，HEAD 与本地 `origin/m
 - Server Hysteria2 listener 的 Shoes profile 源码请求 8,625,000 字节的 UDP 收发缓冲；本轮运行 Server checkout 为本地 `master` `redacted-server-snapshot-0608`，release binary SHA-256 `9fc93b3775d465b9c4f4b33528fbddecdccc5dd7832f38db414b420bae5ab982`。此处不同于更早记录的 `codex/hy2-brutal-pacing-clean-20261114` / `redacted-server-snapshot-0616` candidate；本轮实际产物按上述 SHA 标识，Server 本地 master 当时比其 `origin/master` ref `redacted-server-snapshot-0951` 落后一提交。
 - 原始矩阵见 [本机回环与直连基线结果](RESULTS_HY2_RCVBUF_2026-11-28.md)；JSON 数据在 `本机临时目录`、`本机临时目录`、`本机临时目录`、`本机临时目录`。
 - 本轮没有修改生产 Client/Server 代码、系统 sysctl 或提交/推送；保留既有脏工作区。下一步先对 Server 8 MiB socket 下的收包/软中断处理做 profile，再进入 remote node 远端交叉复测。
+
+## 2026-11-30：q4 Linux 直连自动接收缓冲建议
+
+- Client 在 Linux `DirectConnector` 的 HY2 q4+ 路径增加 1 MiB `SO_RCVBUF` 建议，仅当 `udp-recv-buffer-size` 未显式配置且未启用端口跳跃时采用；显式值优先，q1–q3 与其他 connector 不受影响。
+- 固定 CPU 0–7、Server、TLS target、generator、q4、8 条 TCP/TLS 流、内层 TLS 和 64 KiB copy buffer，完成修改前→候选→候选→修改前四格 ABBA。每格至少 15 秒。修改前下行中位数均值 10.377 Gbit/s，候选 13.783 Gbit/s（+32.8%）；Client socket drops 均值 561,743→163,657（−70.9%）。四格 CV 为 4.1%–5.4%。详细逐格吞吐、执行边界与产物哈希见 [HY2 接收缓冲结果](RESULTS_HY2_RCVBUF_2026-11-28.md)。
+- 修改前后 binary 都通过双向 1 MiB TLS 内容校验。`ss -m` 确认候选请求 1 MiB 后 Linux 实际读回 `rb=2 MiB`，修改前系统默认读回 `rb=212,992` bytes。
+- 这是本机 loopback 的持续下行收益。全双工/API p95/p99、CPU/RSS、物理 NIC 和 remote node 还未用自动策略候选重测；历史显式 1 MiB 全双工结果没有显示稳定的 API p99 改善。本轮不声称网页/API 体验或 WAN 也提升。
+- Client 自动接收缓冲建议在另一个固定 32 KiB Server 的全双工/API ABBA 中复核：q4 下行 10.732→14.045 Gbit/s（+30.9%），上行 +0.50%，Client socket drops −70.8%，API p95/p99 −14.0%/−3.1%；CPU 总秒因交付量更高而增加，按实际 GiB 归一后 Client/Server 分别下降约 5.4%/10.1%。仅有 loopback 证据，remote-host 仍待测。
+- Server relay buffer 最终保留为方向性候选：QUIC→TCP 128 KiB、TCP→QUIC 32 KiB。两组 64 路全双工/API 反向顺序 ABBA 汇总后，上传 12.886→13.105 Gbit/s（+1.70%）、下载 10.768→10.747 Gbit/s（−0.19%）、Server CPU −2.08%、API p95/p99 −18.05%/−11.64%；VmHWM 均值增加约 1.8 MiB。仅是 loopback 候选，不代表 WAN。128/128 KiB 在 64 路筛查下行与 API 尾延迟变差，已排除。完整表格、CV 和内存风险见 Client 迭代计划阶段 5a 与 Server 本机性能基线记录。
+- Server owned-buffer 两种写入原型已实测并撤回：逐 chunk direct-write 明显降速，vectored-write 无实质收益。源码中原有的 Bytes→ReadBuf 拷贝位于 Client→Server 方向，当前 profile 尚未证明它是主要热点。下一步对当前 128/32 KiB Server 候选补做长时内存和 remote-host 线路测试，再做 GSO/GRO 单变量测试。
+
+## 2026-11-30：生产 Client q1/q4/q8 官方服务端复核
+
+为判断固定连接池是否应改变缺省值，使用同一 direct-core Client 与官方 Hysteria Server，在 loopback 对 q1、q4、q8 做全双工/API 混合负载；另以单业务流检查低并发开销。官方 Server 二进制内嵌版本字段均为 `Unknown`，这里只报告固定二进制哈希，不推断版本。
+
+**8 路混合负载。** Client 使用 q1/q4/q8 三个显式配置；所有组均显式请求 1 MiB UDP receive buffer，Linux socket 读回 2 MiB，消除缓冲配置差别。每格 8 条 SOCKS TCP 流，每流上下行各 64 MiB，内层 TLS、TCP_NODELAY、15 秒最低测量，完整校验传输内容；同时运行 4 条持久 HTTPS API 探针连接、合计 80 请求/秒。q1 累计 4 格，q4/q8 各 7 格，来自三轮交错顺序复测。所有吞吐格全量校验通过，API 请求无错误。
+
+| QUIC 连接数 | 格数 | 上传均值 | 下载均值 | API p95 / p99 均值 | Client+Server CPU / 双向 GiB | Client UDP drops / 格均值 |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 4 | 3.662 Gbit/s | 7.222 Gbit/s | 17.78 / 40.20 ms | 5.794 s/GiB | 0 |
+| 4 | 7 | 7.365 Gbit/s | 9.604 Gbit/s | 63.15 / 107.59 ms | 5.581 s/GiB | 99 |
+| 8 | 7 | 7.552 Gbit/s | 9.700 Gbit/s | 22.58 / 42.83 ms | 5.629 s/GiB | 167 |
+
+相对 q1，q4 的上传/下载均值分别高约 101%/33%，q8 高约 106%/34%。q8 相对 q4 的吞吐只高约 2.5%/1.0%，但 API p95/p99 低约 64%/60%；代价是 Client+Server CPU/GiB 点估计高约 0.9%，且 drops 更多。各组格间 CV 分别为：q1 上传/下载 0.89%/2.01%，q4 1.85%/2.71%，q8 1.23%/1.24%。这些百分位数是逐格百分位的均值，不是请求级合并分位数。
+
+两格带进程内存采样的重复中，8 路压力下 Client 平均 VmHWM 为 q1 27.2 MiB、q4 80.9 MiB、q8 109.1 MiB；q4/q8 平均测后 RSS 为 64.1/61.9 MiB。该进程级 VmHWM 包含运行期所有分配，不能将差值全部归因于 QUIC 会话，也不能外推到低并发或其他平台。三组每进程 fd 数均为 11；连接池共享一个 UDP socket，QUIC 会话数不等于 UDP socket/fd 数。
+
+**单业务流复核。** 同一 Client、Server、配置、API 负载和 receive buffer，改为单条全双工 SOCKS TCP/TLS 流，每种连接数两格、仍至少测 15 秒并全量校验。
+
+| QUIC 连接数 | 上传均值 | 下载均值 | API p95 / p99 均值 | Client CPU / 双向 GiB | drops |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 2.937 Gbit/s | 5.450 Gbit/s | 12.88 / 42.88 ms | 2.207 s/GiB | 0 |
+| 4 | 2.865 Gbit/s | 5.522 Gbit/s | 14.96 / 41.45 ms | 2.276 s/GiB | 0 |
+| 8 | 2.878 Gbit/s | 5.549 Gbit/s | 7.24 / 29.36 ms | 2.273 s/GiB | 0 |
+
+单流 q1/q4/q8 吞吐差别很小，未复现固定池在高并发时的显著收益。结合 q4 的 API 尾延迟回退、q8 的峰值内存点估计和单流结果，**保留 q1 缺省**；多流批量场景可显式选 q4，若更关注官方 Server 上混合负载的 API 尾延迟，可单独比较 q8。当前数据都是本机 loopback，不代表 WAN 最佳值。
+
+因此下一个客户端实现项从“改全局默认”改为“按活跃并发渐进扩池”：初始保持一个已认证会话，压力升高时扩到受限上限，空闲时回收多余会话。实现前要先定义扩池阈值和在途流计数生命周期；验证中必须覆盖并发冷启动、取消与回收、切网、成员掉线、端口跳跃/obfs/链式 connector、API p95/p99 与 RSS。若不能在保持单流资源水平的同时达到 q4/q8 多流吞吐，则不合入自动扩池。
+
+本轮的 Client AWS-LC direct-core 二进制 SHA-256 为 `d5b0b9f9a9d97c268efcef7a56b2184fe067e526f32065dc0727b6cf4e6d3c35`；官方 Server SHA-256 为 `bfa2c7b1d942c2dc5f0f84dbf4e6b2b1c1be291784b127db269858ff1be4da1d`，版本元数据 unknown；generator SHA-256 `7989d7f5302cfef4ab954474025839b4bfabfcb1d1c53fd323ffc7b50d1b6e5f`。配置和原始 JSON 保留在本机临时目录，未复制进仓库。
+
+## 2026-11-30：并发建池认证原型评估后撤回
+
+源码原型把 `HysteriaClient::connect_many` 的 QUIC 握手与 H3 认证从串行改为共享 Endpoint 上并发，并加了屏障测试：只有两个认证请求都到达后服务端才放行。原型通过该测试，现有取消和认证拒绝清理测试也通过。随后用旧/新 release direct-core Client、同一官方 Server 与 SOCKS `CONNECT` 请求，测首次请求完成耗时；每个 q 和实现各 6 次，顺序做 counterbalance。计时包括客户端建池认证和远端 TCP CONNECT，不传输业务 payload。
+
+| QUIC 连接数 | 串行中位数 / 均值 | 并发中位数 / 均值 | 中位数变化 |
+|---:|---:|---:|---:|
+| 4 | 31.460 / 31.522 ms | 31.099 / 32.356 ms | −1.15% |
+| 8 | 34.434 / 34.575 ms | 33.879 / 34.076 ms | −1.61% |
+
+回环下的差异小于可接受的优化阈值，q4 并发版本还有一个 38.669 ms 离群值；这既不是数据面吞吐收益，也没有验证高 RTT 下的收益。并发握手会把认证请求集中成一批，对 WAN 高 RTT 可能减少串行等待，但需要真实链路或隔离的 RTT 注入复核。因此本原型**已从源码撤回**，不作为本轮产品优化；没有通过“有稳定可测收益”的验收。
+
+串行/并发 Client 二进制 SHA-256 分别为 `d5b0b9f9a9d97c268efcef7a56b2184fe067e526f32065dc0727b6cf4e6d3c35` / `2e371c281c92d9d5b8f9d91e2c771a58e4d1e5d688514e87d3786f59b26699da`；官方 Server 固定 SHA-256 `bfa2c7b1d942c2dc5f0f84dbf4e6b2b1c1be291784b127db269858ff1be4da1d`，版本元数据 unknown。测试固定进程 CPU 亲和性；原始单次计时留在本机临时目录，不含真实凭据或远端地址。
