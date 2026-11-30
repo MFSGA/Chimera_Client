@@ -791,6 +791,7 @@ async fn failed_data_plane_reload_preserves_active_fake_ip_dns_owner() {
     // exists; some platforms reject the occupied SOCKS bind immediately.
     let start = tokio::time::Instant::now();
     let mut probes = 0_usize;
+    let mut api_probes = 0_usize;
     let mut leaked_candidate_answer = false;
     let mut leaked_control_answer = false;
     while !reloading.is_finished() && start.elapsed() < Duration::from_secs(3) {
@@ -805,7 +806,8 @@ async fn failed_data_plane_reload_preserves_active_fake_ip_dns_owner() {
         }
         // The replacement controller can be ready *before* the data plane.
         // Its /dns/query route must also reject unpublished resolver policy.
-        if probes.is_multiple_of(3) {
+        if probes == 1 || probes.is_multiple_of(3) {
+            api_probes += 1;
             let control_url: hyper::Uri = format!(
                 "http://127.0.0.1:{api_port}/dns/query?name=transient.reload.invalid&type=A"
             )
@@ -840,6 +842,12 @@ async fn failed_data_plane_reload_preserves_active_fake_ip_dns_owner() {
         http::StatusCode::INTERNAL_SERVER_ERROR,
         "occupied SOCKS port must fail replacement after preparation"
     );
+    if probes > 0 {
+        assert!(
+            api_probes > 0,
+            "candidate controller was not probed during the observed reload window"
+        );
+    }
     assert!(
         !leaked_candidate_answer,
         "candidate Fake-IP policy served a DNS answer before the failed reload rolled back"
