@@ -65,7 +65,7 @@ q1 下吞吐提升只有约 1.7%，但 4 MiB 请求完全消除了采样到的�
 
 ## 基线、构建与边界
 
-- 主机：x86-64 processor，Linux version omitted，CPU 0–7。
+- 本机 loopback；各对照使用相同 CPU 亲和性。具体硬件型号、系统版本与 CPU 编号省略。
 - Chimera Client 源码基线：`redacted-client-snapshot-1661`，工作区包含未提交改动。协议核心客户端 SHA-256：`c5032295a6ada352606ce237b36a19b6cdf8ac7c8168a3b2d4ef7dd5cfea5836`。
 - Chimera Server 源码基线：`redacted-server-snapshot-0951`，工作区包含未提交改动；测量二进制 SHA-256：`e73b74d176bd50913c1d49240458cff308a3be361b0fdb1b87a817cff8421a7c`。
 - 官方服务端：Hysteria 2.14.0，SHA-256：`244242b0aa9aed0cd404c5e44034efc4043c5c464bd67a1bd2c05472e2e81c64`。
@@ -81,7 +81,7 @@ q1 下吞吐提升只有约 1.7%，但 4 MiB 请求完全消除了采样到的�
 
 本节补上生产 `clash-lib` Hysteria2 Handler 的 socket 接收缓冲验证。没有改生产代码或系统 sysctl；用仅作用于测试客户端进程的临时 `LD_PRELOAD` shim，在创建 UDP socket 时调用 `setsockopt(SO_RCVBUF)`。4 MiB 请求在当前 Linux 上通过 `getsockopt` 实测为 8 MiB。
 
-固定条件为本机 loopback、生产 Handler、Chimera Server 二进制、BBR、q4、8 条 SOCKS TCP 流、每流 64 MiB 下载、内层 TLS、CPU 0–7。四个 15 秒单元按 default → 4 MiB → 4 MiB → default 顺序运行；每格 generator CV 为 2.6%–4.1%。本轮另做 q4、4 条流、上下行各 1 MiB 的 `--full-verify` smoke，通过。
+固定条件为本机 loopback、生产 Handler、Chimera Server 二进制、BBR、q4、8 条 SOCKS TCP 流、每流 64 MiB 下载、内层 TLS 和相同 CPU 亲和性。四个 15 秒单元按 default → 4 MiB → 4 MiB → default 顺序运行；每格 generator CV 为 2.6%–4.1%。本轮另做 q4、4 条流、上下行各 1 MiB 的 `--full-verify` smoke，通过。
 
 | Client UDP `SO_RCVBUF` | 下载中位数（每格） | ABBA 均值 | 单格 CV | 系统 `Udp.RcvbufErrors` 均值 / 15 秒 |
 | --- | ---: | ---: | ---: | ---: |
@@ -99,7 +99,7 @@ q1 下吞吐提升只有约 1.7%，但 4 MiB 请求完全消除了采样到的�
 
 ## 生产配置 q4 接收缓冲 ABBA（已加入 opt-in 配置）
 
-随后将 `udp-recv-buffer-size` 接入生产 HY2 配置，并用新构建的直接 Handler 客户端运行六格 ABBA。配置值仅改变 socket receive buffer；同一 q4 配置、BBR、8 条 SOCKS TCP 流、每流 64 MiB 下载、内层 TLS、TCP_NODELAY、65536-byte relay buffer、CPU 0–7、固定 Server、源站、generator 与目标地址。每格至少 15 秒，按默认 → 1 MiB → 4 MiB → 4 MiB → 1 MiB → 默认顺序。表中吞吐为每格多次交付量测量的中位数，CV 是格内运行波动。
+随后将 `udp-recv-buffer-size` 接入生产 HY2 配置，并用新构建的直接 Handler 客户端运行六格 ABBA。配置值仅改变 socket receive buffer；同一 q4 配置、BBR、8 条 SOCKS TCP 流、每流 64 MiB 下载、内层 TLS、TCP_NODELAY、65536-byte relay buffer、相同 CPU 亲和性、固定 Server、源站、generator 与目标地址。每格至少 15 秒，按默认 → 1 MiB → 4 MiB → 4 MiB → 1 MiB → 默认顺序。表中吞吐为每格多次交付量测量的中位数，CV 是格内运行波动。
 
 | 请求 `udp-recv-buffer-size` | 两格下载 Gbit/s（CV） | 均值 | Client CPU（平均核心数） | Client VmHWM | Client socket drops = 全局 `Udp.RcvbufErrors` / 15 秒 |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -109,11 +109,11 @@ q1 下吞吐提升只有约 1.7%，但 4 MiB 请求完全消除了采样到的�
 
 1 MiB 档达到 4 MiB 档吞吐均值的 **95.1%**。1 MiB 和 4 MiB 相对默认分别快 **31.8%**、**38.6%**；平均 drops 分别下降 **71.7%**、**98.5%**。此最终 ABBA 的六格中，`ss -m` 的 Client socket `d` 与系统 `/proc/net/snmp` `Udp.RcvbufErrors` 增量逐格完全相等，定位证据比此前 preload 试验更直接。独立完整内容 smoke 又确认三档实际 `rb` 分别为 212,992、2,097,152、8,388,608 bytes，三档均完成双向各 1 MiB 的 `--full-verify`。
 
-客户端进程 CPU 随吞吐升高（约 1.85 → 2.09 → 2.15 核），VmHWM 读数约增加 7–10 MiB。VmHWM 是整个 benchmark 进程的峰值，未对用户态堆与内核 socket 内存做归因，不能视为精确的缓冲区内存成本。Server 与目标进程也固定在 CPU 0–7，但本表只记录 Client CPU。单格 CV 为 4.9%–6.2%，默认两格相差 3.5%，1 MiB 两格相差 0.3%，4 MiB 两格相差 0.8%。
+客户端进程 CPU 随吞吐升高（约 1.85 → 2.09 → 2.15 核），VmHWM 读数约增加 7–10 MiB。VmHWM 是整个 benchmark 进程的峰值，未对用户态堆与内核 socket 内存做归因，不能视为精确的缓冲区内存成本。Server 与目标进程使用同一 CPU 亲和性，本表只记录 Client CPU。单格 CV 为 4.9%–6.2%，默认两格相差 3.5%，1 MiB 两格相差 0.3%，4 MiB 两格相差 0.8%。
 
 ### q1/q8 缓冲档位重复 ABBA
 
-使用相同的 production Handler Client、固定 Server、target、generator、8 条 TCP 流、每流 64 MiB 下载、BBR、内层 TLS 和 CPU 0–7。q1/q8 各自按 counterbalanced 顺序重复两格，每格约 15 秒。表中速率为两格单格中位数的平均，CV 为各格内部 CV；socket drops 由 `ss -m` 采样，且逐格与系统 `Udp.RcvbufErrors` 增量相等。所有 Server UDP socket drops 均为 0。
+使用相同的 production Handler Client、固定 Server、target、generator、8 条 TCP 流、每流 64 MiB 下载、BBR、内层 TLS 和 CPU 亲和性。q1/q8 各自按 counterbalanced 顺序重复两格，每格约 15 秒。表中速率为两格单格中位数的平均，CV 为各格内部 CV；socket drops 由 `ss -m` 采样，且逐格与系统 `Udp.RcvbufErrors` 增量相等。所有 Server UDP socket drops 均为 0。
 
 | QUIC pool | Client UDP 缓冲请求 | 下载 Gbit/s（两格） | 均值 | Client socket drops / 15 秒（两格） | Client / Server CPU（核） |
 | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -128,7 +128,7 @@ q1 的平均速率从默认到 4 MiB 只提高 **1.6%**，两格差异和格内�
 
 ### q1 单 QUIC 连接的 TCP 流并发
 
-固定 q1、请求 4 MiB `SO_RCVBUF`（本机实际 `rb=8 MiB`）、BBR、生产 Handler、64 MiB/流下载，TCP 流数按 1→2→4→8→8→4→2→1 运行，每格约 15 秒。Client、Server、target 和 generator 固定在 CPU 0–7。Server 使用本地 checkout 的生产 release binary；另有 q1 双向各 1 MiB 的完整内容 smoke。
+固定 q1、请求 4 MiB `SO_RCVBUF`（本机实际 `rb=8 MiB`）、BBR、生产 Handler、64 MiB/流下载，TCP 流数按 1→2→4→8→8→4→2→1 运行，每格约 15 秒。Client、Server、target 和 generator 使用相同 CPU 亲和性。Server 使用本地 checkout 的生产 release binary；另有 q1 双向各 1 MiB 的完整内容 smoke。
 
 | TCP 流数 | 下载 Gbit/s（两格） | 均值 | Client CPU（核） | Server CPU（核） | Client / Server socket drops |
 | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -193,7 +193,7 @@ Client 增大接收缓冲后，双向负载的下载吞吐提高，Client drops 
 
 ### 同一 TLS 源站直连控制
 
-停掉代理 Client/Server 后，仍使用同一 TLS payload target、generator、8 并发、每流上传/下载 64 MiB、TLS、TCP_NODELAY、64 KiB buffer 和 CPU 0–7；直接连接 target，不经 SOCKS 或 HY2。每格至少 15 秒。
+停掉代理 Client/Server 后，仍使用同一 TLS payload target、generator、8 并发、每流上传/下载 64 MiB、TLS、TCP_NODELAY、64 KiB buffer 和相同 CPU 亲和性；直接连接 target，不经 SOCKS 或 HY2。每格至少 15 秒。
 
 | 直连单元 | 上传 Gbit/s (CV) | 下载 Gbit/s (CV) |
 | --- | ---: | ---: |
@@ -201,7 +201,7 @@ Client 增大接收缓冲后，双向负载的下载吞吐提高，Client drops 
 | 2 | 24.610 (2.6%) | 23.544 (1.4%) |
 | 均值 | 24.862 | 23.690 |
 
-这表明目标和明文到 TLS 源站的本机回环链路至少可以交付约 23.7 Gbit/s 下载，高于本次 q4 + 4 MiB 的 14.0 Gbit/s；目标不是这组代理结果的直接吞吐上限。59.2% 只描述本机同负载的两个独立矩阵之比，代理测试多了 Client/Server 进程并共享 CPU 0–7，不能解释为跨平台代理效率。
+这表明目标和明文到 TLS 源站的本机回环链路至少可以交付约 23.7 Gbit/s 下载，高于本次 q4 + 4 MiB 的 14.0 Gbit/s；目标不是这组代理结果的直接吞吐上限。59.2% 只描述本机同负载的两个独立矩阵之比，代理测试多了 Client/Server 进程并共享 CPU 资源，不能解释为跨平台代理效率。
 
 这组结果验证了生产配置到 DirectConnector UDP socket 的设置路径，并确认 q4 本机回环下 1 MiB 已接近 4 MiB 的吞吐。它仍不能证明 WAN、q1 默认连接、短连接、前台延迟、长时间运行或端口跳跃链路的收益；因此配置仍为 opt-in，默认行为不变。
 
@@ -209,7 +209,7 @@ Client 增大接收缓冲后，双向负载的下载吞吐提高，Client drops 
 
 为定位 Server 在当前 8 MiB socket 下的剩余丢包，基于 Server master `redacted-server-snapshot-0706` 构建了独立 profile binary：`minimal-hysteria`、release 优化、debug symbols、frame pointers；profile binary SHA-256 为 `02509609c88896e8d4356439c32414f66aaa36af4949829f1467ce4080b0b15f`。它只用于采样，吞吐结果不与普通 release binary 比较。
 
-35 秒本机 loopback q4 全双工采样使用 8 条 TCP TLS 流、每流双向 64 MiB、Client 请求 4 MiB receive buffer、CPU 0–7。Server profile 记录约 4,000 个 `cycles:u` 样本，丢样为 0。自采样占比如下：
+35 秒本机 loopback q4 全双工采样使用 8 条 TCP TLS 流、每流双向 64 MiB、Client 请求 4 MiB receive buffer，并固定测试进程的 CPU 亲和性。Server profile 记录约 4,000 个 `cycles:u` 样本，丢样为 0。自采样占比如下：
 
 | Server 自身采样热点 | 样本占比 | 观察到的调用路径 |
 | --- | ---: | --- |
@@ -232,7 +232,7 @@ Server vendored Quinn 的 `quinn-proto/src/connection/streams/state.rs` 在 `wri
 | Server | 0 | 11,893 | 11,893 |
 | 合计 | — | — | 16,944 |
 
-本格系统 `/proc/net/snmp` 的 `Udp.RcvbufErrors` 也增加 **16,944**，与两端 socket drop 增量精确相等；Server 占本格丢包约 **70.2%**，约为 Client 的 **2.35 倍**。同一时段 `NET_RX` softirq 在 CPU 0–7 共增加 2,856,407 次，在 CPU 8–15 共增加 840 次。测试进程都绑定 CPU 0–7，因此这与 loopback 接收处理集中在测试核相符；softirq 计数是系统级关联证据，不是按进程归因。
+本格系统 `/proc/net/snmp` 的 `Udp.RcvbufErrors` 也增加 **16,944**，与两端 socket drop 增量精确相等；Server 占本格丢包约 **70.2%**，约为 Client 的 **2.35 倍**。同一时段系统级 `NET_RX` softirq 计数合计增加 2,857,247 次；这是系统级关联证据，不是按进程归因，也不公开 CPU 分布。
 
 上述 profile run 的业务速率中位数为下行 12.714、上行 11.878 Gbit/s；socket 归因复测为 13.089 / 12.222 Gbit/s。它们启用了 profiler，**只用于说明负载规模，不作为性能表中的正式吞吐结果**。没有启用 API 前台请求。
 
@@ -251,7 +251,97 @@ Ring Client SHA-256 `78bba91a65ebbdabf9601eef6dfb422b4f04f430319df5446def51bb56e
 
 ## 当前下一步
 
-1. Server profile 和逐 socket drops 归因已完成。当前主要本机 CPU 成本是 AES-GCM 与 Quinn packet buffer copy；本次负载没有使用 GSO/GRO，已有 `recvmmsg` 批量收包。先在隔离环境分别 ablate copy 路径与 crypto backend，保留协议互通、全内容校验和 p99 回归。
-2. Ring 的 CPU/GiB 点估计较低，但吞吐差异小于格内 CV；下一步先用生产 Handler 和前台 API 混合负载复核 Ring/AWS-LC，再决定是否增加 HY2 专属 provider 选择。
+1. Server profile 和逐 socket drops 归因已完成，热点包括 AES-GCM 与 Quinn packet buffer copy。此前 profiler 没有做 GSO/GRO 开关对照；本机 Server GSO/GRO 单变量 ABBA 已补在 Chimera_Server 的 HY2 基线记录中，关闭后 GSO 下行约低 55.5%、GRO 上行约低 52.0%；生产默认路径已启用两者，不需要再加重复开关。下一步仍可在隔离构建中分别 ablate packet copy 与 crypto backend，并检查 API p99 与完整交付。
+2. Ring 的 Client CPU/GiB 点估计较低，但吞吐差异小于格内 CV；用生产 Handler 和前台 API 混合负载复核 Ring/AWS-LC 后，再决定是否增加 HY2 专属 provider 选择。
 3. 当前主机 `net.core.rmem_max=4,194,304`，普通进程没有 `CAP_NET_ADMIN`，因此未测试超过实际 8 MiB 的 socket buffer，也未改全局 sysctl。需要更大接收队列时应在独立、有管理员授权的机器上测。
 4. 完成本机代码路径对照后，再用相同 Client、Server 和负载复跑 Client → remote node；直连出口与经代理下载分开记录，并对下载内容做完整校验。此前 **remote node → OVH** 直连出口结果不作为 Client → remote node 代理成绩。
+
+## 2026-11-30：Linux q4 接收缓冲自动建议 ABBA
+
+在上述 opt-in 缓冲实现基础上，候选 Client 增加了有限的自动建议：Linux 直连 `DirectConnector`、未设置 `udp-recv-buffer-size`、未启用端口跳跃且 `quic-connections >= 4` 时请求 1 MiB；显式配置优先。q1–q3、端口跳跃和不支持安全调 socket 的其他 connector 保持系统默认。本节用修改前后 direct-core release binary 验证实际行为与本机 q4 下载 goodput。
+
+**环境与负载。** Client、Chimera Server、TLS payload target 和 generator 在所有对照格使用相同 CPU 亲和性；具体硬件型号、系统版本和 CPU 编号省略。Server 使用 `minimal-hysteria` release profile，HY2 与 TCP payload target 均在本机 loopback。每格使用 q4、8 条 SOCKS TCP/TLS 流，每条每轮上传 1 MiB、下载 64 MiB，内层 TLS、TCP_NODELAY、64 KiB generator buffer，至少测量 15 秒。顺序为旧版→候选→候选→旧版（ABBA）；每格产生 33–45 个测量轮次。四格均未启用 payload 全量校验以减少测量期开销，修改前后均另行通过双向 1 MiB `--full-verify` smoke。
+
+| 顺序 | Client | 下载中位数 | 格内 CV | Client UDP socket drops | 完成交付量（上传/下载） |
+| --- | --- | ---: | ---: | ---: | ---: |
+| A1 | 修改前，默认缓冲 | 10.489 Gbit/s | 5.4% | 570,789 | 272 MiB / 17,408 MiB |
+| B1 | 候选，自动请求 1 MiB | 13.819 Gbit/s | 5.0% | 166,879 | 352 MiB / 22,528 MiB |
+| B2 | 候选，自动请求 1 MiB | 13.746 Gbit/s | 5.3% | 160,435 | 360 MiB / 23,040 MiB |
+| A2 | 修改前，默认缓冲 | 10.264 Gbit/s | 4.1% | 552,696 | 264 MiB / 16,896 MiB |
+
+两格中位数均值从 **10.377 Gbit/s** 增至 **13.783 Gbit/s**，提升 **32.8%**；socket drops 均值从 **561,743** 降至 **163,657**，下降 **70.9%**。这是 Client UDP 接收队列对同机 q4 下行的直接结果；不是 WAN 表现，也不能归因于 Server 代码。Linux `ss -m` 在候选 socket 上读回 `rb=2,097,152` bytes（请求值 1 MiB）；修改前读回默认 `rb=212,992` bytes。每格测量后读取对应进程 socket 的 `d` 计数。内容 smoke 确认修改前后都完整交付双向各 1 MiB。
+
+统计口径复核：表格按每格 JSONL 中的逐轮 `run` 记录计算中位数，未使用末尾 `summary` 字段。A1 逐轮中位数为 10,488.914 Mbps、summary 为 10,488.974 Mbps；B1 分别为 13,818.559 Mbps 和 13,830.001 Mbps。两处差异均不改变表中四格结果的排序或总体增幅；原始 summary 与逐轮记录的统计不完全一致原因尚未查明，因此本表明确以逐轮记录为准。
+
+产物身份：Client 源码 HEAD `954a66541d5b64846ece6372f0c6acad63bec44f`；修改前/候选 direct-core release Client SHA-256 分别为 `6856548a7e0ac0d82d3092853e5640f60609530c3fc4aba2009e94d3a3263e4a` / `d5b0b9f9a9d97c268efcef7a56b2184fe067e526f32065dc0727b6cf4e6d3c35`。Server 源码 `master`/`origin/master` 同为 `redacted-server-snapshot-0801`，工作区干净；`minimal-hysteria` Server binary SHA-256 `7f2ccae65966cca7c2daf64d5183ad555dbc3a166b1467782364aec0904db6f3`。TLS target SHA-256 `dfeab347492d4c7db84bb97397e6cb251a9072892c83dec56a100fce21a265d8`；generator SHA-256 `7989d7f5302cfef4ab954474025839b4bfabfcb1d1c53fd323ffc7b50d1b6e5f`。临时配置、证书和原始日志未复制进仓库。
+
+相关验证：`cargo test -p clash-lib --features hysteria hysteria2`（24 项通过）、`cargo fmt --all -- --check`、`git diff --check`；修改前和候选 direct-core release binaries 均通过上述 TLS 内容 smoke。generator 的单格命令形状如下，临时 Client/Server 配置和测试证书只在本机生成：
+
+```sh
+taskset -c '<固定 CPU 集合>' bench/chimera_perf/target/release/generator \
+  --target 127.0.0.1:52080 --socks5 127.0.0.1:52101 \
+  --label hy2-auto-buffer-abba \
+  --upload-bytes 1048576 --download-bytes 67108864 \
+  --concurrency 8 --warmup 0 --runs 1 --duration-secs 15 \
+  --buffer-size 65536 --inner-tls --tcp-nodelay \
+  --tls-server-name hy2.bench.invalid --output result-a1.jsonl
+```
+
+每格使用独立的 `--output` 文件名；命令中的临时路径仅作示例。
+
+**边界与下一步。** 上表单向矩阵只测 loopback 持续下行，不代表物理 NIC 或 WAN。本节后续全双工/API ABBA 已补齐，结果见下节；仍未测 q1–q3、非 Linux、端口跳跃、代理链、物理 NIC 或 remote node。自动建议只对 q4+ Linux 直连路径生效；remote-host 复核完成前，不把它描述成跨网络普遍增益。
+
+### Client 自动接收缓冲的全双工/API 复核
+
+为验证单向吞吐是否以全双工、CPU 或前台延迟回退为代价，固定 Server 为原始 32 KiB release binary，使用修改前 Client → 候选 → 候选 → 修改前 Client 顺序。q4、8 条并发 SOCKS TCP/TLS 流，每流上下行各 64 MiB，测量 15 秒；同时维持 4 条 HTTP/1.1 API 连接、每条 10 请求/秒。每格先通过双向 1 MiB `--full-verify` smoke。全程仅 loopback，服务端未改动。
+
+| 指标 | 修改前默认接收缓冲 | q4 自动请求 1 MiB | 变化 |
+|---|---:|---:|---:|
+| 下载中位数 | 10.732 Gbit/s | 14.045 Gbit/s | +30.9% |
+| 上传中位数 | 13.816 Gbit/s | 13.885 Gbit/s | +0.50% |
+| Client UDP socket drops / 格 | 314,922 | 91,990 | −70.8% |
+| API p95 / p99 | 22.694 / 30.036 ms | 19.509 / 29.104 ms | −14.0% / −3.1% |
+| API 请求 / 格 | 612 平均，604–620 | 626 平均，624–628 | 全部成功、零错误 |
+| Client CPU 秒 / 15 秒 | 36.960 | 40.945 | +10.8% |
+| Server CPU 秒 / 15 秒 | 35.095 | 36.945 | +5.3% |
+| Client CPU 秒 / 实际交付 GiB | 1.803 | 1.706 | −5.4% |
+| Server CPU 秒 / 实际交付 GiB | 1.712 | 1.539 | −10.1% |
+
+CPU/GiB 按 generator summary 的实际上下行交付字节求和后计算；单格 15 秒交付量基线约 20–21 GiB，候选约 24 GiB。总 CPU 秒提高伴随明显更多的下行交付，按业务量归一后两端 CPU 效率改善。API p95/p99 是两格的逐格百分位数平均值；所有四格分别成功交付 604–628 次请求，错误为 0。
+
+Client 本地 UDP socket 在测前读回旧版 `rb=212,992` bytes、候选 `rb=2,097,152` bytes。每格测后 drops 为旧版 326,614/303,230、候选 92,614/91,366。候选下载提升与接收队列丢弃下降同时出现；上行保持接近，说明该设置的收益主要落在 Client QUIC 下行接收队列。
+
+产物身份：修改前 Client 从 `954a66541d5b64846ece6372f0c6acad63bec44f` 的干净 detached worktree 用 `--locked --no-default-features --features hy2-core` 构建，SHA-256 `6856548a7e0ac0d82d3092853e5640f60609530c3fc4aba2009e94d3a3263e4a`；候选同构建选项、包含未提交自动缓冲代码，SHA-256 `d5b0b9f9a9d97c268efcef7a56b2184fe067e526f32065dc0727b6cf4e6d3c35`。Server 固定旧 32 KiB binary SHA-256 `7f2ccae65966cca7c2daf64d5183ad555dbc3a166b1467782364aec0904db6f3`；generator `7989d7f5302cfef4ab954474025839b4bfabfcb1d1c53fd323ffc7b50d1b6e5f`；payload target `dfeab347492d4c7db84bb97397e6cb251a9072892c83dec56a100fce21a265d8`。原始日志和临时配置留在本机临时目录，未纳入仓库。
+
+### 2026-11-30：更新 Server 与官方 Server 交叉复核
+
+为确认旧 32 KiB Server 上的吞吐提升是否能迁移到新 Server，固定 Client 源码基线和两份 direct-core release 二进制，使用 `默认→自动→自动→默认` 顺序，分别连 Chimera Server cap16 和本机官方 Hysteria Server。每格 q4、8 条 SOCKS TCP/TLS 全双工流、每流上下行各 64 MiB，至少测 15 秒并完整校验；同时维持 4 条持久 HTTPS API 连接，每条每秒 20 次请求。四格均完整交付，API 无错误。所有数据仍为 loopback。
+
+| 服务端 | Client 缓冲 | 上传均值 | 下载均值 | 两格 Client UDP drops 合计 | 两格 API p95 均值 | 双向代理 CPU/GiB |
+|---|---|---:|---:|---:|---:|---:|
+| Chimera Server cap16 | 默认 | 9.883 Gbit/s | 9.191 Gbit/s | 7,690 | 3.07 ms | 4.506 s/GiB |
+| Chimera Server cap16 | 自动 1 MiB 请求 | 9.802 Gbit/s | 9.136 Gbit/s | 0 | 3.22 ms | 4.566 s/GiB |
+| 官方 Hysteria Server | 默认 | 7.501 Gbit/s | 9.870 Gbit/s | 169,266 | 60.00 ms | 5.459 s/GiB |
+| 官方 Hysteria Server | 自动 1 MiB 请求 | 7.480 Gbit/s | 9.761 Gbit/s | 97 | 63.94 ms | 5.525 s/GiB |
+
+该轮 Linux socket 实际读回默认 `SO_RCVBUF=212,992` bytes、候选 `2,097,152` bytes。自动设置在两个服务端下都显著减少 Client socket drops，但下载均值分别变化 −0.60% 和 −1.11%，CPU/GiB 点估计分别增加约 1.3% 和 1.2%；当前结果不支持把自动设置描述为吞吐优化。Chimera Server 的两格 API p95 为 3.18/2.95 ms（默认）、3.84/2.60 ms（候选）；API p99 有单格 40.87 ms 离群点，因此不据两格均值声称 p99 改善。官方 Server 两格 API p99 为 96.37/114.74 ms 与 103.22/106.79 ms，候选 p95 点估计更高。两种 Client 的 API 均零错误。官方 Server 二进制 SHA-256 为 `bfa2c7b1d942c2dc5f0f84dbf4e6b2b1c1be291784b127db269858ff1be4da1d`；该二进制内嵌版本信息为 unknown，故这里只用于同一二进制内的 A/B，不标注官方版本号。Chimera Server 源码为 `redacted-server-snapshot-0090`，release binary SHA-256 `74c734c32f6ffc1fa435d6032c3a8b293b14de7f742cf639b71885652c872bbb`。Client 默认/候选二进制、generator、target 哈希沿用上文产物身份。
+
+因此，q4 自动缓冲目前可确认的是降低高负载下的 Client 内核 UDP drops；在已优化的 Chimera Server 和官方 Server loopback 下没有测到吞吐提升，且约增加 1.8 MiB 的 socket 接收缓冲。保留其作为丢包缓解候选，吞吐收益仍限于旧 32 KiB Server 的已记录场景；remote-host/WAN、低内存压力和多实例总内存影响仍需单独验证。
+
+### 2026-11-30：HY2 Ring 与 AWS-LC provider 混合负载复核
+
+使用同一 Client 源码和配置分别构建 `hy2-core-ring` 与 `hy2-core`（AWS-LC），每个 backend 两次四格顺序组：先 Ring→AWS-LC→AWS-LC→Ring，再 AWS-LC→Ring→Ring→AWS-LC。Server 固定 Chimera Server cap16；两版 Client 都启用同一 q4 自动缓冲逻辑；每格沿用 8 路全双工、每流上下行各 64 MiB、至少 15 秒、完整校验和 4 路 HTTPS API 探针。四格均完整交付，API 零错误，socket drops 全为 0。
+
+| 指标 | AWS-LC | Ring | Ring 相对变化 |
+|---|---:|---:|---:|
+| 上传格中位数均值 | 9.729 Gbit/s | 9.499 Gbit/s | −2.36% |
+| 下载格中位数均值 | 8.940 Gbit/s | 9.094 Gbit/s | +1.71% |
+| Client CPU / 双向 GiB | 2.410 s/GiB | 2.282 s/GiB | −5.3% |
+| Client+Server CPU / 双向 GiB | 4.632 s/GiB | 4.481 s/GiB | −3.3% |
+| API p95，四格平均 | 3.48 ms | 2.46 ms | −29% |
+| API p99，四格中位数 | 40.88 ms | 40.88 ms | 约 0% |
+| release 二进制大小 | 5,306,384 bytes | 4,450,112 bytes | −16.1% |
+
+下载格均值提升小于逐格 2.9%–6.0% 的 CV；上传格均值反向下降，且 Ring 格间上传波动更大。API p95 的四格点估计都偏向 Ring，但 p99 逐格值含 4.51–40.93 ms 的离散变化，暂不把尾延迟改善归因于 provider。Ring 的 CPU/GiB 与二进制大小点估计更好，值得保留为专用 HY2 provider 候选；当前证据不足以改变产品全局 provider 默认值，也不足以声称净吞吐提升。若后续要改，应先设计仅影响 HY2/Quinn TLS 的 provider 选择，再验证其他 TLS、REALITY 和 XHTTP 不受影响。
+
+产物身份：Ring direct-core Client SHA-256 `5781f73098a8304c458c75a2cdf2b89748d0765b5d3098af207fc51e0df69851`；AWS-LC Client SHA-256 `d5b0b9f9a9d97c268efcef7a56b2184fe067e526f32065dc0727b6cf4e6d3c35`。Server、generator 和 TLS payload target 哈希与上一节一致。测试为本机 loopback，不代表物理网卡或 remote-host/WAN。
