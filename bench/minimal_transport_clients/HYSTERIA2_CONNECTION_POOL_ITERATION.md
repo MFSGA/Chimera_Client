@@ -101,7 +101,7 @@ Server 使用 `codex/hy2-gso-master-recheck-20261125`，HEAD 与本地 `origin/m
 ## 2026-11-30：q4 Linux 直连自动接收缓冲建议
 
 - Client 在 Linux `DirectConnector` 的 HY2 q4+ 路径增加 1 MiB `SO_RCVBUF` 建议，仅当 `udp-recv-buffer-size` 未显式配置且未启用端口跳跃时采用；显式值优先，q1–q3 与其他 connector 不受影响。
-- 固定 CPU 0–7、Server、TLS target、generator、q4、8 条 TCP/TLS 流、内层 TLS 和 64 KiB copy buffer，完成修改前→候选→候选→修改前四格 ABBA。每格至少 15 秒。修改前下行中位数均值 10.377 Gbit/s，候选 13.783 Gbit/s（+32.8%）；Client socket drops 均值 561,743→163,657（−70.9%）。四格 CV 为 4.1%–5.4%。详细逐格吞吐、执行边界与产物哈希见 [HY2 接收缓冲结果](RESULTS_HY2_RCVBUF_2026-11-28.md)。
+- 固定相同 CPU 亲和性、Server、TLS target、generator、q4、8 条 TCP/TLS 流、内层 TLS 和 64 KiB copy buffer，完成修改前→候选→候选→修改前四格 ABBA。每格至少 15 秒。修改前下行中位数均值 10.377 Gbit/s，候选 13.783 Gbit/s（+32.8%）；Client socket drops 均值 561,743→163,657（−70.9%）。四格 CV 为 4.1%–5.4%。详细逐格吞吐、执行边界与产物哈希见 [HY2 接收缓冲结果](RESULTS_HY2_RCVBUF_2026-11-28.md)。
 - 修改前后 binary 都通过双向 1 MiB TLS 内容校验。`ss -m` 确认候选请求 1 MiB 后 Linux 实际读回 `rb=2 MiB`，修改前系统默认读回 `rb=212,992` bytes。
 - 这是本机 loopback 的持续下行收益。全双工/API p95/p99、CPU/RSS、物理 NIC 和 remote node 还未用自动策略候选重测；历史显式 1 MiB 全双工结果没有显示稳定的 API p99 改善。本轮不声称网页/API 体验或 WAN 也提升。
 - Client 自动接收缓冲建议在另一个固定 32 KiB Server 的全双工/API ABBA 中复核：q4 下行 10.732→14.045 Gbit/s（+30.9%），上行 +0.50%，Client socket drops −70.8%，API p95/p99 −14.0%/−3.1%；CPU 总秒因交付量更高而增加，按实际 GiB 归一后 Client/Server 分别下降约 5.4%/10.1%。仅有 loopback 证据，remote-host 仍待测。
