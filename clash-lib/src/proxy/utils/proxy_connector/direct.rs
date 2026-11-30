@@ -915,10 +915,33 @@ fn set_udp_socket_receive_buffer_size(
     Ok(effective_bytes)
 }
 
+#[cfg(feature = "hysteria")]
+fn recommended_hysteria2_udp_recv_buffer_size(
+    quic_connections: usize,
+) -> Option<usize> {
+    #[cfg(target_os = "linux")]
+    {
+        (quic_connections >= 4).then_some(1024 * 1024)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = quic_connections;
+        None
+    }
+}
+
 #[async_trait]
 impl RemoteConnector for DirectConnector {
     fn supports_generation_only_local_route_pooling(&self) -> bool {
         true
+    }
+
+    #[cfg(feature = "hysteria")]
+    fn recommended_hysteria2_udp_recv_buffer_size(
+        &self,
+        quic_connections: usize,
+    ) -> Option<usize> {
+        recommended_hysteria2_udp_recv_buffer_size(quic_connections)
     }
 
     async fn network_generation(&self) -> Option<u64> {
@@ -1568,6 +1591,27 @@ mod tests {
         },
         session::SocksAddr,
     };
+
+    #[cfg(feature = "hysteria")]
+    #[test]
+    fn hysteria2_receive_buffer_recommendation_is_linux_multi_connection_only() {
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(super::recommended_hysteria2_udp_recv_buffer_size(1), None);
+            assert_eq!(super::recommended_hysteria2_udp_recv_buffer_size(3), None);
+            assert_eq!(
+                super::recommended_hysteria2_udp_recv_buffer_size(4),
+                Some(1024 * 1024)
+            );
+            assert_eq!(
+                super::recommended_hysteria2_udp_recv_buffer_size(8),
+                Some(1024 * 1024)
+            );
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(super::recommended_hysteria2_udp_recv_buffer_size(4), None);
+    }
 
     #[tokio::test]
     async fn hysteria_udp_receive_buffer_is_set_and_read_back() {
