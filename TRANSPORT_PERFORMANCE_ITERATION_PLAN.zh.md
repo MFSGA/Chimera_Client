@@ -16,11 +16,13 @@
 | 0 | 稳定基准，分别核对默认配置与固定会话/拥塞控制配置 | 测试工具与客户端/服务端 | 回环和 bsy 分组；逐轮完整校验；记录 CPU、完成率、会话数及混合负载 p95/p99 | 已有回环结果，bsy 有效吞吐待补 |
 | 1a | 解除 Brutal 丢包回调重入锁；以 ACK 字节和丢失字节计算补偿比例 | Client HY2 congestion controller | 定向单测；受控丢包下连接继续交付；Brutal 前后吞吐、延迟和恢复行为无回退 | 代码与单测已完成，受控丢包运行验证待做 |
 | 1b | 修正 HY2 上下行速率独立解析及认证协商 | Client converter、HY2 auth/controller | 仅上行、仅下行、双向和 auto 四组行为对齐固定官方实现 | 代码及定向验证完成 |
-| 2 | 普通直连将已按路由/网卡/mark 选出的 UDP socket 原生交给 Quinn | Client connector、HY2 建连 | 对照通用适配器提升吞吐并降低 CPU；覆盖切网、保护、代理链、混淆和平台回退 | 待执行 |
+| 2 | 普通直连将已按路由/网卡/mark 选出的 UDP socket 原生交给 Quinn | Client connector、HY2 建连 | 对照通用适配器提升吞吐并降低 CPU；覆盖切网、保护、代理链、混淆和平台回退 | Linux 回环 A/B 显著改善上传和 CPU；组合兼容与 bsy 远端待补 |
+| 2a | Linux 直连 HY2 在未显式设值时，q4+ 自动请求 1 MiB UDP 接收缓冲 | Client connector、HY2 建连 | 与旧二进制 ABBA；校验 socket 实际值和内容；检查 API/全双工及真实线路边界 | 旧 32 KiB Server 回环最高 +32.8%；更新 Server 与官方 Server 下无稳定吞吐增益、socket drops 显著减少；暂作丢包缓解候选，Bsy 复核后再决定默认策略 |
 | 3 | HY2 连接、认证、驱动、取消及路径代际收敛为单个会话所有者 | Client HY2 lifecycle | 并发冷启动只产生必要握手；切网后旧槽不能复用；取消、重连及 UDP 亲和性通过 | 待执行 |
-| 4 | 添加可选 K=1/2/4 QUIC 会话池，懒建、轮询分配、故障降级 | Client HY2 pool | K=1 保持旧语义；记录实际连接数、认证、用户计量、单流及多流结果；混合负载没有明显尾延迟回退 | 待执行 |
-| 5a | 服务端 HY2 下行采用拥有缓冲区的写入以消除一次复制 | Server TCP→H3→QUIC 写入 | 单变量 10 对复测；完整覆盖部分写、短读、背压、取消、EOF、计量和半关闭 | 有原型数据，需收窄为独立补丁 |
+| 4 | 在现有可配置 K=1–8 固定 QUIC 会话池上验证并发扩池策略 | Client HY2 pool | 保留低并发资源开销；多流接近 q4/q8 吞吐；API p95/p99、RSS、切网和失败恢复达标 | 固定池已实现；q1/q4/q8 本机对照完成；按并发扩缩待设计 |
+| 5a | 服务端 HY2 relay copy buffer 按方向设置：QUIC→TCP 128 KiB、TCP→QUIC 32 KiB | Server H3RawStream ↔ TCP relay | 反向顺序 ABBA 比较上传/下载、CPU、API p95/p99、正确性与并发内存 | 64 路 API 混合负载改善尾延迟；256 路上传 +22.4%，内存增量符合估算；512 路吞吐不确定；Bsy/WAN、1000 路与长时内存待测 |
 | 5b | 定位服务端单会话发送驱动的等待来源并优化主要等待阶段 | Quinn 驱动/发送路径 | 等应用、流控、拥塞窗口、加密和 socket 的分项时间；队列/批处理 A/B 达到吞吐目标且尾延迟、丢包和内存不过线 | 待归因 |
+| 5c | 验证 Linux QUIC UDP GSO/GRO 默认路径的吞吐贡献 | Server Quinn/`quinn-udp` socket 路径 | 分别开关 GSO/GRO，核对完整交付、上传/下载、CPU 与内存；本机后在 Bsy/WAN 复核 | 本机 ABBA 显示两者对各自主要方向有显著贡献；源码默认已启用，无需重复加开关；WAN 待测 |
 | 6 | REALITY/Vision、WS 与 XHTTP/H2/H3 的跨客户端对照及混合负载验收 | 各传输 owner | 固定协商与请求参数；先完成 Xray 互通，再提交性能比较；记录 API p95/p99 和完成率 | 部分回环数据，互通矩阵待补 |
 | 7 | 真实 bsy 线路复核最终候选并交付结果表 | Client + Server | 直连与 CDN 分组；源站在出口侧；通过内容校验；公开逐轮摘要、版本、环境和不确定性 | 待执行 |
 
@@ -42,3 +44,106 @@
 - 依据固定的 Hysteria 客户端参考规则，服务端选择 auto 时保留客户端配置的拥塞控制；固定速率时采用服务端接收速率与客户端发送上限中的较小值，缺省/零值按官方行为处理。
 - 实际验证：cargo fmt --all -- --check、cargo clippy -p clash-lib --all-targets --all-features -- -D warnings 通过；cargo test -p clash-lib --all-features --lib hysteria_ 9 个通过，配置转换用例 cargo test -p clash-lib --all-features --lib convert_hysteria2_config 1 个通过。未运行真实网络 Brutal/auto 组合。
 - 本轮未改变协议字段格式或带宽输入单位，仍使用现有配置解析后得到的数值。
+
+
+**阶段 2，风险 L2。状态：Linux 回环性能验收通过；完整兼容验收未完成。**
+
+- 目标：普通直连 HY2 复用现有网络路径选择和 UDP socket 创建，再把同一 socket 交给 Quinn，跳过通用 Stream/Sink 数据报适配器。
+- 非目标：不改 QUIC 拥塞控制、流控窗口、会话池、HY2 wire/auth、服务端转发和其他客户端协议。
+- 边界：proxy_connector 定义 Quinn socket opt-in 与路径健康观测；direct connector 共用原 UDP socket 选择逻辑；HY2 只在 connector opt-in 时走原生 socket。其他 connector 保留旧适配器，端口跳跃继续走 UdpHop。
+- 兼容性：保留 source/interface/SO_MARK、路径代际检查和路径健康证明；Tokio UDP socket 转成 std socket 后交给 Quinn TokioRuntime。Salamander 仍包装最终 socket。撤销本阶段提交可恢复旧路径。
+
+**实测条件与版本**
+
+- 客户端基线为 Chimera Client afba9086e574cc6cdb6f52d74a0f60e1923df798，版本 clash-rs 0.29.1；候选从同一提交构建。基线和候选 release 二进制 SHA-256 分别为 0f9d21fe6f60a4d37870be55f1335703e844f3bc33cffd97d9cf88ddad4b9c63 和 e22629c21248c49ccc774d8571048d3217f483229a5afa036a44a4f9837d9496。
+- 服务端来自本机 Chimera Server 提交 3c636e4a0ba24de6b0fdf85d283d05ab366d3291，版本 chimera-server 26.10.26。该 Server 本机 master 比当时的 origin/master 35f970d9f5fd687e3191b2fa5d08984fed928df9 超前 13 个提交，不代表远端 master 的服务端版本。
+- 对照测试使用同一主机、相同固定 CPU 亲和性和一致的性能调节状态；具体硬件型号、系统版本与 CPU 编号省略。客户端和服务端均为 release 构建，10 对测试交替先后顺序。
+- 服务端 Hysteria2 配置声明 10000 mbps 上下行；每个客户端进程先预热 16 MiB，再以一个 SOCKS TCP 流上传 512 MiB、下载 512 MiB。源站和代理服务端均在同机 loopback，不使用 Docker。
+- 客户端 mode 使用 rule，规则为 MATCH,hy2。错误认证预热会断流；debug 记录确认正式连接选中 hy2、ALPN=h3、服务端认证成功。服务端 Xray 兼容策略默认拒绝 Hysteria2 访问私网目标，测试 Freedom 仅显式允许 127.0.0.0/8。20/20 轮均通过上传内容检查和下载 SHA-256 校验，成功率 100%。
+- 逐轮 JSONL 结果：bench/results/hy2-native-udp-loopback-2026-11-21.jsonl。早期 mode=global 的初测允许错误认证仍完成传输，说明请求绕过了代理；该批数据全部排除。改为 mode=rule 并通过错误认证负向检查后才开始正式测量。
+
+**正式结果**（吞吐为十进制 Mbps；CPU 秒/GiB 按上下行合计 1 GiB 数据计算）
+
+| 指标 | 旧适配器中位数（范围） | 原生 socket 中位数（范围） | 配对中位变化 |
+|---|---:|---:|---:|
+| 客户端上传 | 1004.5（701.9–1027.3） | 3228.2（2651.4–3413.7） | +227.9%（+159.6%–+358.2%） |
+| 客户端下载 | 2924.4（962.7–3086.3） | 3137.6（2691.4–3224.3） | +6.4%（−7.4%–+214.0%） |
+| 客户端 CPU | 7.49 秒/GiB（7.35–8.83） | 2.51 秒/GiB（2.37–2.78） | −67.8%（−71.4%–−62.3%） |
+| 服务端 CPU | 3.97 秒/轮（3.87–5.27） | 2.09 秒/轮（2.01–2.44） | −46.9%（−60.4%–−39.2%） |
+
+下载配对差值范围较宽，有一轮基线低值（旧适配器 962.7 Mbps、原生 socket 3022.5 Mbps）；不据此单独宣称下载大幅提升。回环单流的可靠结论是上传中位数约提升至 3.21 倍，客户端 CPU/GiB 约下降 68%；下载中位数约提升 7%，但收益较小且轮间离散。
+
+| 配对轮次 | 旧适配器上传 | 原生 socket 上传 | 旧适配器下载 | 原生 socket 下载 | 客户端 CPU 秒/GiB：旧→新 |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 1027 | 3414 | 3086 | 3217 | 7.36 → 2.37 |
+| 2 | 1000 | 3363 | 2967 | 3205 | 7.46 → 2.39 |
+| 3 | 1021 | 2651 | 2803 | 2929 | 7.37 → 2.78 |
+| 4 | 1016 | 3048 | 2443 | 3033 | 7.67 → 2.67 |
+| 5 | 702 | 3216 | 1084 | 3124 | 8.83 → 2.52 |
+| 6 | 1008 | 3359 | 3010 | 3181 | 7.52 → 2.40 |
+| 7 | 965 | 3301 | 3076 | 3224 | 7.45 → 2.41 |
+| 8 | 1002 | 3240 | 963 | 3023 | 8.60 → 2.51 |
+| 9 | 1007 | 3144 | 2942 | 3151 | 7.35 → 2.53 |
+| 10 | 970 | 2971 | 2907 | 2691 | 7.53 → 2.76 |
+
+**验证与剩余范围**
+
+- 通过：cargo fmt --all -- --check；CARGO_TARGET_DIR=/tmp/chimera-client-hy2-native-target cargo test -p clash-lib --features hysteria --lib proxy::utils::proxy_connector::direct_connector::tests:: -- --test-threads=1（34 passed）；CARGO_TARGET_DIR=/tmp/chimera-client-hy2-native-target cargo clippy -p clash-lib --all-targets --features hysteria -- -D warnings；cargo check -p clash-lib --features hysteria --lib；基线/候选客户端 release 构建；Server release 构建；10 对双向校验。
+- 未通过或未执行：all-features native_quinn 测试构建受缺失 clash-dashboard/dist 阻断；no-default-features hysteria 检查触发仓库已有 dead-code warnings。未运行 Windows/macOS、bsy/WAN、延迟/丢包、TUN 切换、显式网卡/mark、代理链、Salamander、端口跳跃或 HY2 UDP 应用负载。
+- 实际构建与测量命令：
+
+      CARGO_TARGET_DIR=/tmp/chimera-client-hy2-native-target cargo build --release -p clash-rs --no-default-features --features standard,aws-lc-rs
+      cargo build --release --bin chimera_server_app
+      CHIMERA_SERVER_ROOT=/path/to/Chimera_Server
+      python3 /tmp/chimera-hy2-native-bench.py --server "$CHIMERA_SERVER_ROOT/target/release/chimera_server_app" --base /tmp/chimera-hy2-native-bench/base-clash-rs --native /tmp/chimera-hy2-native-bench/native-clash-rs --pairs 10 --bytes 536870912 --out /tmp/chimera-hy2-native-valid/results.jsonl
+- 已尝试但未通过的命令：
+
+      CARGO_TARGET_DIR=/tmp/chimera-client-hy2-native-target cargo test -p clash-lib --all-features --lib native_quinn
+      cargo check -p clash-lib --no-default-features --features hysteria --lib
+
+  第一条缺少内嵌 Dashboard 构建产物；第二条被现有 DNS/TLS dead-code warnings 阻断。本次标准 hysteria feature 下的定向编译、测试和 Clippy 均通过。
+- 独立 L2 Reviewer 检查实际 diff 和测量设置，未发现阻塞性 correctness 问题，建议推送至 codex/hy2-native-udp 供维护者审查。Reviewer 结论不等于维护者批准，也不授权并入 master。
+- 下一步继续验证新 socket 下的多网卡/mark、切网、混淆与端口跳跃，再用 bsy 线路复测。阶段 2 的组合兼容和远端结果补齐前，不标记为完全完成；随后进入阶段 3 的会话所有者、取消与重连问题。
+
+**阶段 2a，风险 L2。2026-11-30 本机结果**
+
+- 目标：只针对 Linux、`DirectConnector`、未使用端口跳跃且 `quic-connections >= 4` 的 HY2 socket，在用户未设置 `udp-recv-buffer-size` 时请求 1 MiB；显式值仍优先，q1–q3、端口跳跃和其他 connector 不自动应用。
+- 结果：单向下行 ABBA 中，Client q4、8 条 TCP/TLS 流、每流每轮上传 1 MiB/下载 64 MiB，旧版为 10.377 Gbit/s、候选 13.783 Gbit/s（+32.8%）；Client UDP socket drops 从 561,743 降至 163,657（−70.9%）。随后在固定 32 KiB Server 上完成 Client 修改前→候选→候选→修改前全双工/API ABBA：每流上下行各 64 MiB、单格 15 秒、API 40 请求/秒。旧版/候选下行 10.732/14.045 Gbit/s（+30.9%），上行 13.816/13.885 Gbit/s（+0.50%）；socket drops 314,922/91,990（−70.8%）。API p95/p99 22.694/30.036 ms → 19.509/29.104 ms。逐格数据、配置实际读回值和二进制身份见[HY2 接收缓冲结果](bench/minimal_transport_clients/RESULTS_HY2_RCVBUF_2026-11-28.md)。
+- 正确性：修改前后 direct-core Client 均完成 1 MiB 上下行 TLS `--full-verify` smoke。候选实际请求 1 MiB，Linux `ss -m` 读回 `rb=2,097,152` bytes；旧版使用系统默认 `rb=212,992` bytes。Server 与本机 TLS target 的源码/二进制固定，测试凭据与证书仅保存在临时目录。
+- 边界：单向与全双工结果都是 loopback，不代表本机物理 NIC 或 WAN。全双工 API 组中所有请求成功；Client/Server CPU 秒随交付量增加，但按实际交付 GiB 归一后分别下降约 5.4%/10.1%。尚未跑 q1–q3、Windows/macOS、端口跳跃、代理链、低内存压力或 Bsy；下一步用相同二进制和业务负载做远端复核。
+- 更新后的复核：同样的 q4 全双工/API ABBA 分别连接新 Chimera Server cap16 与官方 Hysteria Server。两边自动缓冲都把 Client socket drops 大幅降到 0/97，但下载均值变化为 −0.60%/−1.11%，CPU/GiB 点估计约增加 1.2%–1.3%，API p95 没有一致改善。故该设置当前定位为丢包缓解候选，不能称为更新后 Server 上的吞吐优化；详细数据见[HY2 接收缓冲结果](bench/minimal_transport_clients/RESULTS_HY2_RCVBUF_2026-11-28.md)。后续先在 Bsy/WAN 复核真实丢包和 goodput，再决定是否让 q4 Linux 直连默认自动请求。
+- 回退：删除 `DirectConnector` 的 HY2 缓冲建议并保留已有 opt-in 配置，即可恢复原 socket 默认；不改系统 `sysctl`。
+
+**阶段 2b，风险 L2。2026-11-30 Ring/AWS-LC 本机混合负载复核**
+
+- 目标：确认 HY2 当前 TLS crypto provider 是否形成可测吞吐或 CPU 瓶颈，再决定是否增加 HY2 专用 provider 选择。
+- 方法：相同 Client 源码和 q4 配置，构建 Ring 与 AWS-LC direct-core release；固定 Chimera Server cap16、全双工 8 路、每流上下行各 64 MiB、HTTPS API 探针，完成 ABBA 与反向 BAAB，各 backend 四格，内容全校验。
+- 结果：Ring 下载均值 +1.71%，上传 −2.36%；Client CPU/GiB −5.3%，Client+Server CPU/GiB −3.3%；API p95 点估计 3.48→2.46 ms，p99 中位数都为 40.88 ms。吞吐差小于格内 CV，上传方向反向，p99 样本有离散值；不据此改全局 crypto 默认值。逐格结果和二进制哈希见[HY2 接收缓冲结果](bench/minimal_transport_clients/RESULTS_HY2_RCVBUF_2026-11-28.md)。
+- 决策：暂不改 provider 默认；如果继续追这 3% CPU/GiB 点估计，先验证能否只为 HY2/Quinn TLS 显式指定 Ring，再覆盖 REALITY、XHTTP、Dashboard 和默认 TLS feature 组合。该改动属于 L2，需独立审查与协议回归。
+
+**阶段 5a，风险 L2。2026-11-30 服务端本机回环结果**
+
+- 目标：比较 HY2 H3↔TCP relay copy buffer。最终候选只把 QUIC→TCP（客户端上传）从 32 KiB 增到 128 KiB；TCP→QUIC（客户端下载）保持 32 KiB。不改 wire、拥塞控制、路由、计量或连接生命周期。
+- 主复核为 64 条并发 SOCKS TCP/TLS 流，每流上下行各 64 MiB，每格 15 秒；同时有 4 条持久 API 会话、每条 10 请求/秒。完成两组反向顺序 ABBA；首组 A=32/32、B=128/32 KiB，反向复测 B=32/32、A=128/32 KiB。每个变体 4 格，每格 3 个速率样本。每格先完成双向 1 MiB full-verify smoke。
+- 测试为本机 loopback，各进程使用相同 CPU 亲和性。32/32 KiB Server binary SHA-256 为 7f2ccae65966cca7c2daf64d5183ad555dbc3a166b1467782364aec0904db6f3；128/32 KiB 候选为 99088f02a75272e3d92d459e95de8cca247ce24844cc5a6abec27ef0af59ce82。Client、generator、payload target SHA-256 分别为 d5b0b9f9a9d97c268efcef7a56b2184fe067e526f32065dc0727b6cf4e6d3c35、7989d7f5302cfef4ab954474025839b4bfabfcb1d1c53fd323ffc7b50d1b6e5f 和 dfeab347492d4c7db84bb97397e6cb251a9072892c83dec56a100fce21a265d8。
+- 吞吐为 12 个速率样本的算术平均；API p95/p99 是每格分位数的平均。逐格 CV 上传 1.70%–4.64%，下载 0.77%–3.56%。
+
+| 指标 | 32/32 KiB | 候选 128/32 KiB | 变化 |
+|---|---:|---:|---:|
+| 客户端上传有效吞吐 | 12.886 Gbit/s | 13.105 Gbit/s | +1.70% |
+| 客户端下载有效吞吐 | 10.768 Gbit/s | 10.747 Gbit/s | −0.19% |
+| Server CPU / 15 秒 | 42.380 s | 41.498 s | −2.08% |
+| API p95 / p99 | 82.885 / 154.789 ms | 67.928 / 136.770 ms | −18.05% / −11.64% |
+| Server VmHWM | 140,293 KiB | 142,126 KiB | +1.31%（约 +1.8 MiB） |
+| API 请求 / 错误 | 2,736 / 0 | 2,749 / 0 | 无错误 |
+
+- 128/128 KiB 在 64 路单组筛查中，上传约 −0.10%、下载 −2.98%，API p95/p99 增加约 9.4%/18.4%，VmHWM 多约 18.4 MiB；不保留为默认候选。最终 128/32 KiB 理论上每条活跃 relay 多约 96 KiB 缓冲，1000 路约多 93.75 MiB；更多并发和长测 RSS 未覆盖。
+- owned-buffer 原型均撤回：逐 chunk 直接写目标 socket 使上传吞吐下降约 47%；poll-gather + vectored-write 约变化 +0.18%。目前没有 profile 证据证明 Bytes→ReadBuf 拷贝是主要热点。
+- 验证：最终 128/32 KiB 源码已通过 cargo test --locked -p chimera_server_lib --features hysteria --lib hysteria2::connection -- --test-threads=1（69 passed）、cargo clippy --locked -p chimera_server_lib --all-targets --features hysteria -- -D warnings、cargo fmt --all -- --check 和 git diff --check；独立 L2 review 为 PASS，无代码阻断项，并复核了本节 64 路逐轮数据。Client HY2 定向测试 24 passed，Client fmt 与 diff 检查通过。长时内存和 Bsy 仍待完成；本轮 review 未重新计算 128/128、32→64 与撤回原型的历史记录。
+- 回退：把 QUIC→TCP 与 TCP→QUIC 的 copy buffer 都恢复为 32 KiB。
+
+**阶段 5c，风险 L2。2026-11-30 Linux loopback 开关对照**
+
+- GSO ABBA 固定 Server 128/32 KiB relay buffer、Client、源站和发生器；64 路全双工、每流上下行各 64 MiB、每格至少 15 秒，顺序开→关→关→开，四格都通过双向 1 MiB 内容校验。GSO 开启上传/下载中位数为 13.092/10.728 Gbit/s，关闭为 12.765/4.777 Gbit/s；关闭 GSO 后下载低 55.5%，上传低 2.5%。独立 Quinn 计数诊断中，开启的 `tx_packets/tx_ios` 中位数 6.326，关闭为 1.000。
+- GRO ABBA 使用隔离的 `quinn-udp 0.5.14` 副本，只跳过 Server 活动 UDP socket 的 `UDP_GRO` 设置；其它条件、全双工负载、轮换顺序和内容校验相同。GRO 开启上传/下载中位数为 12.996/10.804 Gbit/s，关闭为 6.237/10.585 Gbit/s；关闭 GRO 后上传低 52.0%，下载低 2.0%。`udp_rx.ios` 是连接层解码包计数，不能证明内核 GRO；结论只取自该单变量开关 ABBA。
+- 这些 loopback 结果说明 Linux Server 的 GSO/GRO 默认路径已经在关键方向带来明显吞吐收益，因此没有给生产代码增加冗余开关或改默认值。所有开关版均为临时隔离构建，不进入产品源码；GSO/GRO 收益是否能在 Bsy/WAN 重现仍待验证。
