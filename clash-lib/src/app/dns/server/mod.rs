@@ -224,11 +224,32 @@ impl Runner for DnsRunner {
                     publication: publication.clone(),
                     cancellation_token: cancellation_token.clone(),
                 };
-                match chimera_dns::get_dns_listener(listen, exchanger, &cwd).await {
-                    Some(runner) => runners.push(runner),
+                let listener_shutdown = cancellation_token.clone().cancelled_owned();
+                match chimera_dns::get_dns_listener_with_shutdown(
+                    listen,
+                    exchanger,
+                    &cwd,
+                    listener_shutdown,
+                )
+                .await
+                {
+                    Some(runner) => {
+                        let cancellation_token = cancellation_token.clone();
+                        let runner: futures::future::BoxFuture<
+                            'static,
+                            Result<(), chimera_dns::DNSError>,
+                        > = Box::pin(async move {
+                            let result = runner.await;
+                            cancellation_token.cancel();
+                            result
+                        });
+                        runners.push(runner);
+                    }
                     None => {
                         let message = "dns listener: no listener started or one or more configured listeners failed to start";
                         error!("{}", message);
+                        cancellation_token.cancel();
+                        let _ = futures::future::join_all(runners).await;
                         if let Some(sender) = ready_tx.take() {
                             let _ = sender.send(Err(message.to_owned()));
                         }
@@ -240,17 +261,15 @@ impl Runner for DnsRunner {
             if let Some(sender) = ready_tx.take() {
                 let _ = sender.send(Ok(()));
             }
-            tokio::select! {
-                res = futures::future::try_join_all(runners) => {
-                    res.map(|_| ()).map_err(|err: chimera_dns::DNSError| {
-                        error!("dns listener error: {}", err);
-                        crate::Error::DNSError(err.to_string())
-                    })
-                },
-                _ = cancellation_token.cancelled() => {
+            let results = futures::future::join_all(runners).await;
+            if let Some(err) = results.into_iter().find_map(Result::err) {
+                error!("dns listener error: {}", err);
+                Err(crate::Error::DNSError(err.to_string()))
+            } else {
+                if cancellation_token.is_cancelled() {
                     info!("dns listener is closed");
-                    Ok(())
-                },
+                }
+                Ok(())
             }
         });
 
@@ -462,6 +481,7 @@ mod tests {
             super::super::test_support::reserve_loopback_tcp_udp_sockets()
                 .await
                 .expect("failed to reserve matching TCP and UDP DNS ports");
+        drop(udp);
         let resolver: ThreadSafeDNSResolver = Arc::new(
             SystemResolver::new(false).expect("system resolver should initialize"),
         );
@@ -491,7 +511,50 @@ mod tests {
             .expect_err("DNS task error must remain observable through join");
         assert!(join_err.to_string().contains("no listener started"));
 
-        drop(udp);
         drop(tcp);
+        tokio::net::UdpSocket::bind(addr).await.expect(
+            "partially started UDP listener must be released before join returns",
+        );
+    }
+
+    #[tokio::test]
+    async fn dns_listener_join_waits_until_udp_socket_is_released() {
+        let reservation = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("failed to reserve loopback DNS port");
+        let addr = reservation
+            .local_addr()
+            .expect("failed to read loopback DNS port");
+        drop(reservation);
+
+        let resolver: ThreadSafeDNSResolver = Arc::new(
+            SystemResolver::new(false).expect("system resolver should initialize"),
+        );
+        let temp = tempfile::tempdir().expect("failed to create temp dir");
+        let runner = DnsRunner::new(
+            true,
+            DNSListenAddr {
+                udp: Some(addr),
+                ..Default::default()
+            },
+            resolver,
+            temp.path(),
+            None,
+        );
+
+        runner.run_async();
+        runner
+            .wait_ready()
+            .await
+            .expect("DNS listener should become ready");
+        runner.shutdown();
+        runner
+            .join()
+            .await
+            .expect("DNS listener join should wait for graceful shutdown");
+
+        tokio::net::UdpSocket::bind(addr)
+            .await
+            .expect("DNS UDP port should be reusable after join returns");
     }
 }

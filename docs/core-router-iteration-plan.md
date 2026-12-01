@@ -1,6 +1,6 @@
 # Core / Router 渐进式重构迭代计划
 
-日期：2026-10-02。状态：暂缓，实施尚未开始。
+日期：2026-10-02。状态：R0–R3 方案仍暂缓；2026-11-30 完成了一个独立的 Router 执行层切片，但不代表 R0–R3 已实施，详见第 8 节。
 
 用户已将当前目标调整为主机网络变化后的可用性。下一轮执行 [网络变化可用性计划](network-availability-iteration-plan.md)；本记录保留作为后续架构设计参考，R0–R3 不再是当前实施队列，也不是网络恢复的前置依赖。
 
@@ -184,3 +184,51 @@ Shadow 必须显式启用，生产结果继续来自 Legacy；比较 target、�
 本次计划交付检查：`git diff --check` 通过；两份计划文件的存在与行尾空白检查通过；`git status --short` 确认新记录未被忽略，已有用户改动保留。未运行 Rust 编译、测试或任何网络实例，R0–R3 不计为已验证完成。
 
 实施时在本节追加：起止提交、实际改动文件、验证命令与测试数量、失败/未运行项、本地偏离及下一最小切片。不要仅修改状态为“完成”而省略证据。
+
+## 8. 2026-11-30：Router 执行层独立切片
+
+本轮目标是将规则匹配执行与 Router/provider 构造职责分开，并把 `ref-meow` 子模块指针同步到远端 `main`。候选基于 `origin/master` `redacted-client-snapshot-0687`，不包含本地 `master` 相对 `origin/master` 多出的 126 个提交；原本地 `master` `redacted-client-snapshot-1180` 及工作区中的三个子模块指针改动保留在原处。参考基线为 `ref/` `2f62452678211746348b97e72fee0e78b8dc1b40`、`ref-mihomo/` `100ff73ae769c15562d6e174e88bf0da401ec4e2`、`ref-meow/` `c0bf1bd6763b9784fa7c85a0ae13dfe372981526`；已核对远端 `ref-meow` `origin/main` 最新为 `78eda596eda76d3f4df00aa0cb56a8cad4d3b0c9`（2026-11-30，`perf(anytls): bound client receive queue with a four-frame window (#1040)`）。
+
+代码分为三个可独立审查的批次：
+
+| 批次 | 提交 | 变化 |
+| --- | --- | --- |
+| 1 | `redacted-client-snapshot-1492` | 更新 `ref-meow` gitlink：`c0bf1bd6` → `78eda596`。 |
+| 2 | `redacted-client-snapshot-1580` | 新增 `app/router/execution.rs::RuleExecution`，承接有序规则扫描、按需 DNS 解析、GeoIP/ASN 补充及匹配日志；`Router` 保留规则/provider 初始化并委托执行。保留 first-match 顺序、Session 更新及现有匹配接口。 |
+| 3 | `redacted-client-snapshot-0236` | 稳定 reload 回归测试的探测时序：首轮即可探测候选 Controller；只有观测到 reload 窗口时才要求已执行 API 探测，移除无条件最少探测次数。 |
+
+该切片没有新增 Core 类型、`RouteEngine`、Shadow 执行、Cargo feature 或配置字段；原计划中的 R0 characterization 与 R1–R3 仍未完成。`RuleExecution` 是现有 `Router` 的内部执行边界，不改变 DNS/provider 生命周期或调用方 API。
+
+### 验证与边界
+
+以下检查在代码与测试树相同的候选 `c0a74be9fcbdd9b044ddc187f227ccb9de3fdb53` 上执行；分批候选的代码树与该树一致：
+
+- `cargo fmt --all -- --check`：通过。
+- `cargo check --workspace`：通过。执行前构建了 Dashboard 资源；出现 vendor lint 配置和未使用依赖的既有警告。
+- `cargo test -p clash-lib --test api_reload_tests failed_data_plane_reload_preserves_active_fake_ip_dns_owner -- --exact`：1 passed。
+- `cargo test -p clash-lib --test composite_rule_integration_tests composite_tcp_rule_routes_matching_traffic -- --exact`：1 passed。
+- `git diff --check origin/master..HEAD`：通过。
+
+跨平台运行、真实协议互操作和远端 CI 未验证。此分支提交均通过本地 `git verify-commit`，`%G?=G`；尚未推送，因此 GitHub `Verified` 状态未知。未推送、未将候选合入本地 `master`；本地 `master` 仍被另一工作树占用且原工作区有未提交子模块指针改动。
+
+### 下一步
+
+若继续扩大路由分层，先补足 R0 characterization 并核对 resolver 调用、Session 副作用和 provider 更新可见性，再评估 RouteEngine 边界；不要把本切片描述为已经实现 Core/CompiledRouter。提交或合并前仍需解决 `master` 工作树占用与未提交指针的处理，并遵守远端 Verified 与分支保护门禁。
+
+## 9. 2026-12-01：DNS listener 关闭屏障修复
+
+PR #131 的 `aarch64-apple-darwin` job 在同一 GitHub Actions run `46459034614` 的首次尝试和 `run_attempt=2` 失败项重跑中，都于两项 Fake-IP DNS reload 用例失败：成功重载及失败后恢复均得到 HTTP 500，日志显示 replacement DNS listener 未能就绪。[失败 job](https://github.com/MFSGA/Chimera_Client/actions/runs/46459034614/job/142326507219)。之前用于对照的 `origin/master` 运行来自 push 事件，其 `Cargo test` 步骤被跳过，不能作为基线通过证据。macOS 日志未显示底层 socket bind errno；修复依据是 reload 生命周期与 Hickory server 的任务管理实现。
+
+根因是 `DnsRunner` 原先在外层 `select!` 收到取消后直接丢弃 Hickory `ServerFuture`。其内部 Tokio `JoinSet` 的 Drop 会 abort listener 子任务，但不会等待这些任务结束；`stop_all_and_join()` 因而可能在 UDP socket 真正释放前返回，紧接着的 reload/rollback 就会重绑同一地址。部分 listener 初始化失败时也可能丢弃已启动的 sibling listener。
+
+本轮在 `chimera-dns` 新增 shutdown-aware listener helper：收到关闭信号后取消 Hickory server token，并等待 `block_until_done()` 排空子任务；部分 listener 初始化失败时也执行 graceful shutdown。`DnsRunner` 改为等待所有 listener future 完成，单个 listener 退出时通知其余 listener 关闭。新增单元用例覆盖正常关闭与 partial-startup 失败后端口可立即重用。
+
+本地验证：
+
+- `cargo fmt --all -- --check`：通过。
+- `cargo test -p clash-lib app::dns::server::tests::dns_ -- --nocapture`：2 passed。
+- `cargo test -p clash-lib --test api_reload_tests -- --test-threads=1`：7 passed。
+- `cargo test -p chimera-dns`：7 passed。
+- `cargo check -p chimera-dns --no-default-features`：通过。
+- `cargo clippy -p clash-lib --all-targets --all-features -- -D warnings`：通过；输出包含既有 vendor/manifest unused-dependency warnings。
+- 新 SHA 的远端 macOS ARM CI 尚待运行；本地未在 macOS 上执行测试。
