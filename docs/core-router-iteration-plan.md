@@ -217,7 +217,7 @@ Shadow 必须显式启用，生产结果继续来自 Legacy；比较 target、�
 
 ## 9. 2026-12-01：DNS listener 关闭屏障修复
 
-PR #131 的 `aarch64-apple-darwin` job 在两次运行中都于两项 Fake-IP DNS reload 用例失败：成功重载及失败后恢复均得到 HTTP 500，日志显示 replacement DNS listener 未能就绪。之前用于对照的 `origin/master` 运行来自 push 事件，其 `Cargo test` 步骤被跳过，不能作为基线通过证据。macOS 日志未显示底层 socket bind errno；修复依据是 reload 生命周期与 Hickory server 的任务管理实现。
+PR #131 的 `aarch64-apple-darwin` job 在同一 GitHub Actions run `46459034614` 的首次尝试和 `run_attempt=2` 失败项重跑中，都于两项 Fake-IP DNS reload 用例失败：成功重载及失败后恢复均得到 HTTP 500，日志显示 replacement DNS listener 未能就绪。[失败 job](https://github.com/MFSGA/Chimera_Client/actions/runs/46459034614/job/142326507219)。之前用于对照的 `origin/master` 运行来自 push 事件，其 `Cargo test` 步骤被跳过，不能作为基线通过证据。macOS 日志未显示底层 socket bind errno；修复依据是 reload 生命周期与 Hickory server 的任务管理实现。
 
 根因是 `DnsRunner` 原先在外层 `select!` 收到取消后直接丢弃 Hickory `ServerFuture`。其内部 Tokio `JoinSet` 的 Drop 会 abort listener 子任务，但不会等待这些任务结束；`stop_all_and_join()` 因而可能在 UDP socket 真正释放前返回，紧接着的 reload/rollback 就会重绑同一地址。部分 listener 初始化失败时也可能丢弃已启动的 sibling listener。
 
