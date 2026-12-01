@@ -214,3 +214,21 @@ Shadow 必须显式启用，生产结果继续来自 Legacy；比较 target、�
 ### 下一步
 
 若继续扩大路由分层，先补足 R0 characterization 并核对 resolver 调用、Session 副作用和 provider 更新可见性，再评估 RouteEngine 边界；不要把本切片描述为已经实现 Core/CompiledRouter。提交或合并前仍需解决 `master` 工作树占用与未提交指针的处理，并遵守远端 Verified 与分支保护门禁。
+
+## 9. 2026-12-01：DNS listener 关闭屏障修复
+
+PR #131 的 `aarch64-apple-darwin` job 在两次运行中都于两项 Fake-IP DNS reload 用例失败：成功重载及失败后恢复均得到 HTTP 500，日志显示 replacement DNS listener 未能就绪。之前用于对照的 `origin/master` 运行来自 push 事件，其 `Cargo test` 步骤被跳过，不能作为基线通过证据。macOS 日志未显示底层 socket bind errno；修复依据是 reload 生命周期与 Hickory server 的任务管理实现。
+
+根因是 `DnsRunner` 原先在外层 `select!` 收到取消后直接丢弃 Hickory `ServerFuture`。其内部 Tokio `JoinSet` 的 Drop 会 abort listener 子任务，但不会等待这些任务结束；`stop_all_and_join()` 因而可能在 UDP socket 真正释放前返回，紧接着的 reload/rollback 就会重绑同一地址。部分 listener 初始化失败时也可能丢弃已启动的 sibling listener。
+
+本轮在 `chimera-dns` 新增 shutdown-aware listener helper：收到关闭信号后取消 Hickory server token，并等待 `block_until_done()` 排空子任务；部分 listener 初始化失败时也执行 graceful shutdown。`DnsRunner` 改为等待所有 listener future 完成，单个 listener 退出时通知其余 listener 关闭。新增单元用例覆盖正常关闭与 partial-startup 失败后端口可立即重用。
+
+本地验证：
+
+- `cargo fmt --all -- --check`：通过。
+- `cargo test -p clash-lib app::dns::server::tests::dns_ -- --nocapture`：2 passed。
+- `cargo test -p clash-lib --test api_reload_tests -- --test-threads=1`：7 passed。
+- `cargo test -p chimera-dns`：7 passed。
+- `cargo check -p chimera-dns --no-default-features`：通过。
+- `cargo clippy -p clash-lib --all-targets --all-features -- -D warnings`：通过；输出包含既有 vendor/manifest unused-dependency warnings。
+- 新 SHA 的远端 macOS ARM CI 尚待运行；本地未在 macOS 上执行测试。
