@@ -19,7 +19,7 @@ use hickory_server::{
 use rustls::{server::AlwaysResolvesServerRawPublicKeys, sign::CertifiedKey};
 #[cfg(any(feature = "aws-lc-rs", feature = "ring"))]
 use std::sync::Arc;
-use std::time::Duration;
+use std::{future::Future, path::Path, time::Duration};
 use thiserror::Error;
 use tokio::net::{TcpListener, UdpSocket};
 use tracing::{debug, error, info, warn};
@@ -272,14 +272,37 @@ static DEFAULT_DNS_SERVER_TIMEOUT: Duration = Duration::from_secs(5);
 pub async fn get_dns_listener<X>(
     listen: DNSListenAddr,
     exchanger: X,
+    cwd: &Path,
+) -> Option<futures::future::BoxFuture<'static, Result<(), DNSError>>>
+where
+    X: DnsMessageExchanger + Sync + Send + Unpin + 'static,
+{
+    get_dns_listener_with_shutdown(
+        listen,
+        exchanger,
+        cwd,
+        std::future::pending::<()>(),
+    )
+    .await
+}
+
+/// Creates DNS listeners that drain their child tasks before completing shutdown.
+///
+/// `shutdown` should resolve when the owning runtime is stopping. The returned
+/// future completes only after the server has joined its listener tasks.
+pub async fn get_dns_listener_with_shutdown<X, S>(
+    listen: DNSListenAddr,
+    exchanger: X,
     #[cfg_attr(
         not(any(feature = "aws-lc-rs", feature = "ring")),
         allow(unused_variables)
     )]
-    cwd: &std::path::Path,
+    cwd: &Path,
+    shutdown: S,
 ) -> Option<futures::future::BoxFuture<'static, Result<(), DNSError>>>
 where
     X: DnsMessageExchanger + Sync + Send + Unpin + 'static,
+    S: Future<Output = ()> + Send + 'static,
 {
     let handler = DnsHandler { exchanger };
     let mut s = Server::new(handler);
@@ -446,14 +469,29 @@ where
             listener_failed,
             "DNS listener startup failed; every configured listener must start"
         );
+        if has_server {
+            let _ = s.shutdown_gracefully().await;
+        }
         return None;
     }
 
     let mut l = DnsListener { server: s };
+    let server_shutdown = l.server.shutdown_token().clone();
 
     Some(Box::pin(async move {
         info!("starting DNS server");
-        l.server.block_until_done().await.map_err(|x| {
+        let completed = tokio::select! {
+            result = l.server.block_until_done() => Some(result),
+            _ = shutdown => None,
+        };
+        let result = match completed {
+            Some(result) => result,
+            None => {
+                server_shutdown.cancel();
+                l.server.block_until_done().await
+            }
+        };
+        result.map_err(|x| {
             warn!("dns server error: {}", x);
             DNSError::Io(new_io_error(format!("dns server error: {x}")))
         })
