@@ -11,6 +11,7 @@
 | `ci.yml` — CI                        | push/PR 到 `master`；`v*` tag push；手工 `workflow_dispatch` | Dashboard 在 Ubuntu 从 `clash-dashboard/.node-version` 与 `package.json` 读取 Node.js/pnpm 版本，执行 frozen install、lint、build 并上传 `dist/`；Rust quality 下载产物后在 Ubuntu/Windows/macOS 跑 Clippy 与 LAN proxy；PR 的 compile 运行多目标 Clippy/测试但跳过发行构建和打包；push/tag/手工运行保留完整目标构建与 release 汇总 |
 | `coverage.yml`                       | 以 YAML 为准的 push/PR                                       | 覆盖率独立作业；并不等价于全功能/全平台验证                                                                                                                                                   |
 | `windows-network-regression.yml`     | `master` 上相关路径 push/PR、手动                            | Windows 上的 TCP/UDP loopback、pool/selector/dispatcher 回归；触发路径包含 Rust 工具链读取器；代码明确不做特权 TUN/NIC 真实变更                                                                 |
+| `candidate-validation.yml`           | `master` push、相关路径 PR、`v*` tag push、手动               | Linux/Windows/macOS 的 loopback 重载、回滚、UDP 恢复与本机 LAN TCP 代理；Linux 容器中 Xray VLESS gRPC TLS 与 Hysteria2 池重置前后 TCP/UDP 通信；不验证物理换网、系统 DNS/TUN 或发布二进制 |
 | `proxy-throughput.yml`               | 指定路径 PR、`throughput` 分支 push、`v*` tag push、手工      | 性能/吞吐专用验证；PR 路径涵盖 Rust 工具链和 Dashboard 构建输入；通过共享步骤安装版本文件指定的 Node.js/pnpm 并构建 Dashboard 资源与测试子进程；与普通 Rust 单元测试边界不同                       |
 | `proxy-throughput-release.yml`       | 指定路径 PR、手工                                             | release 优化吞吐测试；PR 路径涵盖 Rust 工具链和 Dashboard 构建输入；同样先构建 Dashboard 资源；不是自动批准发行                                                                                |
 | `macos-build.yml`                    | 手工                                                         | 独立 macOS 构建入口；先按 Dashboard 版本文件和 `package.json` 设置 Node.js/pnpm，再构建 Dashboard 资源                                                                                           |
@@ -30,6 +31,7 @@
 - **Rust cache**：直接使用 `actions/cache` 的 quality、compile、coverage、macOS build 和 Windows network job 按操作系统/目标、Rust 版本、`Cargo.lock`、Cargo 清单与 `.cargo/config.toml` 区分缓存；吞吐工作流使用 rust-cache action 自带的工具链与锁文件键。
 - **Compile**：多个 Linux/Windows/macOS 目标、部分 `cross`/不同 feature；PR 运行多目标 Clippy/测试，不生成发行二进制；push/tag/手工运行执行发行构建与 release 汇总。`cross` 固定到已通过上一轮 CI 的上游提交，缓存键包含该提交。`no-test` 目标不会运行测试。构建成功不等于真实运行或网卡/TUN 权限验证通过。
 - **Windows network**：测试明确使用本地 loopback；不覆盖真实 NIC 修改、安装网络驱动或生产路由权限。
+- **Release candidate validation**：在相关 PR、`master` push、`v*` tag push 或手动运行时，按 workflow 所检出的 SHA 构建并运行测试；检查 run 的 `head_sha` 和各 job 结果。不生成、不验证发行包。LAN 代理测试需要可用的非 loopback IPv4 地址，macOS 还需要从 loopback 到该地址可达；runner 不满足时测试会失败。Hysteria2 测试直接重置 handler 连接池，回环 UDP 测试调用 `/network/reset`，均不是实际网卡切换。容器服务端使用现有测试镜像，其中 Hysteria 和 netshoot 使用可变 `latest`，日志记录本地镜像身份，不能视为可复现的固定镜像。跨平台模拟测试通过不证明 Wi-Fi/有线切换、休眠、系统 DNS ownership 或物理 NIC/utun 防泄漏；这些仍需隔离实机验证。
 - **Coverage / throughput / spell / email**：是不同独立工作流；PR checks 未完成或按路径跳过时均需说明，不可混为全绿。
 
 ## 3. CI 不空等，但仍是合并门禁
