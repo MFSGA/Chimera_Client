@@ -1,0 +1,122 @@
+name: Release Candidate Validation
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [master]
+    paths:
+      - .github/workflows/candidate-validation.yml
+      - .github/actions/setup-dashboard/**
+      - .cargo/**
+      - Cargo.toml
+      - '**/Cargo.toml'
+      - Cargo.lock
+      - rust-toolchain.toml
+      - ci/read-rust-toolchain-version.sh
+      - clash-bin/**
+      - clash-lib/**
+      - clash-dns/**
+      - clash-netstack/**
+      - crates/**
+      - vendor/**
+      - clash-dashboard/**
+  push:
+    branches: [master]
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-candidate-validation-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  loopback:
+    name: Local network recovery (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-15]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Read pinned Rust toolchain
+        id: rust-version
+        run: echo "version=$(bash ci/read-rust-toolchain-version.sh)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: ${{ steps.rust-version.outputs.version }}
+      - uses: ilammy/setup-nasm@72793074d3c8cdda771dba85f6deafe00623038b # v1
+        if: runner.os == 'Windows' || runner.os == 'macOS'
+      - uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3.0.0
+        with:
+          version: '23.x'
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Record tested revision and toolchain
+        run: |
+          git rev-parse HEAD
+          rustc --version
+      - name: Test configuration reload and rollback
+        run: cargo test -p clash-lib --test api_reload_tests --locked -- --test-threads=1
+      - name: Test UDP recovery and associations
+        run: cargo test -p clash-lib --test direct_udp_integration_tests --locked -- --test-threads=1
+      - name: Test TCP proxy connections
+        run: cargo test -p clash-lib --test lan_proxy_tests --locked -- --test-threads=1
+
+  interop:
+    name: Linux container protocol interoperability
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Read pinned Rust toolchain
+        id: rust-version
+        run: echo "version=$(bash ci/read-rust-toolchain-version.sh)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: ${{ steps.rust-version.outputs.version }}
+      - name: Install native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake libclang-dev protobuf-compiler
+      - uses: ./.github/actions/setup-dashboard
+      - name: Record tested revision and toolchain
+        run: |
+          git rev-parse HEAD
+          rustc --version
+          docker version
+      - name: Prepare interoperability tests
+        id: interop-ready
+        run: echo "Container interoperability environment is ready"
+      - name: Test Xray VLESS gRPC TLS round trips
+        if: ${{ !cancelled() && steps.interop-ready.outcome == 'success' }}
+        env:
+          RUSTFLAGS: --cfg tokio_unstable --cfg docker_test --cfg throughput_test
+        run: |
+          set -o pipefail
+          test_name=proxy::vless::tests::test_vless_grpc_tls
+          cargo test -p clash-lib --lib --all-features --locked "$test_name" -- --list | grep -Fx "$test_name: test"
+          cargo test -p clash-lib --lib --all-features --locked "$test_name" -- --exact --nocapture
+      - name: Test Hysteria2 TCP and UDP after pool reset
+        if: ${{ !cancelled() && steps.interop-ready.outcome == 'success' }}
+        env:
+          RUSTFLAGS: --cfg tokio_unstable --cfg docker_test --cfg throughput_test
+        run: |
+          set -o pipefail
+          test_name=proxy::hysteria2::e2e::e2e_network_reset_reauthenticates_hysteria2
+          cargo test -p clash-lib --lib --all-features --locked "$test_name" -- --list | grep -Fx "$test_name: test"
+          cargo test -p clash-lib --lib --all-features --locked "$test_name" -- --exact --nocapture
+      - name: Record container image identities
+        if: always()
+        run: |
+          for image in teddysun/xray:26.3.27 alpine:3.20 tobyxdd/hysteria:latest nicolaka/netshoot:latest; do
+            docker image inspect "$image" --format '{{.Id}} {{join .RepoDigests ", "}}' || true
+          done
