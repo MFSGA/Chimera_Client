@@ -9,6 +9,7 @@ use std::{
     time::Duration,
 };
 
+use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use erased_serde::Serialize as ESerialize;
 use futures::future::BoxFuture;
@@ -86,7 +87,20 @@ pub enum RuleContent {
 }
 
 struct Inner {
+    content: Arc<RuleContent>,
+}
+
+async fn publish_content(
+    inner: &tokio::sync::RwLock<Inner>,
+    routing_snapshot: &ArcSwap<RuleContent>,
     content: RuleContent,
+) {
+    let content = Arc::new(content);
+    let mut inner = inner.write().await;
+    inner.content = Arc::clone(&content);
+    let previous = routing_snapshot.swap(content);
+    drop(inner);
+    drop(previous);
 }
 
 #[async_trait]
@@ -94,8 +108,9 @@ pub trait RuleProvider: Provider {
     fn search(&self, sess: &Session) -> bool;
 
     /// DNS privacy requires a tri-state match: matched, unmatched, or unsafe
-    /// (not initialized / wrong provider behavior). Do not reuse search(),
-    /// which returns false whenever the rule provider write lock is busy.
+    /// (not initialized / wrong provider behavior). Do not reuse `search()`:
+    /// its boolean result cannot represent an unsafe DNS state, and it reads
+    /// the last published route snapshot during refresh.
     async fn match_dns_domain(&self, _domain: &str) -> anyhow::Result<bool> {
         Err(Error::InvalidConfig(
             "DNS rule-set provider does not support safe domain matching".to_owned(),
@@ -128,6 +143,7 @@ pub struct RuleProviderImpl {
     name: String,
     fetcher: Option<Fetcher<RuleUpdater, RuleParser>>,
     inner: Arc<tokio::sync::RwLock<Inner>>,
+    routing_snapshot: Arc<ArcSwap<RuleContent>>,
     behavior: RuleSetBehavior,
     format: RuleSetFormat,
     inline_rules: Option<Vec<String>>,
@@ -150,29 +166,37 @@ impl RuleProviderImpl {
         geodata: Option<GeoDataLookup>,
         inline_rules: Option<Vec<String>>,
     ) -> Self {
+        let initial_content = Arc::new(match behavior {
+            RuleSetBehavior::Domain => {
+                RuleContent::Domain(succinct_set::DomainSet::default())
+            }
+            RuleSetBehavior::Ipcidr => {
+                RuleContent::Ipcidr(Box::new(CidrTrie::new()))
+            }
+            RuleSetBehavior::Classical => RuleContent::Classical(vec![]),
+        });
         let inner = Arc::new(tokio::sync::RwLock::new(Inner {
-            content: match behavior {
-                RuleSetBehavior::Domain => {
-                    RuleContent::Domain(succinct_set::DomainSet::default())
-                }
-                RuleSetBehavior::Ipcidr => {
-                    RuleContent::Ipcidr(Box::new(CidrTrie::new()))
-                }
-                RuleSetBehavior::Classical => RuleContent::Classical(vec![]),
-            },
+            content: Arc::clone(&initial_content),
         }));
+        let routing_snapshot = Arc::new(ArcSwap::from(initial_content));
 
         let inner_clone = inner.clone();
+        let routing_snapshot_clone = routing_snapshot.clone();
 
         let n = name.clone();
         let updater: RuleUpdater = Box::new(
             move |input: RuleContent| -> BoxFuture<'static, anyhow::Result<()>> {
                 let n = n.clone(); // Clone name for the async block
                 let inner: Arc<tokio::sync::RwLock<Inner>> = inner_clone.clone();
+                let routing_snapshot = routing_snapshot_clone.clone();
                 Box::pin(async move {
-                    let mut inner = inner.write().await;
                     trace!("updated rules for provider: {}", n);
-                    inner.content = input;
+                    publish_content(
+                        inner.as_ref(),
+                        routing_snapshot.as_ref(),
+                        input,
+                    )
+                    .await;
                     Ok(())
                 })
             },
@@ -277,6 +301,7 @@ impl RuleProviderImpl {
             name,
             fetcher,
             inner,
+            routing_snapshot,
             behavior,
             format,
             inline_rules,
@@ -304,8 +329,8 @@ impl RuleProvider for RuleProviderImpl {
             )
             .into());
         }
-        // Unlike search(), async read waits out a rule refresh rather than
-        // misclassifying a temporarily locked provider as "unmatched".
+        // DNS policy matching waits for a refresh to finish so it evaluates
+        // the current content rather than the prior routing snapshot.
         let inner = tokio::time::timeout(
             Duration::from_secs(5),
             self.inner.read(),
@@ -316,7 +341,7 @@ impl RuleProvider for RuleProviderImpl {
                 "DNS rule-set refresh read lock timed out; refusing public fallback".to_owned(),
             )
         })?;
-        let RuleContent::Domain(domains) = &inner.content else {
+        let RuleContent::Domain(domains) = inner.content.as_ref() else {
             return Err(Error::DNSError(
                 "DNS rule-set provider has invalid domain content".to_owned(),
             )
@@ -326,27 +351,21 @@ impl RuleProvider for RuleProviderImpl {
     }
 
     fn search(&self, sess: &Session) -> bool {
-        let inner = self.inner.try_read();
+        let content = self.routing_snapshot.load();
 
-        match inner {
-            Ok(inner) => match &inner.content {
-                RuleContent::Domain(set) => set.has(&sess.destination.host()),
-                RuleContent::Ipcidr(trie) => trie.contains(
-                    sess.destination
-                        .ip()
-                        .unwrap_or(IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0))),
-                ),
-                RuleContent::Classical(rules) => {
-                    for rule in rules.iter() {
-                        if rule.apply(sess) {
-                            return true;
-                        }
+        match &**content {
+            RuleContent::Domain(set) => set.has(&sess.destination.host()),
+            RuleContent::Ipcidr(trie) => trie.contains(
+                sess.destination
+                    .ip()
+                    .unwrap_or(IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0))),
+            ),
+            RuleContent::Classical(rules) => {
+                for rule in rules.iter() {
+                    if rule.apply(sess) {
+                        return true;
                     }
-                    false
                 }
-            },
-            Err(_) => {
-                debug!("rule provider {} is busy", self.name());
                 false
             }
         }
@@ -362,7 +381,7 @@ impl RuleProvider for RuleProviderImpl {
 
     async fn list_rules(&self, limit: usize) -> Vec<String> {
         let inner = self.inner.read().await;
-        match &inner.content {
+        match inner.content.as_ref() {
             RuleContent::Classical(rules) => rules
                 .iter()
                 .take(limit)
@@ -410,8 +429,12 @@ impl Provider for RuleProviderImpl {
 
             match rules {
                 Ok(content) => {
-                    let mut inner = self.inner.write().await;
-                    inner.content = content;
+                    publish_content(
+                        self.inner.as_ref(),
+                        self.routing_snapshot.as_ref(),
+                        content,
+                    )
+                    .await;
                 }
                 Err(e) => {
                     return Err(std::io::Error::new(
@@ -599,6 +622,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn route_search_uses_last_published_rules_during_refresh_lock() {
+        let provider = RuleProviderImpl::new(
+            "route-domain".to_owned(),
+            RuleSetBehavior::Domain,
+            RuleSetFormat::Text,
+            None,
+            None,
+            None,
+            None,
+            Some(vec!["+.google.com".to_owned()]),
+        );
+        provider
+            .initialize()
+            .await
+            .expect("inline provider initialization");
+
+        let session = Session {
+            destination: SocksAddr::Domain("www.google.com".to_owned(), 443),
+            ..Default::default()
+        };
+        assert!(provider.search(&session));
+
+        let refresh_guard = provider.inner.write().await;
+        assert!(
+            provider.search(&session),
+            "route matching must keep using the last published rules while refresh is writing",
+        );
+        drop(refresh_guard);
+
+        let refreshed_content = super::make_rules(
+            RuleSetBehavior::Domain,
+            vec!["+.private.example".to_owned()],
+            None,
+            None,
+        )
+        .expect("refreshed domain rules");
+        super::publish_content(
+            provider.inner.as_ref(),
+            provider.routing_snapshot.as_ref(),
+            refreshed_content,
+        )
+        .await;
+        assert!(!provider.search(&session));
+        assert!(provider.search(&Session {
+            destination: SocksAddr::Domain("app.private.example".to_owned(), 443),
+            ..Default::default()
+        }));
+    }
+
+    #[tokio::test]
     async fn dns_domain_match_rejects_uninitialized_and_waits_for_refresh_lock() {
         let provider = RuleProviderImpl::new(
             "private-domain".to_owned(),
@@ -634,7 +707,8 @@ mod tests {
         );
 
         // Simulate a provider refresh holding the writer lock. DNS waits for
-        // an actual snapshot; routing's try_read false is not safe here.
+        // the update; the route-specific test above verifies that routing can
+        // continue using its prior snapshot during this interval.
         let guard = provider.inner.write().await;
         let read = provider.match_dns_domain("app.private.example");
         tokio::pin!(read);
