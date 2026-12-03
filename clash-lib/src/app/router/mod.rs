@@ -61,6 +61,10 @@ impl RuleMatcher for InterfaceRule {
         self.inner.should_resolve_ip()
     }
 
+    fn should_resolve_ip_for_session(&self, sess: &Session) -> bool {
+        self.inner.should_resolve_ip_for_session(sess)
+    }
+
     fn interface(&self) -> Option<&str> {
         Some(&self.interface)
     }
@@ -563,7 +567,11 @@ pub fn map_rule_type(
         RuleType::Network { network, target } => {
             Ok(Box::new(NetworkRule { network, target }))
         }
-        RuleType::RuleSet { rule_set, target } => match rule_provider_registry {
+        RuleType::RuleSet {
+            rule_set,
+            target,
+            no_resolve,
+        } => match rule_provider_registry {
             Some(rule_provider_registry) => Ok(Box::new(RuleSet::new(
                 rule_set.clone(),
                 target,
@@ -576,6 +584,7 @@ pub fn map_rule_type(
                         ))
                     })?
                     .clone(),
+                no_resolve,
             ))),
             None => Err(crate::Error::InvalidConfig(
                 "rule-set cannot be nested inside another rule-set".to_owned(),

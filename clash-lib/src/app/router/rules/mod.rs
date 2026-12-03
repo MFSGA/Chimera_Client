@@ -34,6 +34,14 @@ pub trait RuleMatcher: Send + Sync + Unpin + Display {
         false
     }
 
+    /// Whether matching this rule against the current session needs a DNS
+    /// lookup. Composite matchers override this to preserve short-circuiting.
+    fn should_resolve_ip_for_session(&self, sess: &Session) -> bool {
+        self.should_resolve_ip()
+            && sess.destination.is_domain()
+            && sess.resolved_ip.is_none()
+    }
+
     /// Explicit egress-interface constraint carried by the selected rule.
     fn interface(&self) -> Option<&str> {
         None

@@ -1,7 +1,6 @@
 use std::{
     collections::HashMap,
     fmt::Display,
-    net::{IpAddr, Ipv4Addr},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -106,6 +105,16 @@ async fn publish_content(
 #[async_trait]
 pub trait RuleProvider: Provider {
     fn search(&self, sess: &Session) -> bool;
+
+    fn should_resolve_ip(&self) -> bool {
+        self.behavior() != RuleSetBehavior::Domain
+    }
+
+    fn should_resolve_ip_for_session(&self, sess: &Session) -> bool {
+        self.should_resolve_ip()
+            && sess.destination.is_domain()
+            && sess.resolved_ip.is_none()
+    }
 
     /// DNS privacy requires a tri-state match: matched, unmatched, or unsafe
     /// (not initialized / wrong provider behavior). Do not reuse `search()`:
@@ -355,15 +364,45 @@ impl RuleProvider for RuleProviderImpl {
 
         match &**content {
             RuleContent::Domain(set) => set.has(&sess.destination.host()),
-            RuleContent::Ipcidr(trie) => trie.contains(
-                sess.destination
-                    .ip()
-                    .unwrap_or(IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0))),
-            ),
+            RuleContent::Ipcidr(trie) => sess
+                .resolved_ip
+                .or(sess.destination.ip())
+                .is_some_and(|ip| trie.contains(ip)),
             RuleContent::Classical(rules) => {
                 for rule in rules.iter() {
                     if rule.apply(sess) {
                         return true;
+                    }
+                }
+                false
+            }
+        }
+    }
+
+    fn should_resolve_ip(&self) -> bool {
+        match &**self.routing_snapshot.load() {
+            RuleContent::Domain(_) => false,
+            RuleContent::Ipcidr(_) => true,
+            RuleContent::Classical(rules) => {
+                rules.iter().any(|rule| rule.should_resolve_ip())
+            }
+        }
+    }
+
+    fn should_resolve_ip_for_session(&self, sess: &Session) -> bool {
+        if !sess.destination.is_domain() || sess.resolved_ip.is_some() {
+            return false;
+        }
+        match &**self.routing_snapshot.load() {
+            RuleContent::Domain(_) => false,
+            RuleContent::Ipcidr(_) => true,
+            RuleContent::Classical(rules) => {
+                for rule in rules {
+                    if rule.should_resolve_ip_for_session(sess) {
+                        return true;
+                    }
+                    if rule.apply(sess) {
+                        return false;
                     }
                 }
                 false
@@ -778,6 +817,87 @@ mod tests {
             ..Default::default()
         };
         assert!(provider.search(&sess));
+    }
+
+    #[tokio::test]
+    async fn ipcidr_provider_matches_resolved_ip_without_zero_address_fallback() {
+        let provider = RuleProviderImpl::new(
+            "ipcidr".to_string(),
+            RuleSetBehavior::Ipcidr,
+            RuleSetFormat::Text,
+            None,
+            None,
+            None,
+            None,
+            Some(vec!["0.0.0.0/32".to_string(), "192.0.2.0/24".to_string()]),
+        );
+        provider.initialize().await.unwrap();
+
+        let unresolved = Session {
+            destination: SocksAddr::Domain("example.test".to_string(), 443),
+            ..Default::default()
+        };
+        assert!(!provider.search(&unresolved));
+        assert!(provider.should_resolve_ip_for_session(&unresolved));
+
+        let resolved = Session {
+            destination: SocksAddr::Domain("example.test".to_string(), 443),
+            resolved_ip: Some("192.0.2.53".parse().unwrap()),
+            ..Default::default()
+        };
+        assert!(provider.search(&resolved));
+
+        let zero = Session {
+            destination: SocksAddr::Domain("example.test".to_string(), 443),
+            resolved_ip: Some("0.0.0.0".parse().unwrap()),
+            ..Default::default()
+        };
+        assert!(provider.search(&zero));
+    }
+
+    #[tokio::test]
+    async fn classical_provider_ip_demand_is_lazy_and_honors_no_resolve() {
+        let provider = RuleProviderImpl::new(
+            "classical".to_string(),
+            RuleSetBehavior::Classical,
+            RuleSetFormat::Text,
+            None,
+            None,
+            None,
+            None,
+            Some(vec![
+                "DOMAIN,known.example".to_string(),
+                "IP-CIDR,192.0.2.0/24".to_string(),
+            ]),
+        );
+        provider.initialize().await.unwrap();
+        assert!(provider.should_resolve_ip());
+
+        let known_domain = Session {
+            destination: SocksAddr::Domain("known.example".to_string(), 443),
+            ..Default::default()
+        };
+        assert!(!provider.should_resolve_ip_for_session(&known_domain));
+
+        let other_domain = Session {
+            destination: SocksAddr::Domain("other.example".to_string(), 443),
+            ..Default::default()
+        };
+        assert!(provider.should_resolve_ip_for_session(&other_domain));
+
+        let no_resolve_provider = RuleProviderImpl::new(
+            "no-resolve".to_string(),
+            RuleSetBehavior::Classical,
+            RuleSetFormat::Text,
+            None,
+            None,
+            None,
+            None,
+            Some(vec!["IP-CIDR,192.0.2.0/24,no-resolve".to_string()]),
+        );
+        no_resolve_provider.initialize().await.unwrap();
+        assert!(!no_resolve_provider.should_resolve_ip());
+        assert!(!no_resolve_provider.should_resolve_ip_for_session(&other_domain));
     }
 
     #[tokio::test]
