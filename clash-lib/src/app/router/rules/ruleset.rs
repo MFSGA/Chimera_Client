@@ -11,6 +11,7 @@ pub struct RuleSet {
     pub rule_set: String,
     pub target: String,
     pub rule_provider: ThreadSafeRuleProvider,
+    pub no_resolve: bool,
 }
 
 impl RuleSet {
@@ -18,18 +19,24 @@ impl RuleSet {
         rule_set: String,
         target: String,
         rule_provider: ThreadSafeRuleProvider,
+        no_resolve: bool,
     ) -> Self {
         Self {
             rule_set,
             target,
             rule_provider,
+            no_resolve,
         }
     }
 }
 
 impl std::fmt::Display for RuleSet {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} rule-set {}", self.target, self.rule_set)
+        if self.no_resolve {
+            write!(f, "{} rule-set {} no-resolve", self.target, self.rule_set)
+        } else {
+            write!(f, "{} rule-set {}", self.target, self.rule_set)
+        }
     }
 }
 
@@ -48,5 +55,50 @@ impl RuleMatcher for RuleSet {
 
     fn type_name(&self) -> &str {
         "RuleSet"
+    }
+
+    fn should_resolve_ip(&self) -> bool {
+        !self.no_resolve && self.rule_provider.should_resolve_ip()
+    }
+
+    fn should_resolve_ip_for_session(&self, sess: &Session) -> bool {
+        !self.no_resolve && self.rule_provider.should_resolve_ip_for_session(sess)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::remote_content_manager::providers::Provider;
+    use crate::app::remote_content_manager::providers::rule_provider::{
+        RuleProviderImpl, RuleSetBehavior, RuleSetFormat,
+    };
+
+    #[tokio::test]
+    async fn no_resolve_rule_set_does_not_request_dns() {
+        let provider = RuleProviderImpl::new(
+            "ipcidr".to_string(),
+            RuleSetBehavior::Ipcidr,
+            RuleSetFormat::Text,
+            None,
+            None,
+            None,
+            None,
+            Some(vec!["192.0.2.0/24".to_string()]),
+        );
+        provider.initialize().await.unwrap();
+        let provider: ThreadSafeRuleProvider = std::sync::Arc::new(provider);
+        let rule =
+            RuleSet::new("ipcidr".to_string(), "PROXY".to_string(), provider, true);
+        let session = Session {
+            destination: crate::session::SocksAddr::Domain(
+                "example.test".to_string(),
+                443,
+            ),
+            ..Default::default()
+        };
+
+        assert!(!rule.should_resolve_ip());
+        assert!(!rule.should_resolve_ip_for_session(&session));
     }
 }
