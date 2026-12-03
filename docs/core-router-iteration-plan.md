@@ -232,3 +232,33 @@ PR #131 的 `aarch64-apple-darwin` job 在同一 GitHub Actions run `46459034614
 - `cargo check -p chimera-dns --no-default-features`：通过。
 - `cargo clippy -p clash-lib --all-targets --all-features -- -D warnings`：通过；输出包含既有 vendor/manifest unused-dependency warnings。
 - 新 SHA 的远端 macOS ARM CI 尚待运行；本地未在 macOS 上执行测试。
+
+## 10. 2026-12-04：meow-rs 路由与 DNS 差异修复
+
+本轮从 `master` / `origin/master` `redacted-client-snapshot-0100` 建立隔离分支 `codex/meow-router-fixes`。对照的 meow 源码基线为 `ref-meow` `78eda596eda76d3f4df00aa0cb56a8cad4d3b0c9`（2026-11-30）；源码从已有只读 worktree 检查，本任务 worktree 的 `ref-meow` gitlink 保持未初始化且未改动。本记录只说明本地固定源码基线，不声称本轮重新确认远端最新提交。
+
+按三批实施并独立签名提交；全 feature lint 发现构造器参数过多后，再补一个独立的 DNS 构造修正提交：
+
+| 批次 | 提交 | 实施 |
+| --- | --- | --- |
+| 1 | `redacted-client-snapshot-0225` | RuleProvider 以不可变发布快照供路由读取；刷新持有写锁期间仍使用上一份已发布规则，成功发布后切换。 |
+| 2 | `redacted-client-snapshot-0868` | `respect-rules` DNS 保留上游 hostname 与 bootstrap IP，并把规则选出的接口及完整 Session 传到拨号层；本地 DIRECT 固定使用已 bootstrap 的 IP，避免第二次解析。 |
+| 3 | `redacted-client-snapshot-0518` | IP-CIDR RuleProvider 使用 `resolved_ip`，移除未解析时伪造 `0.0.0.0` 的匹配；RuleSet 和复合规则声明按需解析，组合表达式保留短路语义，失败解析每次路由只尝试一次；`RULE-SET` 支持 `no-resolve`。 |
+| 2a | `redacted-client-snapshot-1601` | 保留 `DnsRuntimeProvider::new` 现有参数数目，通过 builder 附加可选上游 host，消除新增的 Clippy 参数数量告警。 |
+
+meow 对照要点：meow `RuleSet` 暴露 `should_resolve_ip()`，Classical set 汇总剩余规则的解析需求，`RuleSetRule` 尊重 `no-resolve`；组合规则向子条件递归传播需求。本地实现保留现有 `RuleMatcher` / `RuleProvider` 接口，在此基础上增加 session-aware 判断，避免 AND/OR 已短路时提前查询 DNS。DNS upstream 路由也保留 bootstrap 的域名和已解析 IP，使域名规则能命中且 IP 规则复用已有解析结果。
+
+### 验证与剩余项
+
+- `cargo test --locked -p clash-lib --lib app::router:: -- --test-threads=1`：35 passed。
+- `cargo test --locked -p clash-lib --lib rule_provider::provider::tests:: -- --test-threads=1`：8 passed。
+- `cargo test --locked -p clash-lib --lib config::internal::rule::tests::no_resolve_is_valid_for_ip_geo_and_rule_set_rules -- --exact --test-threads=1`：1 passed。
+- `cargo test --locked -p clash-lib --lib app::dns::dns_client::dns_comparisons:: -- --test-threads=1`：2 passed，覆盖 UDP/TCP/DoT/DoH 上游 hostname、bootstrap IP 和所选接口。
+- `cargo test --locked -p clash-lib --lib app::dns::runtime::tests:: -- --test-threads=1`：7 passed。
+- `cargo test --locked -p clash-lib --test lan_proxy_tests --all-features`：3 passed。
+- `cargo clippy --locked -p clash-lib --all-targets --all-features -- -D warnings`：通过。
+- `cargo check --locked -p clash-lib`、`cargo fmt --all -- --check`、`git diff --check`：通过。Cargo 仍显示 vendor manifest lint 与 `memory-stats` / `sysinfo` unused-dependency 警告。
+
+全 feature Clippy 前用仓库锁定的 Node `22.23.3`、pnpm `11.27.0` 执行 frozen install 和 Dashboard build，满足 `dashboard` feature 对静态资源的构建前提。当前 `rust-toolchain.toml` 实际固定 `1.100.1`，本机 rustc/cargo 版本匹配；`nix develop` 在 flake 求值阶段因锁定的 rust-overlay 不含 `1.100.1` 属性而失败，本轮检查直接使用已安装的匹配工具链继续，未修改 Nix 配置。
+
+未运行 workspace 全量测试、真实网络 DNS/TUN 或 macOS 实机验证；未推送、未创建 PR、未合入 `master`。四个代码提交本地 `git verify-commit` 通过且 `%G?=G`。因涉及 DNS 与路由行为，最终 SHA 仍需独立 L2 审查；当前本地实现和验证已完成，审查结果另行记录。
