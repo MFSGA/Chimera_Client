@@ -42,6 +42,21 @@ pub trait RuleMatcher: Send + Sync + Unpin + Display {
             && sess.resolved_ip.is_none()
     }
 
+    /// Evaluate this rule for routing. `None` means an IP lookup is required
+    /// before the result can be decided; passing `allow_ip_resolution = false`
+    /// evaluates with only the IP facts already present in the session.
+    fn evaluate_for_route(
+        &self,
+        sess: &Session,
+        allow_ip_resolution: bool,
+    ) -> Option<bool> {
+        if allow_ip_resolution && self.should_resolve_ip_for_session(sess) {
+            None
+        } else {
+            Some(self.apply(sess))
+        }
+    }
+
     /// Explicit egress-interface constraint carried by the selected rule.
     fn interface(&self) -> Option<&str> {
         None

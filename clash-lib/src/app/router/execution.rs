@@ -53,18 +53,20 @@ impl RuleExecution {
         let mut ip_resolution_attempted = sess.resolved_ip.is_some();
 
         for rule in &self.rules {
-            if sess.destination.is_domain()
-                && !ip_resolution_attempted
-                && rule.should_resolve_ip_for_session(sess)
-            {
-                ip_resolution_attempted = true;
-                if let Ok(Some(ip)) = self
-                    .dns_resolver
-                    .resolve(sess.destination.domain().unwrap(), false)
-                    .await
-                {
-                    sess.resolved_ip = Some(ip);
+            let mut matched =
+                rule.evaluate_for_route(sess, !ip_resolution_attempted);
+            if matched.is_none() {
+                if sess.destination.is_domain() && !ip_resolution_attempted {
+                    ip_resolution_attempted = true;
+                    if let Ok(Some(ip)) = self
+                        .dns_resolver
+                        .resolve(sess.destination.domain().unwrap(), false)
+                        .await
+                    {
+                        sess.resolved_ip = Some(ip);
+                    }
                 }
+                matched = rule.evaluate_for_route(sess, false);
             }
 
             if let Some(ip) = sess.resolved_ip.or(sess.destination.ip()) {
@@ -76,7 +78,7 @@ impl RuleExecution {
                 );
             }
 
-            if rule.apply(sess) {
+            if matched.unwrap_or(false) {
                 let process = sess.process_name.as_deref().unwrap_or("<unknown>");
                 if let Some(host) = sess.destination.domain()
                     && self.dns_resolver.fake_ip_enabled()
@@ -166,7 +168,16 @@ mod tests {
     use crate::{
         app::{
             dns::MockClashResolver,
-            router::rules::{composite::CompositeRule, ipcidr::IpCidr},
+            remote_content_manager::providers::{
+                Provider,
+                rule_provider::{
+                    RuleProviderImpl, RuleSetBehavior, RuleSetFormat,
+                    ThreadSafeRuleProvider,
+                },
+            },
+            router::rules::{
+                composite::CompositeRule, ipcidr::IpCidr, ruleset::RuleSet,
+            },
         },
         session::{Network, SocksAddr},
     };
@@ -252,5 +263,48 @@ mod tests {
 
         assert_eq!(execution.match_route(&mut session).await.0, MATCH);
         assert_eq!(session.resolved_ip, None);
+    }
+
+    #[tokio::test]
+    async fn rule_set_ip_match_resolves_before_evaluating_provider_snapshot() {
+        let provider = RuleProviderImpl::new(
+            "ipcidr".to_string(),
+            RuleSetBehavior::Ipcidr,
+            RuleSetFormat::Text,
+            None,
+            None,
+            None,
+            None,
+            Some(vec!["192.0.2.0/24".to_string()]),
+        );
+        provider.initialize().await.unwrap();
+        let provider: ThreadSafeRuleProvider = Arc::new(provider);
+        let rule =
+            RuleSet::new("ipcidr".to_string(), "PROXY".to_string(), provider, false);
+
+        let mut resolver = MockClashResolver::new();
+        resolver
+            .expect_resolve()
+            .with(
+                mockall::predicate::eq("example.test"),
+                mockall::predicate::eq(false),
+            )
+            .times(1)
+            .returning(|_, _| Ok(Some("192.0.2.8".parse().unwrap())));
+        resolver
+            .expect_fake_ip_enabled()
+            .times(1)
+            .return_const(false);
+
+        let execution =
+            RuleExecution::new(vec![Box::new(rule)], Arc::new(resolver), None, None);
+        let mut session = Session {
+            destination: SocksAddr::Domain("example.test".to_string(), 443),
+            network: Network::Tcp,
+            ..Default::default()
+        };
+
+        assert_eq!(execution.match_route(&mut session).await.0, "PROXY");
+        assert_eq!(session.resolved_ip, Some("192.0.2.8".parse().unwrap()));
     }
 }
