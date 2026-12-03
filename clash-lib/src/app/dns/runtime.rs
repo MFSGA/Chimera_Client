@@ -62,7 +62,6 @@ impl DnsRuntimeProvider {
         dns_resolver: ThreadSafeDNSResolver,
         iface: Option<OutboundInterface>,
         so_mark: Option<u32>,
-        route_host: Option<url::Host<String>>,
         rule_dispatch: Option<Arc<RuleDispatch>>,
         network_path_source: Option<NetworkPathSource>,
         selected_path: SharedDnsPathUse,
@@ -73,14 +72,22 @@ impl DnsRuntimeProvider {
             dns_resolver,
             iface,
             so_mark,
-            upstream_host: rule_dispatch.as_ref().and_then(|_| match route_host {
-                Some(url::Host::Domain(host)) => Some(host),
-                Some(url::Host::Ipv4(_) | url::Host::Ipv6(_)) | None => None,
-            }),
+            upstream_host: None,
             rule_dispatch,
             network_path_source,
             selected_path,
         }
+    }
+
+    pub(super) fn with_upstream_host(
+        mut self,
+        route_host: Option<url::Host<String>>,
+    ) -> Self {
+        self.upstream_host = match (self.rule_dispatch.is_some(), route_host) {
+            (true, Some(url::Host::Domain(host))) => Some(host),
+            _ => None,
+        };
+        self
     }
 
     #[cfg(test)]
@@ -101,7 +108,6 @@ impl DnsRuntimeProvider {
             dns_resolver,
             iface,
             so_mark,
-            None,
             None,
             None,
             Arc::new(Mutex::new(DnsPathUse::default())),
@@ -651,7 +657,6 @@ mod tests {
             let provider = DnsRuntimeProvider::new(
                 handler,
                 resolver,
-                None,
                 None,
                 None,
                 None,
