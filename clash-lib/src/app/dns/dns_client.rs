@@ -149,6 +149,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             Arc::new(Mutex::new(DnsPathUse::default())),
         )
         .await;
@@ -1315,6 +1316,7 @@ impl DnsClient {
         let (client, background) = dns_stream_builder(
             &cfg,
             self.outbound_resolver.clone(),
+            self.rule_dispatch.as_ref().map(|_| self.host.clone()),
             self.rule_dispatch.clone(),
             self.network_path_source.clone(),
             #[cfg(test)]
@@ -2003,6 +2005,7 @@ impl DnsClient {
         let (tcp_client, tcp_background) = dns_stream_builder(
             &tcp_cfg,
             self.outbound_resolver.clone(),
+            self.rule_dispatch.as_ref().map(|_| self.host.clone()),
             self.rule_dispatch.clone(),
             self.network_path_source.clone(),
             #[cfg(test)]
@@ -2036,6 +2039,7 @@ impl DnsClient {
 async fn dns_stream_builder(
     cfg: &DnsConfig,
     outbound_resolver: Option<Arc<dyn ClashResolver>>,
+    route_host: Option<url::Host<String>>,
     rule_dispatch: Option<Arc<RuleDispatch>>,
     network_path_source: Option<NetworkPathSource>,
     #[cfg(test)] _tls_root_store: Option<Arc<rustls::RootCertStore>>,
@@ -2054,6 +2058,7 @@ async fn dns_stream_builder(
                     dns_resolver,
                     iface.clone(),
                     *fw_mark,
+                    route_host.clone(),
                     rule_dispatch.clone(),
                     network_path_source.clone(),
                     selected_path.clone(),
@@ -2075,6 +2080,7 @@ async fn dns_stream_builder(
                     dns_resolver,
                     iface.clone(),
                     *fw_mark,
+                    route_host.clone(),
                     rule_dispatch.clone(),
                     network_path_source.clone(),
                     selected_path.clone(),
@@ -2113,6 +2119,7 @@ async fn dns_stream_builder(
                     dns_resolver,
                     iface.clone(),
                     *fw_mark,
+                    route_host.clone(),
                     rule_dispatch.clone(),
                     network_path_source.clone(),
                     selected_path.clone(),
@@ -2158,6 +2165,7 @@ async fn dns_stream_builder(
                     dns_resolver,
                     iface.clone(),
                     *fw_mark,
+                    route_host.clone(),
                     rule_dispatch.clone(),
                     network_path_source.clone(),
                     selected_path.clone(),
@@ -2174,5 +2182,181 @@ async fn dns_stream_builder(
         DnsConfig::Tls(..) | DnsConfig::Https(..) => Err(Error::InvalidConfig(
             "encrypted DNS requires the `aws-lc-rs` or `ring` feature".to_owned(),
         )),
+    }
+}
+
+#[cfg(test)]
+mod dns_comparisons {
+    use super::*;
+    use crate::{
+        Session,
+        app::{
+            dispatcher::{BoxedChainedDatagram, BoxedChainedStream},
+            dns::MockClashResolver,
+            outbound::manager::OutboundManager,
+            profile::ThreadSafeCacheFile,
+            router::Router,
+        },
+        proxy::{AnyOutboundHandler, DialWithConnector, OutboundType},
+    };
+    use std::{collections::HashMap, io};
+    type Observed = (&'static str, Option<String>, Option<IpAddr>, Option<IpAddr>);
+    #[derive(Debug)]
+    struct Recorder(&'static str, tokio::sync::mpsc::UnboundedSender<Observed>);
+    impl Recorder {
+        fn stop(&self, s: &Session) -> io::Error {
+            self.1
+                .send((
+                    self.0,
+                    s.iface.as_ref().map(|i| i.name.clone()),
+                    s.destination.ip(),
+                    s.resolved_ip,
+                ))
+                .unwrap();
+            io::Error::other("recorded locally")
+        }
+    }
+    #[async_trait]
+    impl DialWithConnector for Recorder {}
+    #[async_trait]
+    impl OutboundHandler for Recorder {
+        fn name(&self) -> &str {
+            self.0
+        }
+        fn proto(&self) -> OutboundType {
+            OutboundType::Socks5
+        }
+        async fn connect_stream(
+            &self,
+            s: &Session,
+            _: Arc<dyn ClashResolver>,
+        ) -> io::Result<BoxedChainedStream> {
+            Err(self.stop(s))
+        }
+        async fn connect_datagram(
+            &self,
+            s: &Session,
+            _: Arc<dyn ClashResolver>,
+        ) -> io::Result<BoxedChainedDatagram> {
+            Err(self.stop(s))
+        }
+    }
+
+    async fn dial(net: DNSNetMode, rules: &[&str]) -> Observed {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().to_string_lossy().to_string();
+        let cache = ThreadSafeCacheFile::new(
+            tmp.path().join("cache.db").to_str().unwrap(),
+            false,
+        );
+        let mut bootstrap = MockClashResolver::new();
+        bootstrap
+            .expect_resolve()
+            .with(
+                mockall::predicate::eq("dns.example.test"),
+                mockall::predicate::eq(false),
+            )
+            .returning(|_, _| Ok(Some("192.0.2.53".parse().unwrap())));
+        let mut resolver = MockClashResolver::new();
+        resolver.expect_fake_ip_enabled().return_const(false);
+        resolver.expect_resolve().never();
+        let resolver = Arc::new(resolver);
+        let router = Arc::new(
+            Router::new(
+                rules.iter().map(|s| s.parse().unwrap()).collect(),
+                HashMap::new(),
+                resolver.clone(),
+                None,
+                None,
+                None,
+                cwd.clone(),
+            )
+            .await
+            .unwrap(),
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let handlers: Vec<AnyOutboundHandler> = ["HIT", "MISS"]
+            .into_iter()
+            .map(|k| Arc::new(Recorder(k, tx.clone())) as AnyOutboundHandler)
+            .collect();
+        let m = Arc::new(
+            OutboundManager::new(
+                handlers,
+                vec![],
+                HashMap::new(),
+                vec![],
+                resolver.clone(),
+                cache,
+                cwd,
+                None,
+                Arc::new(RwLock::new(HashMap::new())),
+            )
+            .await
+            .unwrap(),
+        );
+        let d = RuleDispatch::new();
+        d.router.set(Arc::downgrade(&router)).unwrap();
+        d.outbound_manager.set(Arc::downgrade(&m)).unwrap();
+        let client = DnsClient::new_client(Opts {
+            father: Some(Arc::new(bootstrap)),
+            outbound_resolver: Some(resolver),
+            host: url::Host::Domain("dns.example.test".into()),
+            port: 53,
+            net: net.clone(),
+            iface: None,
+            proxy: Arc::new(Recorder("STATIC", tx)),
+            ecs: None,
+            doh_path: None,
+            fw_mark: None,
+            rule_dispatch: Some(d),
+            network_path_source: None,
+        })
+        .await
+        .unwrap();
+        let mut msg = Message::new(123, op::MessageType::Query, op::OpCode::Query);
+        let mut q = op::Query::new();
+        q.set_name(
+            hickory_proto::rr::Name::from_ascii("query.example.test").unwrap(),
+        );
+        q.set_query_type(RecordType::A);
+        msg.add_query(q);
+        let value = tokio::select! {
+            signal=rx.recv()=>signal.unwrap(),
+            result=client.exchange(&msg)=>rx.try_recv().unwrap_or_else(|_|panic!("missing outbound for {net} {rules:?} {result:?}")),
+            _=tokio::time::sleep(Duration::from_secs(4))=>panic!("no dial from {net} {rules:?}"),
+        };
+        value
+    }
+    #[tokio::test]
+    async fn respect_rules_routes_dns_upstream_hostname_without_second_lookup() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        for net in [
+            DNSNetMode::Tcp,
+            DNSNetMode::Udp,
+            DNSNetMode::DoT,
+            DNSNetMode::DoH,
+        ] {
+            let result =
+                dial(net, &["DOMAIN,dns.example.test,HIT", "MATCH,MISS"]).await;
+            assert_eq!(result.0, "HIT");
+            assert_eq!(result.3, Some("192.0.2.53".parse().unwrap()));
+        }
+
+        let result =
+            dial(DNSNetMode::Tcp, &["IP-CIDR,192.0.2.0/24,HIT", "MATCH,MISS"]).await;
+        assert_eq!(result.0, "HIT");
+        assert_eq!(result.3, Some("192.0.2.53".parse().unwrap()));
+    }
+    #[cfg(feature = "tun")]
+    #[tokio::test]
+    async fn respect_rules_preserves_the_rule_selected_interface_for_dns_dials() {
+        let interface = crate::app::net::get_outbound_interface()
+            .expect("test environment must expose a usable outbound interface");
+        let rule = format!("MATCH,HIT,interface={}", interface.name);
+        for net in [DNSNetMode::Tcp, DNSNetMode::Udp] {
+            let result = dial(net, &[&rule]).await;
+            assert_eq!(result.0, "HIT");
+            assert_eq!(result.1.as_deref(), Some(interface.name.as_str()));
+        }
     }
 }
