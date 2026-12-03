@@ -71,6 +71,39 @@ impl RuleExpression {
             Self::Not(expression) => !expression.evaluate(session),
         }
     }
+
+    fn evaluate_for_route(
+        &self,
+        session: &Session,
+        allow_ip_resolution: bool,
+    ) -> Option<bool> {
+        match self {
+            Self::Rule(rule) => {
+                rule.evaluate_for_route(session, allow_ip_resolution)
+            }
+            Self::And(expressions) => {
+                for expression in expressions {
+                    if !expression
+                        .evaluate_for_route(session, allow_ip_resolution)?
+                    {
+                        return Some(false);
+                    }
+                }
+                Some(true)
+            }
+            Self::Or(expressions) => {
+                for expression in expressions {
+                    if expression.evaluate_for_route(session, allow_ip_resolution)? {
+                        return Some(true);
+                    }
+                }
+                Some(false)
+            }
+            Self::Not(expression) => expression
+                .evaluate_for_route(session, allow_ip_resolution)
+                .map(|matched| !matched),
+        }
+    }
 }
 
 pub struct CompositeRule {
@@ -261,6 +294,15 @@ impl RuleMatcher for CompositeRule {
 
     fn should_resolve_ip_for_session(&self, session: &Session) -> bool {
         self.expression.should_resolve_ip_for_session(session)
+    }
+
+    fn evaluate_for_route(
+        &self,
+        session: &Session,
+        allow_ip_resolution: bool,
+    ) -> Option<bool> {
+        self.expression
+            .evaluate_for_route(session, allow_ip_resolution)
     }
 }
 

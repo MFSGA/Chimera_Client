@@ -64,6 +64,15 @@ impl RuleMatcher for RuleSet {
     fn should_resolve_ip_for_session(&self, sess: &Session) -> bool {
         !self.no_resolve && self.rule_provider.should_resolve_ip_for_session(sess)
     }
+
+    fn evaluate_for_route(
+        &self,
+        sess: &Session,
+        allow_ip_resolution: bool,
+    ) -> Option<bool> {
+        self.rule_provider
+            .evaluate_for_session(sess, allow_ip_resolution && !self.no_resolve)
+    }
 }
 
 #[cfg(test)]
