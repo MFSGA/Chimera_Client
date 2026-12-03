@@ -245,13 +245,14 @@ PR #131 的 `aarch64-apple-darwin` job 在同一 GitHub Actions run `46459034614
 | 2 | `redacted-client-snapshot-0868` | `respect-rules` DNS 保留上游 hostname 与 bootstrap IP，并把规则选出的接口及完整 Session 传到拨号层；本地 DIRECT 固定使用已 bootstrap 的 IP，避免第二次解析。 |
 | 3 | `redacted-client-snapshot-0518` | IP-CIDR RuleProvider 使用 `resolved_ip`，移除未解析时伪造 `0.0.0.0` 的匹配；RuleSet 和复合规则声明按需解析，组合表达式保留短路语义，失败解析每次路由只尝试一次；`RULE-SET` 支持 `no-resolve`。 |
 | 2a | `redacted-client-snapshot-1601` | 保留 `DnsRuntimeProvider::new` 现有参数数目，通过 builder 附加可选上游 host，消除新增的 Clippy 参数数量告警。 |
+| 4 | `redacted-client-snapshot-0121` | 修复独立审查发现的刷新竞态：单次 provider 路由评估从同一份已发布快照判断 DNS 需求和规则命中；新增回归用例覆盖 Classical 规则刷新后从仅域名条件变为 IP-CIDR 的情况。 |
 
 meow 对照要点：meow `RuleSet` 暴露 `should_resolve_ip()`，Classical set 汇总剩余规则的解析需求，`RuleSetRule` 尊重 `no-resolve`；组合规则向子条件递归传播需求。本地实现保留现有 `RuleMatcher` / `RuleProvider` 接口，在此基础上增加 session-aware 判断，避免 AND/OR 已短路时提前查询 DNS。DNS upstream 路由也保留 bootstrap 的域名和已解析 IP，使域名规则能命中且 IP 规则复用已有解析结果。
 
 ### 验证与剩余项
 
-- `cargo test --locked -p clash-lib --lib app::router:: -- --test-threads=1`：35 passed。
-- `cargo test --locked -p clash-lib --lib rule_provider::provider::tests:: -- --test-threads=1`：8 passed。
+- `cargo test --locked -p clash-lib --lib app::router:: -- --test-threads=1`：36 passed。
+- `cargo test --locked -p clash-lib --lib app::remote_content_manager::providers::rule_provider::provider::tests:: -- --test-threads=1`：9 passed。
 - `cargo test --locked -p clash-lib --lib config::internal::rule::tests::no_resolve_is_valid_for_ip_geo_and_rule_set_rules -- --exact --test-threads=1`：1 passed。
 - `cargo test --locked -p clash-lib --lib app::dns::dns_client::dns_comparisons:: -- --test-threads=1`：2 passed，覆盖 UDP/TCP/DoT/DoH 上游 hostname、bootstrap IP 和所选接口。
 - `cargo test --locked -p clash-lib --lib app::dns::runtime::tests:: -- --test-threads=1`：7 passed。
@@ -261,4 +262,4 @@ meow 对照要点：meow `RuleSet` 暴露 `should_resolve_ip()`，Classical set 
 
 全 feature Clippy 前用仓库锁定的 Node `22.23.3`、pnpm `11.27.0` 执行 frozen install 和 Dashboard build，满足 `dashboard` feature 对静态资源的构建前提。当前 `rust-toolchain.toml` 实际固定 `1.100.1`，本机 rustc/cargo 版本匹配；`nix develop` 在 flake 求值阶段因锁定的 rust-overlay 不含 `1.100.1` 属性而失败，本轮检查直接使用已安装的匹配工具链继续，未修改 Nix 配置。
 
-未运行 workspace 全量测试、真实网络 DNS/TUN 或 macOS 实机验证；未推送、未创建 PR、未合入 `master`。四个代码提交本地 `git verify-commit` 通过且 `%G?=G`。因涉及 DNS 与路由行为，最终 SHA 仍需独立 L2 审查；当前本地实现和验证已完成，审查结果另行记录。
+未运行 workspace 全量测试、真实网络 DNS/TUN 或 macOS 实机验证；未推送、未创建 PR、未合入 `master`。五个代码提交本地 `git verify-commit` 通过且 `%G?=G`。因涉及 DNS 与路由行为，最终 SHA 需由独立 Reviewer 复核；结论在最终交付中记录。
