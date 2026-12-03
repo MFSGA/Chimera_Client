@@ -50,6 +50,7 @@ pub struct DnsRuntimeProvider {
     dns_resolver: ThreadSafeDNSResolver,
     iface: Option<OutboundInterface>,
     so_mark: Option<u32>,
+    upstream_host: Option<String>,
     rule_dispatch: Option<Arc<RuleDispatch>>,
     network_path_source: Option<NetworkPathSource>,
     selected_path: SharedDnsPathUse,
@@ -61,6 +62,7 @@ impl DnsRuntimeProvider {
         dns_resolver: ThreadSafeDNSResolver,
         iface: Option<OutboundInterface>,
         so_mark: Option<u32>,
+        route_host: Option<url::Host<String>>,
         rule_dispatch: Option<Arc<RuleDispatch>>,
         network_path_source: Option<NetworkPathSource>,
         selected_path: SharedDnsPathUse,
@@ -71,6 +73,10 @@ impl DnsRuntimeProvider {
             dns_resolver,
             iface,
             so_mark,
+            upstream_host: rule_dispatch.as_ref().and_then(|_| match route_host {
+                Some(url::Host::Domain(host)) => Some(host),
+                Some(url::Host::Ipv4(_) | url::Host::Ipv6(_)) | None => None,
+            }),
             rule_dispatch,
             network_path_source,
             selected_path,
@@ -97,15 +103,19 @@ impl DnsRuntimeProvider {
             so_mark,
             None,
             None,
+            None,
             Arc::new(Mutex::new(DnsPathUse::default())),
         )
     }
 
     /// Pick the outbound handler for an upstream DNS dial. Rule-respecting
     /// DNS fails closed if the router or selected outbound is unavailable.
-    async fn pick_outbound(&self, sess: &Session) -> io::Result<AnyOutboundHandler> {
+    async fn pick_outbound(
+        &self,
+        sess: &Session,
+    ) -> io::Result<(AnyOutboundHandler, Session)> {
         let Some(rd) = &self.rule_dispatch else {
-            return Ok(self.outbound.clone());
+            return Ok((self.outbound.clone(), sess.clone()));
         };
         let router = rd
             .router
@@ -135,7 +145,16 @@ impl DnsRuntimeProvider {
                 .await?;
         mgr.ensure_outbound_ready_for_new_flow(&pinned.handler)
             .await?;
-        Ok(pinned.handler)
+        // The bootstrap resolver already selected the endpoint IP. A local
+        // DIRECT dial must use that address instead of resolving the original
+        // hostname a second time through a potentially different resolver.
+        if matches!(pinned.handler.proto(), crate::proxy::OutboundType::Direct)
+            && let Some(ip) = sess.resolved_ip.or(sess.destination.ip())
+        {
+            sess.destination =
+                SocksAddr::Ip(SocketAddr::new(ip, sess.destination.port()));
+        }
+        Ok((pinned.handler, sess))
     }
 
     fn session_for(&self, server_addr: SocketAddr, network: Network) -> Session {
@@ -145,26 +164,64 @@ impl DnsRuntimeProvider {
             "[::]:0".parse().unwrap()
         };
 
+        let (destination, resolved_ip) = match &self.upstream_host {
+            Some(host) => (
+                SocksAddr::Domain(host.clone(), server_addr.port()),
+                Some(server_addr.ip()),
+            ),
+            None => (SocksAddr::Ip(server_addr), None),
+        };
+
         Session {
             source,
             network,
             typ: Type::Dns,
-            destination: server_addr.into(),
+            destination,
+            resolved_ip,
             so_mark: self.so_mark,
             iface: self.iface.clone(),
             ..Default::default()
         }
     }
 
+    #[cfg(test)]
     async fn direct_path_selection(
         &self,
         outbound: &AnyOutboundHandler,
         server_addr: SocketAddr,
     ) -> io::Result<Option<(DirectPathSelection, u64, SharedNetworkStatus)>> {
+        self.direct_path_selection_with_interface(
+            outbound,
+            self.iface.as_ref(),
+            server_addr,
+        )
+        .await
+    }
+
+    async fn direct_path_selection_for_session(
+        &self,
+        outbound: &AnyOutboundHandler,
+        sess: &Session,
+        server_addr: SocketAddr,
+    ) -> io::Result<Option<(DirectPathSelection, u64, SharedNetworkStatus)>> {
+        self.direct_path_selection_with_interface(
+            outbound,
+            sess.iface.as_ref(),
+            server_addr,
+        )
+        .await
+    }
+
+    async fn direct_path_selection_with_interface(
+        &self,
+        outbound: &AnyOutboundHandler,
+        iface: Option<&OutboundInterface>,
+        server_addr: SocketAddr,
+    ) -> io::Result<Option<(DirectPathSelection, u64, SharedNetworkStatus)>> {
         if outbound.name() != crate::config::internal::proxy::PROXY_DIRECT {
             return Ok(None);
         }
-        if self.iface.is_none()
+        if iface.is_none()
             && (server_addr.ip().is_loopback()
                 || server_addr.ip().is_unspecified()
                 || server_addr.ip().is_multicast())
@@ -191,7 +248,7 @@ impl DnsRuntimeProvider {
             return Ok(None);
         }
 
-        let explicit_interface = self.iface.as_ref().map(|iface| PathIntent {
+        let explicit_interface = iface.map(|iface| PathIntent {
             strength: IntentStrength::Require,
             target: PathTarget::Interface(InterfaceId {
                 name: iface.name.clone(),
@@ -298,9 +355,9 @@ impl RuntimeProvider for DnsRuntimeProvider {
         let sess = self.session_for(server_addr, Network::Tcp);
         Box::pin(async move {
             *provider.selected_path.lock().await = DnsPathUse::default();
-            let outbound = provider.pick_outbound(&sess).await?;
+            let (outbound, sess) = provider.pick_outbound(&sess).await?;
             if let Some((selection, generation, status)) = provider
-                .direct_path_selection(&outbound, server_addr)
+                .direct_path_selection_for_session(&outbound, &sess, server_addr)
                 .await?
             {
                 let selected_path = match AddressFamily::from(server_addr.ip()) {
@@ -363,9 +420,9 @@ impl RuntimeProvider for DnsRuntimeProvider {
 
         Box::pin(async move {
             *provider.selected_path.lock().await = DnsPathUse::default();
-            let outbound = provider.pick_outbound(&sess).await?;
+            let (outbound, sess) = provider.pick_outbound(&sess).await?;
             let datagram = if let Some((selection, generation, status)) = provider
-                .direct_path_selection(&outbound, server_addr)
+                .direct_path_selection_for_session(&outbound, &sess, server_addr)
                 .await?
             {
                 let selected_path = match AddressFamily::from(server_addr.ip()) {
@@ -598,6 +655,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
                 observed.clone(),
             );
             let server = "192.0.2.53:53".parse().unwrap();
@@ -638,10 +696,12 @@ mod tests {
         let session =
             provider.session_for("192.0.2.53:53".parse().unwrap(), Network::Udp);
 
-        let error = provider
-            .pick_outbound(&session)
-            .await
-            .expect_err("rule-based DNS must not silently use the static outbound");
+        let error = match provider.pick_outbound(&session).await {
+            Err(error) => error,
+            Ok(_) => {
+                panic!("rule-based DNS must not silently use the static outbound")
+            }
+        };
 
         assert!(error.to_string().contains("router is not ready"));
     }

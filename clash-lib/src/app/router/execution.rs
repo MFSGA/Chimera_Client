@@ -50,7 +50,7 @@ impl RuleExecution {
         &self,
         sess: &mut Session,
     ) -> (&str, Option<&Box<dyn RuleMatcher>>) {
-        let mut sess_resolved = false;
+        let mut sess_resolved = sess.resolved_ip.is_some();
 
         for rule in &self.rules {
             if sess.destination.is_domain()
