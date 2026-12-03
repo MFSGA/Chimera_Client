@@ -65,6 +65,14 @@ impl RuleMatcher for InterfaceRule {
         self.inner.should_resolve_ip_for_session(sess)
     }
 
+    fn evaluate_for_route(
+        &self,
+        sess: &Session,
+        allow_ip_resolution: bool,
+    ) -> Option<bool> {
+        self.inner.evaluate_for_route(sess, allow_ip_resolution)
+    }
+
     fn interface(&self) -> Option<&str> {
         Some(&self.interface)
     }

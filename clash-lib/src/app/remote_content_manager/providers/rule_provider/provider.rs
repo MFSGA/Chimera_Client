@@ -85,6 +85,39 @@ pub enum RuleContent {
     Classical(Vec<Box<dyn RuleMatcher>>),
 }
 
+impl RuleContent {
+    fn evaluate_for_session(
+        &self,
+        sess: &Session,
+        allow_ip_resolution: bool,
+    ) -> Option<bool> {
+        match self {
+            Self::Domain(set) => Some(set.has(&sess.destination.host())),
+            Self::Ipcidr(trie) => {
+                let ip = sess.resolved_ip.or(sess.destination.ip());
+                if allow_ip_resolution
+                    && sess.destination.is_domain()
+                    && ip.is_none()
+                {
+                    None
+                } else {
+                    Some(ip.is_some_and(|ip| trie.contains(ip)))
+                }
+            }
+            Self::Classical(rules) => {
+                for rule in rules {
+                    match rule.evaluate_for_route(sess, allow_ip_resolution) {
+                        Some(true) => return Some(true),
+                        Some(false) => {}
+                        None => return None,
+                    }
+                }
+                Some(false)
+            }
+        }
+    }
+}
+
 struct Inner {
     content: Arc<RuleContent>,
 }
@@ -114,6 +147,21 @@ pub trait RuleProvider: Provider {
         self.should_resolve_ip()
             && sess.destination.is_domain()
             && sess.resolved_ip.is_none()
+    }
+
+    /// Evaluate a route and return `None` when an IP lookup is needed first.
+    /// Providers with refreshable contents should override this method to
+    /// evaluate demand and matching against one published snapshot.
+    fn evaluate_for_session(
+        &self,
+        sess: &Session,
+        allow_ip_resolution: bool,
+    ) -> Option<bool> {
+        if allow_ip_resolution && self.should_resolve_ip_for_session(sess) {
+            None
+        } else {
+            Some(self.search(sess))
+        }
     }
 
     /// DNS privacy requires a tri-state match: matched, unmatched, or unsafe
@@ -377,6 +425,15 @@ impl RuleProvider for RuleProviderImpl {
                 false
             }
         }
+    }
+
+    fn evaluate_for_session(
+        &self,
+        sess: &Session,
+        allow_ip_resolution: bool,
+    ) -> Option<bool> {
+        let content = self.routing_snapshot.load();
+        content.evaluate_for_session(sess, allow_ip_resolution)
     }
 
     fn should_resolve_ip(&self) -> bool {
@@ -682,11 +739,17 @@ mod tests {
             ..Default::default()
         };
         assert!(provider.search(&session));
+        assert_eq!(provider.evaluate_for_session(&session, true), Some(true));
 
         let refresh_guard = provider.inner.write().await;
         assert!(
             provider.search(&session),
             "route matching must keep using the last published rules while refresh is writing",
+        );
+        assert_eq!(
+            provider.evaluate_for_session(&session, true),
+            Some(true),
+            "route evaluation must use the published snapshot without waiting for the refresh lock",
         );
         drop(refresh_guard);
 
@@ -704,6 +767,7 @@ mod tests {
         )
         .await;
         assert!(!provider.search(&session));
+        assert_eq!(provider.evaluate_for_session(&session, true), Some(false));
         assert!(provider.search(&Session {
             destination: SocksAddr::Domain("app.private.example".to_owned(), 443),
             ..Default::default()
@@ -878,12 +942,27 @@ mod tests {
             ..Default::default()
         };
         assert!(!provider.should_resolve_ip_for_session(&known_domain));
+        assert_eq!(
+            provider.evaluate_for_session(&known_domain, true),
+            Some(true)
+        );
 
         let other_domain = Session {
             destination: SocksAddr::Domain("other.example".to_string(), 443),
             ..Default::default()
         };
         assert!(provider.should_resolve_ip_for_session(&other_domain));
+        assert_eq!(provider.evaluate_for_session(&other_domain, true), None);
+
+        let resolved_other = Session {
+            destination: SocksAddr::Domain("other.example".to_string(), 443),
+            resolved_ip: Some("192.0.2.53".parse().unwrap()),
+            ..Default::default()
+        };
+        assert_eq!(
+            provider.evaluate_for_session(&resolved_other, true),
+            Some(true)
+        );
 
         let no_resolve_provider = RuleProviderImpl::new(
             "no-resolve".to_string(),
@@ -898,6 +977,49 @@ mod tests {
         no_resolve_provider.initialize().await.unwrap();
         assert!(!no_resolve_provider.should_resolve_ip());
         assert!(!no_resolve_provider.should_resolve_ip_for_session(&other_domain));
+    }
+
+    #[tokio::test]
+    async fn route_evaluation_detects_ip_demand_after_provider_refresh() {
+        let provider = RuleProviderImpl::new(
+            "classical".to_string(),
+            RuleSetBehavior::Classical,
+            RuleSetFormat::Text,
+            None,
+            None,
+            None,
+            None,
+            Some(vec!["DOMAIN,known.example".to_string()]),
+        );
+        provider.initialize().await.unwrap();
+
+        let known_domain = Session {
+            destination: SocksAddr::Domain("known.example".to_string(), 443),
+            ..Default::default()
+        };
+        assert!(!provider.should_resolve_ip_for_session(&known_domain));
+
+        let refreshed_content = super::make_rules(
+            RuleSetBehavior::Classical,
+            vec!["IP-CIDR,192.0.2.0/24".to_string()],
+            None,
+            None,
+        )
+        .expect("refreshed classical rules");
+        super::publish_content(
+            provider.inner.as_ref(),
+            provider.routing_snapshot.as_ref(),
+            refreshed_content,
+        )
+        .await;
+
+        assert_eq!(provider.evaluate_for_session(&known_domain, true), None);
+
+        let resolved = Session {
+            resolved_ip: Some("192.0.2.8".parse().unwrap()),
+            ..known_domain
+        };
+        assert_eq!(provider.evaluate_for_session(&resolved, true), Some(true));
     }
 
     #[tokio::test]
