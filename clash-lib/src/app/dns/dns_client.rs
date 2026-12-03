@@ -2058,11 +2058,11 @@ async fn dns_stream_builder(
                     dns_resolver,
                     iface.clone(),
                     *fw_mark,
-                    route_host.clone(),
                     rule_dispatch.clone(),
                     network_path_source.clone(),
                     selected_path.clone(),
-                ),
+                )
+                .with_upstream_host(route_host.clone()),
             )
             .with_timeout(Some(Duration::from_secs(5)))
             .build();
@@ -2080,11 +2080,11 @@ async fn dns_stream_builder(
                     dns_resolver,
                     iface.clone(),
                     *fw_mark,
-                    route_host.clone(),
                     rule_dispatch.clone(),
                     network_path_source.clone(),
                     selected_path.clone(),
-                ),
+                )
+                .with_upstream_host(route_host.clone()),
             );
 
             let stream = stream_future
@@ -2119,11 +2119,11 @@ async fn dns_stream_builder(
                     dns_resolver,
                     iface.clone(),
                     *fw_mark,
-                    route_host.clone(),
                     rule_dispatch.clone(),
                     network_path_source.clone(),
                     selected_path.clone(),
-                ),
+                )
+                .with_upstream_host(route_host.clone()),
             );
 
             let stream = stream_future
@@ -2165,11 +2165,11 @@ async fn dns_stream_builder(
                     dns_resolver,
                     iface.clone(),
                     *fw_mark,
-                    route_host.clone(),
                     rule_dispatch.clone(),
                     network_path_source.clone(),
                     selected_path.clone(),
-                ),
+                )
+                .with_upstream_host(route_host.clone()),
             )
             .build(*addr, host.to_string().into(), path.clone().into())
             .await
