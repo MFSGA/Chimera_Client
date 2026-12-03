@@ -232,6 +232,88 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn composite_or_resolves_ip_child_after_domain_miss() {
+        let mut resolver = MockClashResolver::new();
+        resolver
+            .expect_resolve()
+            .with(
+                mockall::predicate::eq("example.test"),
+                mockall::predicate::eq(false),
+            )
+            .times(1)
+            .returning(|_, _| Ok(Some("192.0.2.8".parse().unwrap())));
+        resolver
+            .expect_fake_ip_enabled()
+            .times(1)
+            .return_const(false);
+
+        let composite = CompositeRule::new(
+            "OR",
+            "((DOMAIN,other.test),(IP-CIDR,192.0.2.0/24))",
+            "PROXY",
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let execution = RuleExecution::new(
+            vec![Box::new(composite)],
+            Arc::new(resolver),
+            None,
+            None,
+        );
+        let mut session = Session {
+            destination: SocksAddr::Domain("example.test".to_string(), 443),
+            network: Network::Tcp,
+            ..Default::default()
+        };
+
+        assert_eq!(execution.match_route(&mut session).await.0, "PROXY");
+        assert_eq!(session.resolved_ip, Some("192.0.2.8".parse().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn composite_not_inverts_ip_match_after_resolution() {
+        let mut resolver = MockClashResolver::new();
+        resolver
+            .expect_resolve()
+            .with(
+                mockall::predicate::eq("example.test"),
+                mockall::predicate::eq(false),
+            )
+            .times(1)
+            .returning(|_, _| Ok(Some("198.51.100.8".parse().unwrap())));
+        resolver
+            .expect_fake_ip_enabled()
+            .times(1)
+            .return_const(false);
+
+        let composite = CompositeRule::new(
+            "NOT",
+            "((IP-CIDR,192.0.2.0/24))",
+            "PROXY",
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let execution = RuleExecution::new(
+            vec![Box::new(composite)],
+            Arc::new(resolver),
+            None,
+            None,
+        );
+        let mut session = Session {
+            destination: SocksAddr::Domain("example.test".to_string(), 443),
+            network: Network::Tcp,
+            ..Default::default()
+        };
+
+        assert_eq!(execution.match_route(&mut session).await.0, "PROXY");
+        assert_eq!(session.resolved_ip, Some("198.51.100.8".parse().unwrap()));
+    }
+
+    #[tokio::test]
     async fn failed_ip_resolution_is_not_retried_for_each_ip_rule() {
         let mut resolver = MockClashResolver::new();
         resolver
