@@ -18,6 +18,47 @@ enum RuleExpression {
 }
 
 impl RuleExpression {
+    fn should_resolve_ip(&self) -> bool {
+        match self {
+            Self::Rule(rule) => rule.should_resolve_ip(),
+            Self::And(expressions) | Self::Or(expressions) => {
+                expressions.iter().any(Self::should_resolve_ip)
+            }
+            Self::Not(expression) => expression.should_resolve_ip(),
+        }
+    }
+
+    fn should_resolve_ip_for_session(&self, session: &Session) -> bool {
+        match self {
+            Self::Rule(rule) => rule.should_resolve_ip_for_session(session),
+            Self::And(expressions) => {
+                for expression in expressions {
+                    if expression.should_resolve_ip_for_session(session) {
+                        return true;
+                    }
+                    if !expression.evaluate(session) {
+                        return false;
+                    }
+                }
+                false
+            }
+            Self::Or(expressions) => {
+                for expression in expressions {
+                    if expression.should_resolve_ip_for_session(session) {
+                        return true;
+                    }
+                    if expression.evaluate(session) {
+                        return false;
+                    }
+                }
+                false
+            }
+            Self::Not(expression) => {
+                expression.should_resolve_ip_for_session(session)
+            }
+        }
+    }
+
     fn evaluate(&self, session: &Session) -> bool {
         match self {
             Self::Rule(rule) => rule.apply(session),
@@ -212,6 +253,14 @@ impl RuleMatcher for CompositeRule {
 
     fn type_name(&self) -> &str {
         &self.operator
+    }
+
+    fn should_resolve_ip(&self) -> bool {
+        self.expression.should_resolve_ip()
+    }
+
+    fn should_resolve_ip_for_session(&self, session: &Session) -> bool {
+        self.expression.should_resolve_ip_for_session(session)
     }
 }
 
@@ -415,5 +464,33 @@ mod tests {
         assert!(rule.apply(&session("b.com", 53, Network::Udp)));
         assert!(!rule.apply(&session("a.com", 53, Network::Udp)));
         assert!(!rule.apply(&session("b.com", 443, Network::Tcp)));
+    }
+
+    #[test]
+    fn ip_resolution_respects_composite_short_circuiting() {
+        let and = rule("AND", "((NETWORK,TCP),(IP-CIDR,192.0.2.0/24))");
+        assert!(and.should_resolve_ip());
+        assert!(!and.should_resolve_ip_for_session(&session(
+            "example.com",
+            443,
+            Network::Udp,
+        )));
+        assert!(and.should_resolve_ip_for_session(&session(
+            "example.com",
+            443,
+            Network::Tcp,
+        )));
+
+        let or = rule("OR", "((DOMAIN,example.com),(IP-CIDR,192.0.2.0/24))");
+        assert!(!or.should_resolve_ip_for_session(&session(
+            "example.com",
+            443,
+            Network::Tcp,
+        )));
+        assert!(or.should_resolve_ip_for_session(&session(
+            "other.example",
+            443,
+            Network::Tcp,
+        )));
     }
 }

@@ -50,19 +50,21 @@ impl RuleExecution {
         &self,
         sess: &mut Session,
     ) -> (&str, Option<&Box<dyn RuleMatcher>>) {
-        let mut sess_resolved = sess.resolved_ip.is_some();
+        let mut ip_resolution_attempted = sess.resolved_ip.is_some();
 
         for rule in &self.rules {
             if sess.destination.is_domain()
-                && rule.should_resolve_ip()
-                && !sess_resolved
-                && let Ok(Some(ip)) = self
+                && !ip_resolution_attempted
+                && rule.should_resolve_ip_for_session(sess)
+            {
+                ip_resolution_attempted = true;
+                if let Ok(Some(ip)) = self
                     .dns_resolver
                     .resolve(sess.destination.domain().unwrap(), false)
                     .await
-            {
-                sess.resolved_ip = Some(ip);
-                sess_resolved = true;
+                {
+                    sess.resolved_ip = Some(ip);
+                }
             }
 
             if let Some(ip) = sess.resolved_ip.or(sess.destination.ip()) {
@@ -155,5 +157,100 @@ impl RuleExecution {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        app::{
+            dns::MockClashResolver,
+            router::rules::{composite::CompositeRule, ipcidr::IpCidr},
+        },
+        session::{Network, SocksAddr},
+    };
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn composite_match_resolves_only_when_ip_child_is_reached() {
+        let mut resolver = MockClashResolver::new();
+        resolver
+            .expect_resolve()
+            .with(
+                mockall::predicate::eq("example.test"),
+                mockall::predicate::eq(false),
+            )
+            .times(1)
+            .returning(|_, _| Ok(Some("192.0.2.8".parse().unwrap())));
+        resolver
+            .expect_fake_ip_enabled()
+            .times(1)
+            .return_const(false);
+
+        let composite = CompositeRule::new(
+            "AND",
+            "((NETWORK,TCP),(IP-CIDR,192.0.2.0/24))",
+            "PROXY",
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let execution = RuleExecution::new(
+            vec![Box::new(composite)],
+            Arc::new(resolver),
+            None,
+            None,
+        );
+
+        let mut udp = Session {
+            destination: SocksAddr::Domain("example.test".to_string(), 443),
+            network: Network::Udp,
+            ..Default::default()
+        };
+        assert_eq!(execution.match_route(&mut udp).await.0, MATCH);
+
+        let mut tcp = Session {
+            destination: SocksAddr::Domain("example.test".to_string(), 443),
+            network: Network::Tcp,
+            ..Default::default()
+        };
+        assert_eq!(execution.match_route(&mut tcp).await.0, "PROXY");
+        assert_eq!(tcp.resolved_ip, Some("192.0.2.8".parse().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn failed_ip_resolution_is_not_retried_for_each_ip_rule() {
+        let mut resolver = MockClashResolver::new();
+        resolver
+            .expect_resolve()
+            .with(
+                mockall::predicate::eq("example.test"),
+                mockall::predicate::eq(false),
+            )
+            .times(1)
+            .returning(|_, _| Ok(None));
+
+        let rules: Vec<Box<dyn RuleMatcher>> = ["192.0.2.0/24", "198.51.100.0/24"]
+            .into_iter()
+            .map(|cidr| {
+                Box::new(IpCidr {
+                    ipnet: cidr.parse().unwrap(),
+                    target: "PROXY".to_string(),
+                    match_source: false,
+                    no_resolve: false,
+                }) as Box<dyn RuleMatcher>
+            })
+            .collect();
+        let execution = RuleExecution::new(rules, Arc::new(resolver), None, None);
+        let mut session = Session {
+            destination: SocksAddr::Domain("example.test".to_string(), 443),
+            network: Network::Tcp,
+            ..Default::default()
+        };
+
+        assert_eq!(execution.match_route(&mut session).await.0, MATCH);
+        assert_eq!(session.resolved_ip, None);
     }
 }
