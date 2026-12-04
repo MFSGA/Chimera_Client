@@ -110,3 +110,23 @@ DNSSEC 单元回归在 `exchange_with_resolver` helper 层覆盖 DO/CD/AD 与 TS
 本地未跟踪文件和 `ref-meow` submodule 的既有改动均保持原样。实现提交 `redacted-client-snapshot-0946` 已通过独立 L2 审查（APPROVE，无阻断发现）；审查指出 safe SRV 请求同时带 AD 且上游返回需清理的地址附加记录时会按既有策略返回 SERVFAIL，这是已记录的 fail-closed 行为。该提交位于本地 `master`，提交时相对 `origin/master` ahead 2，尚未推送。`git verify-commit HEAD` 通过，GPG 签名有效但本地信任级别未知（`%G? = U`）；GitHub Verified 和远端 CI 未核实。
 
 S00 原则：不改变任何 DNS 运行时决策，不删除/重命名旧字段；保护用户未提交文件。提交、审查和 CI 状态必须根据实际执行结果记录，而不是预先标成 pass。
+
+## 2026-12-05：DNS resolver 分层迭代
+
+### 基线与范围
+
+- 2026-12-05 基线：任务分支、`master` 和 `origin/master` 均为 `redacted-client-snapshot-0691`。`master` 工作区已有 `ref-meow` 检出差异，本轮在独立任务工作区操作。
+- 固定 gitlink：`ref` 为 `2f62452678211746348b97e72fee0e78b8dc1b40`，`ref-mihomo` 为 `100ff73ae769c15562d6e174e88bf0da401ec4e2`，`ref-meow` 为 `78eda596eda76d3f4df00aa0cb56a8cad4d3b0c9`。参考目录不属于当前 workspace。
+- 保留现有 DNS 上游、`nameserver-policy`、Proxy Provider 引导解析、Fake-IP、DIRECT 和 `respect-rules` 路径；分层不改变旧配置和网络行为。
+- 对照 `ref-meow/crates/meow-dns/src/{resolver,cache,client}.rs`，以职责划分为参考；缓存实现继续使用本地 Hickory 及既有世代保护，不复制上游代码。
+
+### 缓存组件
+
+- 将普通正、负缓存、Provider 世代缓存与网络重置世代收拢至 `ResolverCache`，将负缓存 TTL、缓存准入和读写辅助方法移入独立文件。网络重置仍先持有 Provider 世代缓存锁，再推进网络世代、清理其他缓存并释放锁。
+- `cargo test -p clash-lib --lib --locked app::dns::resolver::enhanced::tests:: -- --test-threads=1`：重构前后均为 223 passed、7 ignored；`cargo check -p clash-lib --no-default-features --locked`、`cargo fmt --all -- --check` 通过。忽略项依赖真实网络，平台切换和实际 TUN 未在本轮验证。
+
+### 待推进
+
+- 提取 DNS policy 匹配和查询编排，保留声明顺序及未准备好的 RuleSet/GeoSite 失败关闭行为。
+- 评估同一查询的并发合并：须考虑实际出口、上游、规则和 Provider/网络世代及取消恢复；不能只按域名合并。
+- `dns.policy-rules` 继续按现有 S02/S03/S04 边界推进。可信 bootstrap、动态出口及缓存隔离没有接入生产前，保留启动拒绝；完整条件见 [S04 记录](dns-s04a-isolation.md)。

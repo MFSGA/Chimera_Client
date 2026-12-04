@@ -1,3 +1,9 @@
+mod cache;
+
+use cache::ResolverCache;
+#[cfg(test)]
+use cache::{PROVIDER_EPOCH_CACHE_CAPACITY, PROVIDER_EPOCH_CACHE_MAX_TTL};
+
 use crate::{
     Error,
     app::remote_content_manager::providers::rule_provider::ThreadSafeRuleProvider,
@@ -27,35 +33,13 @@ use rand::seq::IndexedRandom;
 use std::{
     net,
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, OnceLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed},
     },
     time::{Duration, Instant},
 };
 use tokio::sync::RwLock;
 use tracing::{debug, error, instrument, trace, warn};
-
-/// RFC 2308 negative answer, bounded by the authoritative SOA lifetime.
-#[derive(Clone)]
-struct NegativeEntry {
-    response: op::Message,
-    inserted: Instant,
-    expires: Instant,
-}
-
-/// Bounded cache for ordinary DNS answers to hostnames that previously
-/// belonged to a proxy Provider. Unlike Hickory's Question-only cache, each
-/// entry carries the ownership generation that authorized its insertion.
-#[derive(Clone)]
-struct ProviderEpochCacheEntry {
-    generation: u64,
-    response: op::Message,
-    inserted: Instant,
-    expires: Instant,
-}
-
-const PROVIDER_EPOCH_CACHE_CAPACITY: usize = 1024;
-const PROVIDER_EPOCH_CACHE_MAX_TTL: u32 = 86_400;
 
 // Deterministic, task-local cache handoff gate for concurrency regression tests.
 // Compiled out of production; unlike a global hook, parallel tests cannot
@@ -234,18 +218,7 @@ pub struct EnhancedResolver {
     fallback_domain_filters: Option<Vec<Box<dyn FallbackDomainFilter>>>,
     fallback_ip_filters: Option<Vec<Box<dyn FallbackIPFilter>>>,
 
-    lru_cache: Option<hickory_resolver::ResponseCache>,
-    // Positive answers learned after a reset live in a separate network epoch.
-    network_positive_cache: Mutex<Option<(u64, hickory_resolver::ResponseCache)>>,
-    // The positive cache keys only by Question and cannot cache a negative
-    // Message with a per-response SOA TTL. Keep a bounded negative cache
-    // alongside it, activated only when the positive cache is enabled.
-    negative_cache: Mutex<lru_time_cache::LruCache<String, NegativeEntry>>,
-    provider_epoch_cache:
-        Mutex<lru_time_cache::LruCache<String, ProviderEpochCacheEntry>>,
-    /// Incremented during network reset while holding provider_epoch_cache;
-    /// queries from an older path cannot repopulate the cleared cache.
-    provider_epoch_network_generation: AtomicU64,
+    cache: ResolverCache,
     // Prevent new DNS requests from using transports during their reset.
     transport_resets_in_progress: Arc<AtomicUsize>,
     // A partial reset failure invalidates the entire transport collection.
@@ -325,295 +298,6 @@ impl EnhancedResolver {
             pause.selected.wait().await;
             pause.resume.wait().await;
         }
-    }
-
-    fn negative_cache_key(query: &op::Query) -> String {
-        format!(
-            "{}|{}|{}",
-            query.name().to_ascii().to_ascii_lowercase(),
-            query.query_class(),
-            query.query_type()
-        )
-    }
-
-    fn negative_ttl(query: &op::Query, message: &op::Message) -> Option<u32> {
-        if !matches!(
-            message.metadata.response_code,
-            op::ResponseCode::NXDomain | op::ResponseCode::NoError
-        ) || !message.answers.is_empty()
-            || message.metadata.truncation
-            || message.edns.is_some()
-            || message.signature.is_some()
-        {
-            return None;
-        }
-        // The SOA must belong to an ancestor zone of QNAME, not be an
-        // unrelated authority record included in a response.
-        message
-            .authorities
-            .iter()
-            .filter_map(|record| {
-                if !record.name.zone_of(query.name())
-                    || record.dns_class != query.query_class()
-                {
-                    return None;
-                }
-                match &record.data {
-                    rr::RData::SOA(soa) => {
-                        let ttl = record.ttl.min(soa.minimum);
-                        (ttl > 0).then_some(ttl)
-                    }
-                    _ => None,
-                }
-            })
-            .min()
-    }
-
-    fn cached_negative(
-        &self,
-        query: &op::Query,
-        request: &op::Message,
-        now: Instant,
-    ) -> Option<op::Message> {
-        let key = Self::negative_cache_key(query);
-        let mut entries = self
-            .negative_cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let entry = entries.get(&key)?.clone();
-        if now >= entry.expires {
-            entries.remove(&key);
-            return None;
-        }
-        let elapsed =
-            u32::try_from(now.saturating_duration_since(entry.inserted).as_secs())
-                .unwrap_or(u32::MAX);
-        let mut response = entry.response;
-        for record in response
-            .answers
-            .iter_mut()
-            .chain(response.authorities.iter_mut())
-            .chain(response.additionals.iter_mut())
-        {
-            record.decrement_ttl(elapsed);
-        }
-        response.metadata.id = request.metadata.id;
-        response.metadata.recursion_desired = request.metadata.recursion_desired;
-        response.metadata.checking_disabled = request.metadata.checking_disabled;
-        response.queries = request.queries.clone();
-        Some(response)
-    }
-
-    fn cache_negative(
-        &self,
-        query: &op::Query,
-        response: &op::Message,
-        now: Instant,
-    ) {
-        let Some(ttl) = Self::negative_ttl(query, response) else {
-            return;
-        };
-        let mut response = response.clone();
-        // The SOA TTL in a cached negative response cannot exceed
-        // min(SOA RR TTL, SOA.MINIMUM), per RFC 2308.
-        for record in &mut response.authorities {
-            if matches!(record.data, rr::RData::SOA(_)) {
-                record.ttl = record.ttl.min(ttl);
-            }
-        }
-        let mut entries = self
-            .negative_cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        entries.insert(
-            Self::negative_cache_key(query),
-            NegativeEntry {
-                response,
-                inserted: now,
-                expires: now + Duration::from_secs(u64::from(ttl)),
-            },
-        );
-    }
-
-    fn cached_provider_epoch_response(
-        &self,
-        query: &op::Query,
-        request: &op::Message,
-        generation: u64,
-        now: Instant,
-    ) -> Option<op::Message> {
-        // Callers must have independently confirmed that the QNAME is not a
-        // live Provider endpoint, and must revalidate its generation after
-        // fetching the candidate. Generation zero is reserved for ordinary
-        // negative answers after the first network reset; these entries are
-        // cleared on each reset under the cache commit lock.
-        // No cache lock is held across an await.
-        let key = Self::negative_cache_key(query);
-        let mut entries = self
-            .provider_epoch_cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let entry = entries.get(&key)?.clone();
-        if entry.generation != generation {
-            // A lagging reader must not evict a newer generation's entry.
-            return None;
-        }
-        if now >= entry.expires {
-            entries.remove(&key);
-            return None;
-        }
-        let elapsed =
-            u32::try_from(now.saturating_duration_since(entry.inserted).as_secs())
-                .unwrap_or(u32::MAX);
-        let mut response = entry.response;
-        for record in response
-            .answers
-            .iter_mut()
-            .chain(response.authorities.iter_mut())
-            .chain(response.additionals.iter_mut())
-        {
-            record.decrement_ttl(elapsed);
-        }
-        response.metadata.id = request.metadata.id;
-        response.metadata.recursion_desired = request.metadata.recursion_desired;
-        response.metadata.checking_disabled = request.metadata.checking_disabled;
-        response.queries = request.queries.clone();
-        Some(response)
-    }
-
-    #[cfg(test)]
-    fn cache_provider_epoch_response(
-        &self,
-        query: &op::Query,
-        response: &op::Message,
-        generation: u64,
-        now: Instant,
-    ) {
-        self.cache_provider_epoch_response_for_network(
-            query, response, generation, now, None,
-        );
-    }
-
-    fn cache_provider_epoch_response_for_network(
-        &self,
-        query: &op::Query,
-        response: &op::Message,
-        generation: u64,
-        now: Instant,
-        network_generation: Option<u64>,
-    ) {
-        if (generation == 0
-            && (network_generation.is_none_or(|epoch| epoch == 0)
-                || Self::negative_ttl(query, response).is_none()))
-            || response.metadata.message_type != op::MessageType::Response
-            || response.metadata.authentic_data
-            || response.edns.is_some()
-            || response.signature.is_some()
-        {
-            return;
-        }
-        // Reuse the RFC 2308 negative TTL rules and the positive-cache
-        // eligibility gates. A zero-TTL/unsigned/DNSSEC/EDNS variant must
-        // never be promoted into the epoch cache by this optimization.
-        let negative_ttl = Self::negative_ttl(query, response);
-        let ttl = if let Some(ttl) = negative_ttl {
-            ttl
-        } else {
-            if !Self::cache_safe_response(response)
-                || (query.query_type() == rr::RecordType::TXT
-                    && query.name().to_ascii().starts_with("_acme-challenge."))
-            {
-                return;
-            }
-            let ips = Self::ip_list_of_message(response);
-            if !ips.is_empty() && ips.iter().all(net::IpAddr::is_unspecified) {
-                return;
-            }
-            let Some(ttl) = response.all_sections().map(|record| record.ttl).min()
-            else {
-                return;
-            };
-            ttl
-        }
-        .min(PROVIDER_EPOCH_CACHE_MAX_TTL);
-        if ttl == 0 {
-            return;
-        }
-        let mut cached = response.clone();
-        if negative_ttl.is_some() {
-            // Negative replies use min(SOA TTL, SOA.MINIMUM) per RFC 2308.
-            for record in &mut cached.authorities {
-                if matches!(record.data, rr::RData::SOA(_)) {
-                    record.ttl = record.ttl.min(ttl);
-                }
-            }
-        } else {
-            // Match the default Hickory maximum positive TTL: do not
-            // advertise a longer lifetime than the cache retains.
-            for record in cached
-                .answers
-                .iter_mut()
-                .chain(cached.authorities.iter_mut())
-                .chain(cached.additionals.iter_mut())
-            {
-                record.ttl = record.ttl.min(PROVIDER_EPOCH_CACHE_MAX_TTL);
-            }
-        }
-        let key = Self::negative_cache_key(query);
-        let mut entries = self
-            .provider_epoch_cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        // Reset takes the same cache lock before advancing this generation
-        // and clearing entries. A pre-reset writer cannot insert afterwards.
-        if network_generation.is_some_and(|expected| {
-            self.provider_epoch_network_generation.load(Relaxed) != expected
-        }) {
-            return;
-        }
-        // A query which began in an older Provider generation can complete
-        // after a newer query has cached its answer. Do not let an obsolete
-        // writer replace that answer (even though readers would fail closed).
-        if entries
-            .peek(&key)
-            .is_some_and(|existing| existing.generation > generation)
-        {
-            return;
-        }
-        entries.insert(
-            key,
-            ProviderEpochCacheEntry {
-                generation,
-                response: cached,
-                inserted: now,
-                expires: now + Duration::from_secs(u64::from(ttl)),
-            },
-        );
-    }
-
-    // DNS responses can vary with EDNS, DNSSEC or per-query options, while
-    // Hickory's ResponseCache uses only the Question as its key. Restrict
-    // caching to ordinary, unsigned queries until those variants have
-    // distinct cache keys.
-    fn cache_safe_request(message: &op::Message) -> bool {
-        message.queries.len() == 1
-            && message.metadata.message_type == op::MessageType::Query
-            && message.metadata.op_code == op::OpCode::Query
-            && message.metadata.recursion_desired
-            && !message.metadata.checking_disabled
-            && !message.metadata.authentic_data
-            && message.edns.is_none()
-            && message.signature.is_none()
-    }
-
-    fn cache_safe_response(message: &op::Message) -> bool {
-        message.metadata.response_code == op::ResponseCode::NoError
-            && !message.answers.is_empty()
-            && message.all_sections().all(|record| record.ttl > 0)
-            && !message.metadata.truncation
-            && !message.metadata.authentic_data
-            && message.edns.is_none()
-            && message.signature.is_none()
     }
 
     #[cfg(test)]
@@ -729,16 +413,7 @@ impl EnhancedResolver {
             fallback,
             fallback_domain_filters: None,
             fallback_ip_filters: None,
-            lru_cache: None,
-            network_positive_cache: Mutex::new(None),
-            negative_cache: Mutex::new(lru_time_cache::LruCache::with_capacity(
-                1024,
-            )),
-            provider_epoch_cache: Mutex::new(
-                lru_time_cache::LruCache::with_capacity(
-                    PROVIDER_EPOCH_CACHE_CAPACITY,
-                ),
-            ),
+            cache: ResolverCache::new(None),
             policy: None,
             policy_is_parent_shared: false,
             policy_segments: None,
@@ -750,7 +425,6 @@ impl EnhancedResolver {
             proxy_server_domains: None,
             provider_proxy_server_domains: RwLock::new(Default::default()),
             provider_dns_epoch: AtomicU64::new(0),
-            provider_epoch_network_generation: AtomicU64::new(0),
             transport_resets_in_progress: Arc::new(AtomicUsize::new(0)),
             transport_reset_failed: Arc::new(AtomicBool::new(false)),
             retired: AtomicBool::new(false),
@@ -804,16 +478,7 @@ impl EnhancedResolver {
             fallback: None,
             fallback_domain_filters: None,
             fallback_ip_filters: None,
-            lru_cache: None,
-            network_positive_cache: Mutex::new(None),
-            negative_cache: Mutex::new(lru_time_cache::LruCache::with_capacity(
-                1024,
-            )),
-            provider_epoch_cache: Mutex::new(
-                lru_time_cache::LruCache::with_capacity(
-                    PROVIDER_EPOCH_CACHE_CAPACITY,
-                ),
-            ),
+            cache: ResolverCache::new(None),
             policy: None,
             policy_is_parent_shared: false,
             policy_segments: None,
@@ -826,7 +491,6 @@ impl EnhancedResolver {
             proxy_server_domains: None,
             provider_proxy_server_domains: RwLock::new(Default::default()),
             provider_dns_epoch: AtomicU64::new(0),
-            provider_epoch_network_generation: AtomicU64::new(0),
             transport_resets_in_progress: Arc::new(AtomicUsize::new(0)),
             transport_reset_failed: Arc::new(AtomicBool::new(false)),
             retired: AtomicBool::new(false),
@@ -916,16 +580,7 @@ impl EnhancedResolver {
             fallback: None,
             fallback_domain_filters: None,
             fallback_ip_filters: None,
-            lru_cache: None,
-            network_positive_cache: Mutex::new(None),
-            negative_cache: Mutex::new(lru_time_cache::LruCache::with_capacity(
-                1024,
-            )),
-            provider_epoch_cache: Mutex::new(
-                lru_time_cache::LruCache::with_capacity(
-                    PROVIDER_EPOCH_CACHE_CAPACITY,
-                ),
-            ),
+            cache: ResolverCache::new(None),
             policy: None,
             policy_is_parent_shared: false,
             policy_segments: None,
@@ -938,7 +593,6 @@ impl EnhancedResolver {
             proxy_server_domains: None,
             provider_proxy_server_domains: RwLock::new(Default::default()),
             provider_dns_epoch: AtomicU64::new(0),
-            provider_epoch_network_generation: AtomicU64::new(0),
             transport_resets_in_progress: Arc::new(AtomicUsize::new(0)),
             transport_reset_failed: Arc::new(AtomicBool::new(false)),
             retired: AtomicBool::new(false),
@@ -1373,19 +1027,10 @@ impl EnhancedResolver {
             } else {
                 None
             },
-            negative_cache: Mutex::new(lru_time_cache::LruCache::with_capacity(
-                1024,
-            )),
-            provider_epoch_cache: Mutex::new(
-                lru_time_cache::LruCache::with_capacity(
-                    PROVIDER_EPOCH_CACHE_CAPACITY,
-                ),
-            ),
-            network_positive_cache: Mutex::new(None),
-            lru_cache: Some(hickory_resolver::ResponseCache::new(
+            cache: ResolverCache::new(Some(hickory_resolver::ResponseCache::new(
                 4096,
                 hickory_resolver::TtlConfig::default(),
-            )),
+            ))),
             policy,
             policy_is_parent_shared: false,
             policy_segments,
@@ -1442,7 +1087,6 @@ impl EnhancedResolver {
             proxy_server_domains: proxy_server_domains_trie,
             provider_proxy_server_domains: RwLock::new(Default::default()),
             provider_dns_epoch: AtomicU64::new(0),
-            provider_epoch_network_generation: AtomicU64::new(0),
             transport_resets_in_progress: Arc::clone(&parent_resets_in_progress),
             transport_reset_failed: Arc::clone(&parent_transport_failed),
             retired: AtomicBool::new(false),
@@ -1867,7 +1511,7 @@ impl EnhancedResolver {
         let provider_generation =
             self.provider_domain_generation(&q.name().to_ascii()).await;
         let network_generation_at_entry =
-            self.provider_epoch_network_generation.load(Relaxed);
+            self.cache.provider_epoch_network_generation.load(Relaxed);
 
         // Provider refreshes can introduce a node hostname previously cached
         // from ordinary DNS. Isolate all record types, including TXT/SRV,
@@ -1915,9 +1559,9 @@ impl EnhancedResolver {
         if !provider_node_query
             && !static_node_query
             && (provider_generation != 0 || network_generation_at_entry != 0)
-            && Self::cache_safe_request(message)
-            && self.lru_cache.is_some()
-            && let Some(cached) = self.cached_provider_epoch_response(
+            && ResolverCache::cache_safe_request(message)
+            && self.cache.lru_cache.is_some()
+            && let Some(cached) = self.cache.cached_provider_epoch_response(
                 q,
                 message,
                 provider_generation,
@@ -1941,7 +1585,7 @@ impl EnhancedResolver {
                     provider_generation,
                 )
                 .await?;
-            if self.provider_epoch_network_generation.load(Relaxed)
+            if self.cache.provider_epoch_network_generation.load(Relaxed)
                 != network_generation_at_entry
             {
                 return Err(anyhow!(
@@ -1956,11 +1600,12 @@ impl EnhancedResolver {
             && !static_node_query
             && provider_generation == 0
             && network_generation_at_entry != 0
-            && Self::cache_safe_request(message)
-            && self.lru_cache.is_some()
+            && ResolverCache::cache_safe_request(message)
+            && self.cache.lru_cache.is_some()
         {
             let cached = {
                 let candidate = self
+                    .cache
                     .network_positive_cache
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1989,7 +1634,7 @@ impl EnhancedResolver {
                         provider_generation,
                     )
                     .await?;
-                if self.provider_epoch_network_generation.load(Relaxed)
+                if self.cache.provider_epoch_network_generation.load(Relaxed)
                     != network_generation_at_entry
                 {
                     return Err(anyhow!(
@@ -2000,8 +1645,8 @@ impl EnhancedResolver {
             }
         }
         if public_cache_eligible
-            && Self::cache_safe_request(message)
-            && let Some(lru) = &self.lru_cache
+            && ResolverCache::cache_safe_request(message)
+            && let Some(lru) = &self.cache.lru_cache
             && let Some(Ok(mut cached)) = lru.get(q, Instant::now()).map(|c| {
                 c.inspect_err(|x| warn!("failed to get cached message: {}", x))
             })
@@ -2028,9 +1673,10 @@ impl EnhancedResolver {
                 .await;
         }
         if public_cache_eligible
-            && Self::cache_safe_request(message)
-            && self.lru_cache.is_some()
-            && let Some(cached) = self.cached_negative(q, message, Instant::now())
+            && ResolverCache::cache_safe_request(message)
+            && self.cache.lru_cache.is_some()
+            && let Some(cached) =
+                self.cache.cached_negative(q, message, Instant::now())
         {
             trace!(q = q.to_string(), "negative DNS cache hit");
             #[cfg(test)]
@@ -2091,7 +1737,7 @@ impl EnhancedResolver {
         // Active provider/static proxy endpoints are network-path scoped as
         // well as provider-generation scoped. Even a still-registered node
         // must not return an old transport's address after a reset.
-        if self.provider_epoch_network_generation.load(Relaxed)
+        if self.cache.provider_epoch_network_generation.load(Relaxed)
             != network_generation_at_entry
         {
             return Err(anyhow!(
@@ -2141,7 +1787,7 @@ impl EnhancedResolver {
                     "proxy provider DNS ownership changed during return reclassification"
                 ));
             }
-            if self.provider_epoch_network_generation.load(Relaxed)
+            if self.cache.provider_epoch_network_generation.load(Relaxed)
                 != network_generation_at_entry
             {
                 return Err(anyhow!(
@@ -2211,7 +1857,7 @@ impl EnhancedResolver {
             .ok_or_else(|| anyhow!("invalid query"))?;
 
         let query_network_generation =
-            self.provider_epoch_network_generation.load(Relaxed);
+            self.cache.provider_epoch_network_generation.load(Relaxed);
         #[cfg(test)]
         if let Ok(pause) = INTERNAL_HANDOFF_TEST_PAUSE.try_with(Clone::clone) {
             pause.selected.wait().await;
@@ -2306,7 +1952,7 @@ impl EnhancedResolver {
         }
         if !used_dedicated_node_dns
             && public_generation.is_some_and(|generation| generation != 0)
-            && self.provider_epoch_network_generation.load(Relaxed)
+            && self.cache.provider_epoch_network_generation.load(Relaxed)
                 != query_network_generation
         {
             return Err(anyhow!(
@@ -2372,7 +2018,7 @@ impl EnhancedResolver {
             ));
         }
 
-        if self.provider_epoch_network_generation.load(Relaxed)
+        if self.cache.provider_epoch_network_generation.load(Relaxed)
             != query_network_generation
         {
             return Err(anyhow!(
@@ -2386,14 +2032,14 @@ impl EnhancedResolver {
         // Keep the existing pre-reset legacy negative cache unchanged.
         if populate_shared_cache
             && !used_dedicated_node_dns
-            && Self::cache_safe_request(message)
-            && self.lru_cache.is_some()
+            && ResolverCache::cache_safe_request(message)
+            && self.cache.lru_cache.is_some()
             && let Ok(msg) = &rv
             && (public_generation.is_some_and(|generation| generation != 0)
                 || (query_network_generation != 0
-                    && Self::negative_ttl(q, msg).is_some()))
+                    && ResolverCache::negative_ttl(q, msg).is_some()))
         {
-            self.cache_provider_epoch_response_for_network(
+            self.cache.cache_provider_epoch_response_for_network(
                 q,
                 msg,
                 public_generation.unwrap_or(0),
@@ -2420,10 +2066,11 @@ impl EnhancedResolver {
         // between the epoch check and insertion. Reset holds this same lock
         // while advancing the epoch and clearing negative entries.
         let mut network_commit_guard = self
+            .cache
             .provider_epoch_cache
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if self.provider_epoch_network_generation.load(Relaxed)
+        if self.cache.provider_epoch_network_generation.load(Relaxed)
             != query_network_generation
         {
             return Err(anyhow!(
@@ -2432,17 +2079,17 @@ impl EnhancedResolver {
         }
         if populate_shared_cache
             && let Ok(msg) = &rv
-            && Self::cache_safe_request(message)
-            && self.lru_cache.is_some()
+            && ResolverCache::cache_safe_request(message)
+            && self.cache.lru_cache.is_some()
         {
-            self.cache_negative(q, msg, Instant::now());
+            self.cache.cache_negative(q, msg, Instant::now());
         }
 
         if populate_shared_cache
             && let Ok(msg) = &rv
-            && Self::cache_safe_request(message)
-            && Self::cache_safe_response(msg)
-            && let Some(lru) = &self.lru_cache
+            && ResolverCache::cache_safe_request(message)
+            && ResolverCache::cache_safe_response(msg)
+            && let Some(lru) = &self.cache.lru_cache
             && !(q.query_type() == rr::RecordType::TXT
                 && q.name().to_ascii().starts_with("_acme-challenge."))
             && {
@@ -2453,20 +2100,21 @@ impl EnhancedResolver {
             // A subsequent real positive answer invalidates a previously
             // observed negative for the same Question. Otherwise an older
             // NXDOMAIN could reappear after the positive TTL expires.
-            self.negative_cache
+            self.cache
+                .negative_cache
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .remove(&Self::negative_cache_key(q));
+                .remove(&ResolverCache::negative_cache_key(q));
             lru.insert(q.clone(), Ok(msg.clone()), Instant::now());
         }
 
         if query_network_generation != 0
             && !used_dedicated_node_dns
             && public_generation.is_none_or(|generation| generation == 0)
-            && Self::cache_safe_request(message)
-            && self.lru_cache.is_some()
+            && ResolverCache::cache_safe_request(message)
+            && self.cache.lru_cache.is_some()
             && let Ok(msg) = &rv
-            && Self::cache_safe_response(msg)
+            && ResolverCache::cache_safe_response(msg)
             && !(q.query_type() == rr::RecordType::TXT
                 && q.name().to_ascii().starts_with("_acme-challenge."))
             && {
@@ -2479,7 +2127,7 @@ impl EnhancedResolver {
             // normal (generation zero) negative on a fresh positive answer.
             // Hold the same commit lock across invalidation and insertion so
             // a network reset cannot interleave and resurrect old NXDOMAIN.
-            let negative_key = Self::negative_cache_key(q);
+            let negative_key = ResolverCache::negative_cache_key(q);
             if network_commit_guard
                 .peek(&negative_key)
                 .is_some_and(|entry| entry.generation == 0)
@@ -2487,6 +2135,7 @@ impl EnhancedResolver {
                 network_commit_guard.remove(&negative_key);
             }
             let mut cache = self
+                .cache
                 .network_positive_cache
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -2507,7 +2156,7 @@ impl EnhancedResolver {
             }
         }
         drop(network_commit_guard);
-        if self.provider_epoch_network_generation.load(Relaxed)
+        if self.cache.provider_epoch_network_generation.load(Relaxed)
             != query_network_generation
         {
             return Err(anyhow!(
@@ -3184,26 +2833,7 @@ impl ClashResolver for EnhancedResolver {
         self.transport_reset_failed
             .store(true, std::sync::atomic::Ordering::SeqCst);
         self.health.invalidate();
-        // Coordinate the epoch transition and negative-cache flush with
-        // generic cache writers. Lock order: epoch cache -> negative cache.
-        {
-            let mut entries = self
-                .provider_epoch_cache
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            self.provider_epoch_network_generation.fetch_add(1, Relaxed);
-            // Drop the old network's positive answers at the epoch boundary,
-            // even if no subsequent query arrives to replace this cache.
-            *self
-                .network_positive_cache
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
-            self.negative_cache
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .clear();
-            entries.clear();
-        }
+        self.cache.reset_for_network();
         let mut clients = self.main.clone();
         if let Some(fallback) = &self.fallback {
             clients.extend(fallback.iter().cloned());
@@ -3429,7 +3059,7 @@ mod tests {
     use super::{
         CACHE_CANDIDATE_TEST_PAUSE, CacheCandidateKind, CacheCandidateTestPause,
         GeoSiteMatcher, PROVIDER_EPOCH_CACHE_CAPACITY, PROVIDER_EPOCH_CACHE_MAX_TTL,
-        PolicySegment,
+        PolicySegment, ResolverCache,
     };
     use crate::app::remote_content_manager::providers::{
         Provider,
@@ -3752,7 +3382,8 @@ mod tests {
         });
         let hits = client.hits.clone();
         let mut resolver = EnhancedResolver::from_clients(vec![client], false);
-        resolver.lru_cache = Some(ResponseCache::new(16, TtlConfig::default()));
+        resolver.cache.lru_cache =
+            Some(ResponseCache::new(16, TtlConfig::default()));
         let mut query = test_query().0;
         query.metadata.recursion_desired = true;
 
@@ -6077,7 +5708,8 @@ mod tests {
     async fn test_lru_cache_hit_with_recursion_desired() {
         let mut resolver = EnhancedResolver::new_default().await;
         resolver.main.clear();
-        resolver.lru_cache = Some(ResponseCache::new(16, TtlConfig::default()));
+        resolver.cache.lru_cache =
+            Some(ResponseCache::new(16, TtlConfig::default()));
 
         let (mut request, query) = test_query();
         request.metadata.recursion_desired = true;
@@ -6090,7 +5722,7 @@ mod tests {
         let mut cached =
             op::Message::response(request.metadata.id, request.metadata.op_code);
         cached.add_answer(record);
-        resolver.lru_cache.as_ref().unwrap().insert(
+        resolver.cache.lru_cache.as_ref().unwrap().insert(
             query,
             Ok(cached),
             Instant::now(),
@@ -6107,7 +5739,8 @@ mod tests {
     async fn cached_response_preserves_authority_additional_and_metadata() {
         let mut resolver = EnhancedResolver::new_default().await;
         resolver.main.clear();
-        resolver.lru_cache = Some(ResponseCache::new(16, TtlConfig::default()));
+        resolver.cache.lru_cache =
+            Some(ResponseCache::new(16, TtlConfig::default()));
 
         let (mut request, query) = test_query();
         request.metadata.id = 0x2727;
@@ -6131,7 +5764,7 @@ mod tests {
             150,
             rr::RData::A(rr::rdata::A(Ipv4Addr::new(192, 0, 2, 10))),
         ));
-        resolver.lru_cache.as_ref().unwrap().insert(
+        resolver.cache.lru_cache.as_ref().unwrap().insert(
             query.clone(),
             Ok(original),
             Instant::now() - Duration::from_secs(8),
@@ -6165,12 +5798,13 @@ mod tests {
             })],
             false,
         );
-        resolver.lru_cache = Some(ResponseCache::new(16, TtlConfig::default()));
+        resolver.cache.lru_cache =
+            Some(ResponseCache::new(16, TtlConfig::default()));
         let (mut request, query) = test_query();
         request.metadata.recursion_desired = true;
         let mut response = response_with_a(Ipv4Addr::new(192, 0, 2, 1));
         response.add_query(query.clone());
-        resolver.lru_cache.as_ref().unwrap().insert(
+        resolver.cache.lru_cache.as_ref().unwrap().insert(
             query,
             Ok(response),
             Instant::now(),
@@ -6190,7 +5824,8 @@ mod tests {
             })],
             false,
         );
-        resolver.lru_cache = Some(ResponseCache::new(16, TtlConfig::default()));
+        resolver.cache.lru_cache =
+            Some(ResponseCache::new(16, TtlConfig::default()));
         let (mut request, query) = test_query();
         request.metadata.recursion_desired = true;
         let answer = resolver.exchange_no_cache(&request).await.unwrap();
@@ -6198,6 +5833,7 @@ mod tests {
         assert_eq!(answer.metadata.response_code, op::ResponseCode::NoError);
         assert!(
             resolver
+                .cache
                 .lru_cache
                 .as_ref()
                 .unwrap()
@@ -6227,7 +5863,8 @@ mod tests {
             })],
             false,
         );
-        resolver.lru_cache = Some(ResponseCache::new(16, TtlConfig::default()));
+        resolver.cache.lru_cache =
+            Some(ResponseCache::new(16, TtlConfig::default()));
         let (mut request, query) = test_query();
         request.metadata.recursion_desired = true;
         assert_eq!(
@@ -6236,6 +5873,7 @@ mod tests {
         );
         assert!(
             resolver
+                .cache
                 .lru_cache
                 .as_ref()
                 .unwrap()
@@ -6254,12 +5892,13 @@ mod tests {
             })],
             false,
         );
-        resolver.lru_cache = Some(ResponseCache::new(16, TtlConfig::default()));
+        resolver.cache.lru_cache =
+            Some(ResponseCache::new(16, TtlConfig::default()));
         let (mut request, query) = test_query();
         request.metadata.recursion_desired = true;
         let mut response = response_with_a(Ipv4Addr::new(192, 0, 2, 3));
         response.answers[0].ttl = 5;
-        resolver.lru_cache.as_ref().unwrap().insert(
+        resolver.cache.lru_cache.as_ref().unwrap().insert(
             query,
             Ok(response),
             Instant::now() - Duration::from_secs(10),
@@ -6312,7 +5951,8 @@ mod tests {
             })],
             false,
         );
-        resolver.lru_cache = Some(ResponseCache::new(16, TtlConfig::default()));
+        resolver.cache.lru_cache =
+            Some(ResponseCache::new(16, TtlConfig::default()));
         let (mut request, _) = test_query();
         request.metadata.recursion_desired = true;
         request.metadata.id = 0x1234;
@@ -6341,7 +5981,8 @@ mod tests {
             })],
             false,
         );
-        resolver.lru_cache = Some(ResponseCache::new(16, TtlConfig::default()));
+        resolver.cache.lru_cache =
+            Some(ResponseCache::new(16, TtlConfig::default()));
         let (mut request, _) = test_query();
         request.metadata.recursion_desired = true;
         resolver.exchange(&request).await.unwrap();
@@ -6365,12 +6006,13 @@ mod tests {
             })],
             false,
         );
-        resolver.lru_cache = Some(ResponseCache::new(16, TtlConfig::default()));
+        resolver.cache.lru_cache =
+            Some(ResponseCache::new(16, TtlConfig::default()));
         let (mut request, query) = test_query();
         request.metadata.recursion_desired = true;
         let response =
             negative_response(op::ResponseCode::NXDomain, "example.com.", 200, 2);
-        resolver.cache_negative(
+        resolver.cache.cache_negative(
             &query,
             &response,
             Instant::now() - Duration::from_secs(5),
@@ -6389,12 +6031,20 @@ mod tests {
         let response =
             negative_response(op::ResponseCode::NXDomain, "example.com.", 10, 300);
         let now = Instant::now();
-        resolver.cache_negative(&query, &response, now - Duration::from_secs(3));
-        let cached = resolver.cached_negative(&query, &request, now).unwrap();
+        resolver.cache.cache_negative(
+            &query,
+            &response,
+            now - Duration::from_secs(3),
+        );
+        let cached = resolver
+            .cache
+            .cached_negative(&query, &request, now)
+            .unwrap();
         assert!(cached.authorities[0].ttl <= 7);
         assert_eq!(cached.metadata.response_code, op::ResponseCode::NXDomain);
         assert!(
             resolver
+                .cache
                 .cached_negative(&query, &request, now + Duration::from_secs(8))
                 .is_none()
         );
@@ -6428,9 +6078,12 @@ mod tests {
             negative_response(op::ResponseCode::NoError, "example.com.", 0, 100),
             negative_response(op::ResponseCode::ServFail, "example.com.", 120, 100),
         ] {
-            resolver.cache_negative(&query, &response, now);
+            resolver.cache.cache_negative(&query, &response, now);
             assert!(
-                resolver.cached_negative(&query, &request, now).is_none(),
+                resolver
+                    .cache
+                    .cached_negative(&query, &request, now)
+                    .is_none(),
                 "invalid negative response must not be cached: {:?}",
                 response.metadata.response_code
             );
@@ -6440,14 +6093,18 @@ mod tests {
     #[tokio::test]
     async fn positive_answer_invalidates_older_negative_for_same_question() {
         let mut resolver = EnhancedResolver::from_clients(vec![], false);
-        resolver.lru_cache = Some(ResponseCache::new(16, TtlConfig::default()));
+        resolver.cache.lru_cache =
+            Some(ResponseCache::new(16, TtlConfig::default()));
         let (mut request, query) = test_query();
         request.metadata.recursion_desired = true;
         let negative =
             negative_response(op::ResponseCode::NXDomain, "example.com.", 120, 60);
-        resolver.cache_negative(&query, &negative, Instant::now());
+        resolver
+            .cache
+            .cache_negative(&query, &negative, Instant::now());
         assert!(
             resolver
+                .cache
                 .cached_negative(&query, &request, Instant::now())
                 .is_some()
         );
@@ -6463,6 +6120,7 @@ mod tests {
         assert_eq!(EnhancedResolver::ip_list_of_message(&positive).len(), 1);
         assert!(
             resolver
+                .cache
                 .cached_negative(&query, &request, Instant::now())
                 .is_none()
         );
@@ -6476,9 +6134,10 @@ mod tests {
         let negative =
             negative_response(op::ResponseCode::NXDomain, "example.com.", 120, 60);
         let before = resolver
+            .cache
             .provider_epoch_network_generation
             .load(std::sync::atomic::Ordering::Relaxed);
-        let guard = resolver.provider_epoch_cache.lock().unwrap();
+        let guard = resolver.cache.provider_epoch_cache.lock().unwrap();
         let (started_tx, started_rx) = std::sync::mpsc::channel();
         let other = Arc::clone(&resolver);
         let reset = tokio::task::spawn_blocking(move || {
@@ -6487,9 +6146,12 @@ mod tests {
             futures::executor::block_on(other.reset_transports()).unwrap();
         });
         started_rx.recv().unwrap();
-        resolver.cache_negative(&query, &negative, Instant::now());
+        resolver
+            .cache
+            .cache_negative(&query, &negative, Instant::now());
         assert_eq!(
             resolver
+                .cache
                 .provider_epoch_network_generation
                 .load(std::sync::atomic::Ordering::Relaxed),
             before
@@ -6498,12 +6160,14 @@ mod tests {
         reset.await.unwrap();
         assert_eq!(
             resolver
+                .cache
                 .provider_epoch_network_generation
                 .load(std::sync::atomic::Ordering::Relaxed),
             before + 1
         );
         assert!(
             resolver
+                .cache
                 .cached_negative(&query, &request, Instant::now())
                 .is_none()
         );
@@ -6512,15 +6176,16 @@ mod tests {
     #[tokio::test]
     async fn network_reset_must_not_reuse_public_positive_cache() {
         let mut resolver = EnhancedResolver::from_clients(vec![], false);
-        resolver.lru_cache = Some(ResponseCache::new(16, TtlConfig::default()));
+        resolver.cache.lru_cache =
+            Some(ResponseCache::new(16, TtlConfig::default()));
         let (mut request, query) = test_query();
         request.metadata.recursion_desired = true;
         let old = response_with_a(Ipv4Addr::new(192, 0, 2, 10));
-        resolver
-            .lru_cache
-            .as_ref()
-            .unwrap()
-            .insert(query, Ok(old), Instant::now());
+        resolver.cache.lru_cache.as_ref().unwrap().insert(
+            query,
+            Ok(old),
+            Instant::now(),
+        );
         resolver.main = vec![Arc::new(FixedClient {
             response: response_with_a(Ipv4Addr::new(192, 0, 2, 20)),
         })];
@@ -6558,7 +6223,8 @@ mod tests {
             })],
             false,
         );
-        resolver.lru_cache = Some(ResponseCache::new(16, TtlConfig::default()));
+        resolver.cache.lru_cache =
+            Some(ResponseCache::new(16, TtlConfig::default()));
         let mut request = test_query_with_type(rr::RecordType::TXT);
         request.metadata.recursion_desired = true;
         resolver.reset_transports().await.unwrap();
@@ -6580,6 +6246,7 @@ mod tests {
         );
         assert!(
             resolver
+                .cache
                 .cached_provider_epoch_response(
                     &request.queries[0],
                     &request,
@@ -6640,7 +6307,8 @@ mod tests {
             })],
             false,
         );
-        resolver.lru_cache = Some(ResponseCache::new(16, TtlConfig::default()));
+        resolver.cache.lru_cache =
+            Some(ResponseCache::new(16, TtlConfig::default()));
         let mut request = test_query_with_type(rr::RecordType::SRV);
         request.metadata.recursion_desired = true;
         resolver.reset_transports().await.unwrap();
@@ -6671,7 +6339,8 @@ mod tests {
             })],
             false,
         );
-        resolver.lru_cache = Some(ResponseCache::new(16, TtlConfig::default()));
+        resolver.cache.lru_cache =
+            Some(ResponseCache::new(16, TtlConfig::default()));
         let mut request = test_query_with_type(rr::RecordType::TXT);
         request.metadata.recursion_desired = true;
         resolver.reset_transports().await.unwrap();
@@ -6738,7 +6407,8 @@ mod tests {
                 })],
                 false,
             );
-            resolver.lru_cache = Some(ResponseCache::new(16, TtlConfig::default()));
+            resolver.cache.lru_cache =
+                Some(ResponseCache::new(16, TtlConfig::default()));
             let mut request = test_query_with_type(rr::RecordType::TXT);
             request.metadata.recursion_desired = true;
             resolver.reset_transports().await.unwrap();
@@ -6775,7 +6445,8 @@ mod tests {
             })],
             false,
         );
-        resolver.lru_cache = Some(ResponseCache::new(16, TtlConfig::default()));
+        resolver.cache.lru_cache =
+            Some(ResponseCache::new(16, TtlConfig::default()));
         resolver.proxy_resolver = Some(vec![Arc::new(CountingClient {
             response: response_with_a(Ipv4Addr::new(192, 0, 2, 11)),
             hits: node_hits.clone(),
@@ -6851,7 +6522,7 @@ mod tests {
             })],
             false,
         );
-        assert!(resolver.lru_cache.is_none());
+        assert!(resolver.cache.lru_cache.is_none());
         let mut request = test_query_with_type(rr::RecordType::TXT);
         request.metadata.recursion_desired = true;
         resolver.reset_transports().await.unwrap();
@@ -6864,7 +6535,14 @@ mod tests {
             2,
             "cache-disabled config must never activate the new network cache"
         );
-        assert!(resolver.provider_epoch_cache.lock().unwrap().is_empty());
+        assert!(
+            resolver
+                .cache
+                .provider_epoch_cache
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]
@@ -6878,7 +6556,8 @@ mod tests {
             })],
             false,
         );
-        resolver.lru_cache = Some(ResponseCache::new(16, TtlConfig::default()));
+        resolver.cache.lru_cache =
+            Some(ResponseCache::new(16, TtlConfig::default()));
         let (mut request, _) = test_query();
         request.metadata.recursion_desired = true;
         resolver.reset_transports().await.unwrap();
@@ -6921,7 +6600,8 @@ mod tests {
             })],
             false,
         );
-        resolver.lru_cache = Some(ResponseCache::new(16, TtlConfig::default()));
+        resolver.cache.lru_cache =
+            Some(ResponseCache::new(16, TtlConfig::default()));
         let (mut request, _) = test_query();
         request.metadata.recursion_desired = true;
         resolver.reset_transports().await.unwrap();
@@ -6929,6 +6609,7 @@ mod tests {
         assert_eq!(negative.metadata.response_code, op::ResponseCode::NXDomain);
         assert!(
             resolver
+                .cache
                 .cached_provider_epoch_response(
                     &request.queries[0],
                     &request,
@@ -6948,6 +6629,7 @@ mod tests {
         );
         assert!(
             resolver
+                .cache
                 .cached_provider_epoch_response(
                     &request.queries[0],
                     &request,
@@ -6976,7 +6658,8 @@ mod tests {
                 })],
                 false,
             );
-            resolver.lru_cache = Some(ResponseCache::new(16, TtlConfig::default()));
+            resolver.cache.lru_cache =
+                Some(ResponseCache::new(16, TtlConfig::default()));
             let mut request = test_query_with_type(rr::RecordType::TXT);
             request.metadata.recursion_desired = true;
             if use_edns {
@@ -6997,14 +6680,22 @@ mod tests {
                 2,
                 "EDNS or CD-specific queries must bypass the Question-only cache"
             );
-            assert!(resolver.provider_epoch_cache.lock().unwrap().is_empty());
+            assert!(
+                resolver
+                    .cache
+                    .provider_epoch_cache
+                    .lock()
+                    .unwrap()
+                    .is_empty()
+            );
         }
     }
 
     #[tokio::test]
     async fn network_reset_new_positive_answer_is_cached_within_new_epoch() {
         let mut resolver = EnhancedResolver::from_clients(vec![], false);
-        resolver.lru_cache = Some(ResponseCache::new(16, TtlConfig::default()));
+        resolver.cache.lru_cache =
+            Some(ResponseCache::new(16, TtlConfig::default()));
         let (mut request, _) = test_query();
         request.metadata.recursion_desired = true;
         let hits = Arc::new(AtomicUsize::new(0));
@@ -7046,7 +6737,8 @@ mod tests {
     #[tokio::test]
     async fn network_reset_rejects_selected_new_epoch_positive_cache_candidate() {
         let mut resolver = EnhancedResolver::from_clients(vec![], false);
-        resolver.lru_cache = Some(ResponseCache::new(16, TtlConfig::default()));
+        resolver.cache.lru_cache =
+            Some(ResponseCache::new(16, TtlConfig::default()));
         let (mut request, _) = test_query();
         request.metadata.recursion_desired = true;
         resolver.main = vec![Arc::new(FixedClient {
@@ -7099,7 +6791,8 @@ mod tests {
             })],
             false,
         );
-        resolver.lru_cache = Some(ResponseCache::new(16, TtlConfig::default()));
+        resolver.cache.lru_cache =
+            Some(ResponseCache::new(16, TtlConfig::default()));
         let resolver = Arc::new(resolver);
         let selected = Arc::new(tokio::sync::Barrier::new(2));
         let resume = Arc::new(tokio::sync::Barrier::new(2));
@@ -7237,7 +6930,8 @@ mod tests {
             })],
             false,
         );
-        resolver.lru_cache = Some(ResponseCache::new(16, TtlConfig::default()));
+        resolver.cache.lru_cache =
+            Some(ResponseCache::new(16, TtlConfig::default()));
         let resolver = Arc::new(resolver);
         let (mut request, _) = test_query();
         request.metadata.recursion_desired = true;
@@ -7261,12 +6955,20 @@ mod tests {
         );
         assert_eq!(
             resolver
+                .cache
                 .provider_epoch_network_generation
                 .load(Ordering::Relaxed),
             1,
             "cancelled reset must retain the advanced network generation"
         );
-        assert!(resolver.network_positive_cache.lock().unwrap().is_none());
+        assert!(
+            resolver
+                .cache
+                .network_positive_cache
+                .lock()
+                .unwrap()
+                .is_none()
+        );
         // The query may resume after cancellation; it must not reuse the
         // original pre-reset positive cache.
         assert!(
@@ -7496,7 +7198,8 @@ mod tests {
             })],
             false,
         );
-        resolver.lru_cache = Some(ResponseCache::new(16, TtlConfig::default()));
+        resolver.cache.lru_cache =
+            Some(ResponseCache::new(16, TtlConfig::default()));
         let (mut request, _) = test_query();
         request.metadata.recursion_desired = true;
         resolver.exchange(&request).await.unwrap();
@@ -7509,13 +7212,19 @@ mod tests {
         resolver.reset_transports().await.unwrap_err();
         assert_eq!(
             resolver
+                .cache
                 .provider_epoch_network_generation
                 .load(Ordering::Relaxed),
             1,
             "failed reset must still advance the cache isolation epoch"
         );
         assert!(
-            resolver.network_positive_cache.lock().unwrap().is_none(),
+            resolver
+                .cache
+                .network_positive_cache
+                .lock()
+                .unwrap()
+                .is_none(),
             "failed reset must not retain the old positive cache"
         );
     }
@@ -7576,7 +7285,8 @@ mod tests {
     #[tokio::test]
     async fn network_reset_eagerly_drops_prior_epoch_positive_cache() {
         let mut resolver = EnhancedResolver::from_clients(vec![], false);
-        resolver.lru_cache = Some(ResponseCache::new(16, TtlConfig::default()));
+        resolver.cache.lru_cache =
+            Some(ResponseCache::new(16, TtlConfig::default()));
         let (mut request, _) = test_query();
         request.metadata.recursion_desired = true;
         resolver.main = vec![Arc::new(FixedClient {
@@ -7584,10 +7294,22 @@ mod tests {
         })];
         resolver.reset_transports().await.unwrap();
         resolver.exchange(&request).await.unwrap();
-        assert!(resolver.network_positive_cache.lock().unwrap().is_some());
+        assert!(
+            resolver
+                .cache
+                .network_positive_cache
+                .lock()
+                .unwrap()
+                .is_some()
+        );
         resolver.reset_transports().await.unwrap();
         assert!(
-            resolver.network_positive_cache.lock().unwrap().is_none(),
+            resolver
+                .cache
+                .network_positive_cache
+                .lock()
+                .unwrap()
+                .is_none(),
             "reset must release old-network positive answers before another query"
         );
     }
@@ -7605,14 +7327,21 @@ mod tests {
             })],
             false,
         );
-        assert!(resolver.lru_cache.is_none());
+        assert!(resolver.cache.lru_cache.is_none());
         resolver.reset_transports().await.unwrap();
         let (mut request, _) = test_query();
         request.metadata.recursion_desired = true;
         resolver.exchange(&request).await.unwrap();
         resolver.exchange(&request).await.unwrap();
         assert_eq!(hits.load(Ordering::SeqCst), 2);
-        assert!(resolver.network_positive_cache.lock().unwrap().is_none());
+        assert!(
+            resolver
+                .cache
+                .network_positive_cache
+                .lock()
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -7623,11 +7352,17 @@ mod tests {
         let now = Instant::now();
         let response =
             negative_response(op::ResponseCode::NXDomain, "example.com.", 120, 60);
-        resolver.cache_negative(&query, &response, now);
-        assert!(resolver.cached_negative(&query, &request, now).is_some());
+        resolver.cache.cache_negative(&query, &response, now);
+        assert!(
+            resolver
+                .cache
+                .cached_negative(&query, &request, now)
+                .is_some()
+        );
         resolver.reset_transports().await.unwrap();
         assert!(
             resolver
+                .cache
                 .cached_negative(&query, &request, Instant::now())
                 .is_none()
         );
@@ -7636,7 +7371,8 @@ mod tests {
     #[tokio::test]
     async fn test_lru_skips_nxdomain_response() {
         let mut resolver = EnhancedResolver::new_default().await;
-        resolver.lru_cache = Some(ResponseCache::new(16, TtlConfig::default()));
+        resolver.cache.lru_cache =
+            Some(ResponseCache::new(16, TtlConfig::default()));
 
         let (request, query) = test_query();
         let mut response =
@@ -7651,6 +7387,7 @@ mod tests {
 
         assert!(
             resolver
+                .cache
                 .lru_cache
                 .as_ref()
                 .unwrap()
@@ -7708,7 +7445,8 @@ mod tests {
             })],
             false,
         );
-        resolver.lru_cache = Some(ResponseCache::new(16, TtlConfig::default()));
+        resolver.cache.lru_cache =
+            Some(ResponseCache::new(16, TtlConfig::default()));
         resolver.proxy_resolver = Some(vec![Arc::new(CountingClient {
             response: response_with_a(Ipv4Addr::new(192, 0, 2, 11)),
             hits: node_hits.clone(),
@@ -7894,7 +7632,8 @@ mod tests {
             })],
             false,
         );
-        resolver.lru_cache = Some(ResponseCache::new(16, TtlConfig::default()));
+        resolver.cache.lru_cache =
+            Some(ResponseCache::new(16, TtlConfig::default()));
         resolver.proxy_resolver = Some(vec![Arc::new(CountingClient {
             response: response_with_a(Ipv4Addr::new(192, 0, 2, 11)),
             hits: node_hits.clone(),
@@ -7947,7 +7686,8 @@ mod tests {
             })],
             false,
         );
-        resolver.lru_cache = Some(ResponseCache::new(16, TtlConfig::default()));
+        resolver.cache.lru_cache =
+            Some(ResponseCache::new(16, TtlConfig::default()));
         resolver.proxy_resolver = Some(vec![Arc::new(CountingClient {
             response: response_with_a(Ipv4Addr::new(192, 0, 2, 11)),
             hits: node_hits.clone(),
@@ -8001,6 +7741,7 @@ mod tests {
         assert_eq!(node_hits.load(Ordering::SeqCst), 0);
         assert!(
             resolver
+                .cache
                 .lru_cache
                 .as_ref()
                 .unwrap()
@@ -8024,7 +7765,8 @@ mod tests {
             })],
             false,
         );
-        resolver.lru_cache = Some(ResponseCache::new(16, TtlConfig::default()));
+        resolver.cache.lru_cache =
+            Some(ResponseCache::new(16, TtlConfig::default()));
         resolver.proxy_resolver = Some(vec![Arc::new(CountingClient {
             response: response_with_a(Ipv4Addr::new(192, 0, 2, 11)),
             hits: Arc::new(AtomicUsize::new(0)),
@@ -8088,7 +7830,8 @@ mod tests {
             })],
             false,
         );
-        resolver.lru_cache = Some(ResponseCache::new(16, TtlConfig::default()));
+        resolver.cache.lru_cache =
+            Some(ResponseCache::new(16, TtlConfig::default()));
         resolver.proxy_resolver = Some(vec![Arc::new(CountingClient {
             response: response_with_a(Ipv4Addr::new(192, 0, 2, 11)),
             hits: Arc::new(AtomicUsize::new(0)),
@@ -8137,6 +7880,7 @@ mod tests {
         assert!(result.is_err(), "late ABA must reject public answer");
         assert!(
             resolver
+                .cache
                 .lru_cache
                 .as_ref()
                 .unwrap()
@@ -8165,7 +7909,8 @@ mod tests {
             })],
             false,
         );
-        resolver.lru_cache = Some(ResponseCache::new(16, TtlConfig::default()));
+        resolver.cache.lru_cache =
+            Some(ResponseCache::new(16, TtlConfig::default()));
         resolver.proxy_resolver = Some(vec![Arc::new(CountingClient {
             response: response_with_a(Ipv4Addr::new(192, 0, 2, 11)),
             hits: Arc::new(AtomicUsize::new(0)),
@@ -8214,6 +7959,7 @@ mod tests {
         assert!(result.is_err(), "late ABA must reject public answer");
         assert!(
             resolver
+                .cache
                 .cached_negative(
                     &test_query_with_type(rr::RecordType::A).queries[0],
                     &test_query_with_type(rr::RecordType::A),
@@ -8224,6 +7970,7 @@ mod tests {
         );
         assert!(
             resolver
+                .cache
                 .lru_cache
                 .as_ref()
                 .unwrap()
@@ -8247,7 +7994,8 @@ mod tests {
             })],
             false,
         );
-        resolver.lru_cache = Some(ResponseCache::new(16, TtlConfig::default()));
+        resolver.cache.lru_cache =
+            Some(ResponseCache::new(16, TtlConfig::default()));
         resolver.proxy_resolver = Some(vec![Arc::new(CountingClient {
             response: response_with_a(Ipv4Addr::new(192, 0, 2, 11)),
             hits: Arc::new(AtomicUsize::new(0)),
@@ -8299,6 +8047,7 @@ mod tests {
         assert_eq!(public_hits.load(Ordering::SeqCst), 0);
         assert!(
             resolver
+                .cache
                 .lru_cache
                 .as_ref()
                 .unwrap()
@@ -8397,7 +8146,8 @@ mod tests {
                 })],
                 false,
             );
-            resolver.lru_cache = Some(ResponseCache::new(16, TtlConfig::default()));
+            resolver.cache.lru_cache =
+                Some(ResponseCache::new(16, TtlConfig::default()));
             resolver.proxy_resolver = Some(vec![Arc::new(CountingClient {
                 response: node_response.clone(),
                 hits: node_hits.clone(),
@@ -8493,9 +8243,12 @@ mod tests {
             300,
             60,
         );
-        resolver.cache_negative(&query.queries[0], &negative, Instant::now());
+        resolver
+            .cache
+            .cache_negative(&query.queries[0], &negative, Instant::now());
         let selected_generation = resolver.provider_domain_generation(domain).await;
         let selected = resolver
+            .cache
             .cached_negative(&query.queries[0], &query, Instant::now())
             .expect("negative cache entry must be present");
         resolver
@@ -8537,7 +8290,8 @@ mod tests {
             })],
             false,
         );
-        resolver.lru_cache = Some(ResponseCache::new(16, TtlConfig::default()));
+        resolver.cache.lru_cache =
+            Some(ResponseCache::new(16, TtlConfig::default()));
         resolver.proxy_resolver = Some(vec![Arc::new(CountingClient {
             response: response_with_a(Ipv4Addr::new(192, 0, 2, 11)),
             hits: node_hits.clone(),
@@ -8551,9 +8305,12 @@ mod tests {
             300,
             60,
         );
-        resolver.cache_negative(&query.queries[0], &negative, Instant::now());
+        resolver
+            .cache
+            .cache_negative(&query.queries[0], &negative, Instant::now());
         assert!(
             resolver
+                .cache
                 .cached_negative(&query.queries[0], &query, Instant::now())
                 .is_some()
         );
@@ -8603,14 +8360,15 @@ mod tests {
             hits: node_hits.clone(),
             id: "node-dns",
         })]);
-        resolver.lru_cache = Some(ResponseCache::new(16, TtlConfig::default()));
+        resolver.cache.lru_cache =
+            Some(ResponseCache::new(16, TtlConfig::default()));
         let mut query = test_query_with_type(record_type);
         query.metadata.recursion_desired = true;
         match kind {
             CacheCandidateKind::Positive => {
                 let mut answer = response_with_a(Ipv4Addr::new(192, 0, 2, 10));
                 answer.answers[0].ttl = 120;
-                resolver.lru_cache.as_ref().unwrap().insert(
+                resolver.cache.lru_cache.as_ref().unwrap().insert(
                     query.queries[0].clone(),
                     Ok(answer),
                     Instant::now(),
@@ -8623,7 +8381,7 @@ mod tests {
                     120,
                     60,
                 );
-                resolver.cache_negative(
+                resolver.cache.cache_negative(
                     &query.queries[0],
                     &negative,
                     Instant::now(),
@@ -8780,14 +8538,15 @@ mod tests {
             hits: node_hits.clone(),
             id: "node-dns",
         })]);
-        resolver.lru_cache = Some(ResponseCache::new(16, TtlConfig::default()));
+        resolver.cache.lru_cache =
+            Some(ResponseCache::new(16, TtlConfig::default()));
         let mut query = test_query_with_type(rr::RecordType::A);
         query.metadata.recursion_desired = true;
         match kind {
             CacheCandidateKind::Positive => {
                 let mut answer = response_with_a(Ipv4Addr::new(192, 0, 2, 10));
                 answer.answers[0].ttl = 120;
-                resolver.lru_cache.as_ref().unwrap().insert(
+                resolver.cache.lru_cache.as_ref().unwrap().insert(
                     query.queries[0].clone(),
                     Ok(answer),
                     Instant::now(),
@@ -8800,7 +8559,7 @@ mod tests {
                     120,
                     60,
                 );
-                resolver.cache_negative(
+                resolver.cache.cache_negative(
                     &query.queries[0],
                     &negative,
                     Instant::now(),
@@ -8891,7 +8650,8 @@ mod tests {
                 })],
                 false,
             );
-            resolver.lru_cache = Some(ResponseCache::new(16, TtlConfig::default()));
+            resolver.cache.lru_cache =
+                Some(ResponseCache::new(16, TtlConfig::default()));
             resolver.proxy_resolver = Some(vec![Arc::new(CountingClient {
                 response: response_with_a(Ipv4Addr::new(192, 0, 2, 11)),
                 hits: Arc::new(AtomicUsize::new(0)),
@@ -8928,6 +8688,7 @@ mod tests {
             );
             assert!(
                 resolver
+                    .cache
                     .lru_cache
                     .as_ref()
                     .unwrap()
@@ -9314,7 +9075,8 @@ mod tests {
             })],
             false,
         );
-        resolver.lru_cache = Some(ResponseCache::new(16, TtlConfig::default()));
+        resolver.cache.lru_cache =
+            Some(ResponseCache::new(16, TtlConfig::default()));
         let resolver = Arc::new(resolver);
         let query = test_query_with_type(rr::RecordType::TXT);
         let running = {
@@ -9336,6 +9098,7 @@ mod tests {
         );
         assert!(
             resolver
+                .cache
                 .lru_cache
                 .as_ref()
                 .unwrap()
@@ -9369,7 +9132,8 @@ mod tests {
             })],
             false,
         );
-        resolver.lru_cache = Some(ResponseCache::new(16, TtlConfig::default()));
+        resolver.cache.lru_cache =
+            Some(ResponseCache::new(16, TtlConfig::default()));
         resolver.proxy_resolver = Some(vec![Arc::new(PausedClient {
             response: negative,
             entered: entered.clone(),
@@ -9415,6 +9179,7 @@ mod tests {
         );
         assert!(
             resolver
+                .cache
                 .lru_cache
                 .as_ref()
                 .unwrap()
@@ -9459,7 +9224,8 @@ mod tests {
             })],
             false,
         );
-        resolver.lru_cache = Some(ResponseCache::new(16, TtlConfig::default()));
+        resolver.cache.lru_cache =
+            Some(ResponseCache::new(16, TtlConfig::default()));
         resolver.proxy_resolver = Some(vec![Arc::new(CountingClient {
             response: response_with_a(Ipv4Addr::new(192, 0, 2, 11)),
             hits: node_hits.clone(),
@@ -9505,7 +9271,8 @@ mod tests {
             })],
             false,
         );
-        resolver.lru_cache = Some(ResponseCache::new(16, TtlConfig::default()));
+        resolver.cache.lru_cache =
+            Some(ResponseCache::new(16, TtlConfig::default()));
         resolver.proxy_resolver = Some(vec![Arc::new(CountingClient {
             response: response_with_a(Ipv4Addr::new(192, 0, 2, 11)),
             hits: node_hits.clone(),
@@ -9520,16 +9287,19 @@ mod tests {
                 300,
                 60,
             );
-            resolver.cache_negative(&query.queries[0], &nx, Instant::now());
+            resolver
+                .cache
+                .cache_negative(&query.queries[0], &nx, Instant::now());
             assert!(
                 resolver
+                    .cache
                     .cached_negative(&query.queries[0], &query, Instant::now())
                     .is_some()
             );
         } else {
             let mut old = response_with_a(Ipv4Addr::new(192, 0, 2, 10));
             old.answers[0].ttl = 120;
-            resolver.lru_cache.as_ref().unwrap().insert(
+            resolver.cache.lru_cache.as_ref().unwrap().insert(
                 query.queries[0].clone(),
                 Ok(old),
                 Instant::now(),
@@ -9595,7 +9365,8 @@ mod tests {
             })],
             false,
         );
-        resolver.lru_cache = Some(ResponseCache::new(16, TtlConfig::default()));
+        resolver.cache.lru_cache =
+            Some(ResponseCache::new(16, TtlConfig::default()));
         resolver.proxy_resolver = Some(vec![Arc::new(CountingClient {
             response: response_with_a(Ipv4Addr::new(192, 0, 2, 11)),
             hits: Arc::new(AtomicUsize::new(0)),
@@ -9620,6 +9391,7 @@ mod tests {
             assert_eq!(main_hits.load(Ordering::SeqCst), 1);
             assert!(
                 resolver
+                    .cache
                     .cached_negative(&query.queries[0], &query, Instant::now())
                     .is_none()
             );
@@ -9641,7 +9413,8 @@ mod tests {
             })],
             false,
         );
-        resolver.lru_cache = Some(ResponseCache::new(16, TtlConfig::default()));
+        resolver.cache.lru_cache =
+            Some(ResponseCache::new(16, TtlConfig::default()));
         resolver.proxy_resolver = Some(vec![Arc::new(CountingClient {
             response: response_with_a(Ipv4Addr::new(192, 0, 2, 11)),
             hits: node_hits.clone(),
@@ -9651,7 +9424,7 @@ mod tests {
         query.metadata.recursion_desired = true;
         let mut stale = response_with_a(Ipv4Addr::new(192, 0, 2, 10));
         stale.answers[0].ttl = 120;
-        resolver.lru_cache.as_ref().unwrap().insert(
+        resolver.cache.lru_cache.as_ref().unwrap().insert(
             query.queries[0].clone(),
             Ok(stale),
             Instant::now(),
@@ -9703,7 +9476,8 @@ mod tests {
             })],
             false,
         );
-        resolver.lru_cache = Some(ResponseCache::new(16, TtlConfig::default()));
+        resolver.cache.lru_cache =
+            Some(ResponseCache::new(16, TtlConfig::default()));
         resolver.proxy_resolver = Some(vec![Arc::new(CountingClient {
             response: response_with_a(Ipv4Addr::new(192, 0, 2, 11)),
             hits: node_hits.clone(),
@@ -9759,7 +9533,8 @@ mod tests {
             })],
             false,
         );
-        resolver.lru_cache = Some(ResponseCache::new(16, TtlConfig::default()));
+        resolver.cache.lru_cache =
+            Some(ResponseCache::new(16, TtlConfig::default()));
         resolver.proxy_resolver = Some(vec![Arc::new(CountingClient {
             response: response_with_a(Ipv4Addr::new(192, 0, 2, 11)),
             hits: Arc::new(AtomicUsize::new(0)),
@@ -9804,7 +9579,8 @@ mod tests {
             })],
             false,
         );
-        resolver.lru_cache = Some(ResponseCache::new(16, TtlConfig::default()));
+        resolver.cache.lru_cache =
+            Some(ResponseCache::new(16, TtlConfig::default()));
         resolver.proxy_resolver = Some(vec![Arc::new(CountingClient {
             response: response_with_a(Ipv4Addr::new(192, 0, 2, 11)),
             hits: Arc::new(AtomicUsize::new(0)),
@@ -9855,7 +9631,8 @@ mod tests {
             })],
             false,
         );
-        resolver.lru_cache = Some(ResponseCache::new(16, TtlConfig::default()));
+        resolver.cache.lru_cache =
+            Some(ResponseCache::new(16, TtlConfig::default()));
         resolver.proxy_resolver = Some(vec![Arc::new(CountingClient {
             response: response_with_a(Ipv4Addr::new(192, 0, 2, 11)),
             hits: Arc::new(AtomicUsize::new(0)),
@@ -9875,7 +9652,7 @@ mod tests {
         let mut query = test_query_with_type(rr::RecordType::A);
         query.metadata.recursion_desired = true;
         query.metadata.checking_disabled = true;
-        assert!(!EnhancedResolver::cache_safe_request(&query));
+        assert!(!ResolverCache::cache_safe_request(&query));
         resolver.exchange(&query).await.unwrap();
         resolver.exchange(&query).await.unwrap();
         assert_eq!(
@@ -9883,7 +9660,7 @@ mod tests {
             2,
             "requests with different CD semantics must not share Question-only cached answers"
         );
-        assert_eq!(resolver.provider_epoch_cache.lock().unwrap().len(), 0);
+        assert_eq!(resolver.cache.provider_epoch_cache.lock().unwrap().len(), 0);
     }
 
     #[tokio::test]
@@ -9898,7 +9675,8 @@ mod tests {
             })],
             false,
         );
-        resolver.lru_cache = Some(ResponseCache::new(16, TtlConfig::default()));
+        resolver.cache.lru_cache =
+            Some(ResponseCache::new(16, TtlConfig::default()));
         resolver.proxy_resolver = Some(vec![Arc::new(CountingClient {
             response: response_with_a(Ipv4Addr::new(192, 0, 2, 11)),
             hits: node_hits.clone(),
@@ -9975,7 +9753,8 @@ mod tests {
             })],
             false,
         );
-        resolver.lru_cache = Some(ResponseCache::new(16, TtlConfig::default()));
+        resolver.cache.lru_cache =
+            Some(ResponseCache::new(16, TtlConfig::default()));
         resolver.proxy_resolver = Some(vec![Arc::new(CountingClient {
             response: response_with_a(Ipv4Addr::new(192, 0, 2, 11)),
             hits: node_hits.clone(),
@@ -10078,7 +9857,8 @@ mod tests {
             })],
             false,
         );
-        resolver.lru_cache = Some(ResponseCache::new(16, TtlConfig::default()));
+        resolver.cache.lru_cache =
+            Some(ResponseCache::new(16, TtlConfig::default()));
         resolver.proxy_resolver = Some(vec![Arc::new(CountingClient {
             response: response_with_a(Ipv4Addr::new(192, 0, 2, 11)),
             hits: Arc::new(AtomicUsize::new(0)),
@@ -10128,6 +9908,7 @@ mod tests {
             .await;
         assert!(
             resolver
+                .cache
                 .cached_provider_epoch_response(
                     &query.queries[0],
                     &query,
@@ -10163,8 +9944,14 @@ mod tests {
             120,
             30,
         );
-        resolver.cache_provider_epoch_response(&query.queries[0], &nodata, 9, now);
+        resolver.cache.cache_provider_epoch_response(
+            &query.queries[0],
+            &nodata,
+            9,
+            now,
+        );
         let fresh = resolver
+            .cache
             .cached_provider_epoch_response(
                 &query.queries[0],
                 &query,
@@ -10177,6 +9964,7 @@ mod tests {
         assert_eq!(fresh.authorities[0].ttl, 20);
         assert!(
             resolver
+                .cache
                 .cached_provider_epoch_response(
                     &query.queries[0],
                     &query,
@@ -10196,8 +9984,11 @@ mod tests {
         let now = Instant::now();
         let mut positive = response_with_a(Ipv4Addr::new(192, 0, 2, 42));
         positive.answers[0].ttl = 2;
-        resolver.cache_provider_epoch_response(query, &positive, 7, now);
+        resolver
+            .cache
+            .cache_provider_epoch_response(query, &positive, 7, now);
         let at_one = resolver
+            .cache
             .cached_provider_epoch_response(
                 query,
                 &request,
@@ -10208,6 +9999,7 @@ mod tests {
         assert_eq!(at_one.answers[0].ttl, 1);
         assert!(
             resolver
+                .cache
                 .cached_provider_epoch_response(
                     query,
                     &request,
@@ -10217,9 +10009,12 @@ mod tests {
                 .is_none(),
             "expired answers must fail closed"
         );
-        resolver.cache_provider_epoch_response(query, &positive, 7, now);
+        resolver
+            .cache
+            .cache_provider_epoch_response(query, &positive, 7, now);
         assert!(
             resolver
+                .cache
                 .cached_provider_epoch_response(query, &request, 8, now)
                 .is_none(),
             "a new ownership generation must reject an old cached answer"
@@ -10234,8 +10029,11 @@ mod tests {
             2,
         );
         let txt_query = &txt_request.queries[0];
-        resolver.cache_provider_epoch_response(txt_query, &negative, 8, now);
+        resolver
+            .cache
+            .cache_provider_epoch_response(txt_query, &negative, 8, now);
         let at_one = resolver
+            .cache
             .cached_provider_epoch_response(
                 txt_query,
                 &txt_request,
@@ -10246,6 +10044,7 @@ mod tests {
         assert_eq!(at_one.metadata.response_code, op::ResponseCode::NXDomain);
         assert!(
             resolver
+                .cache
                 .cached_provider_epoch_response(
                     txt_query,
                     &txt_request,
@@ -10269,7 +10068,8 @@ mod tests {
             })],
             false,
         );
-        resolver.lru_cache = Some(ResponseCache::new(16, TtlConfig::default()));
+        resolver.cache.lru_cache =
+            Some(ResponseCache::new(16, TtlConfig::default()));
         resolver.proxy_resolver = Some(vec![Arc::new(CountingClient {
             response: response_with_a(Ipv4Addr::new(192, 0, 2, 11)),
             hits: node_hits.clone(),
@@ -10284,7 +10084,7 @@ mod tests {
         query.metadata.recursion_desired = true;
         let mut old_public = response_with_a(Ipv4Addr::new(192, 0, 2, 10));
         old_public.answers[0].ttl = 120;
-        resolver.lru_cache.as_ref().unwrap().insert(
+        resolver.cache.lru_cache.as_ref().unwrap().insert(
             query.queries[0].clone(),
             Ok(old_public),
             Instant::now(),
@@ -10429,7 +10229,8 @@ mod tests {
             })],
             false,
         );
-        resolver.lru_cache = Some(ResponseCache::new(16, TtlConfig::default()));
+        resolver.cache.lru_cache =
+            Some(ResponseCache::new(16, TtlConfig::default()));
         resolver.proxy_resolver = Some(vec![Arc::new(CountingClient {
             response: response_with_a(Ipv4Addr::new(192, 0, 2, 11)),
             hits: node_hits.clone(),
@@ -10468,7 +10269,8 @@ mod tests {
             })],
             false,
         );
-        resolver.lru_cache = Some(ResponseCache::new(16, TtlConfig::default()));
+        resolver.cache.lru_cache =
+            Some(ResponseCache::new(16, TtlConfig::default()));
         resolver.proxy_resolver = Some(vec![Arc::new(CountingClient {
             response: response_with_a(Ipv4Addr::new(192, 0, 2, 11)),
             hits: node_hits.clone(),
@@ -10511,10 +10313,11 @@ mod tests {
         let mut answer = response_with_a(Ipv4Addr::new(192, 0, 2, 42));
         answer.answers[0].ttl = 120;
         let old_network = resolver
+            .cache
             .provider_epoch_network_generation
             .load(Ordering::Relaxed);
         resolver.reset_transports().await.unwrap();
-        resolver.cache_provider_epoch_response_for_network(
+        resolver.cache.cache_provider_epoch_response_for_network(
             &request.queries[0],
             &answer,
             7,
@@ -10523,6 +10326,7 @@ mod tests {
         );
         assert!(
             resolver
+                .cache
                 .cached_provider_epoch_response(
                     &request.queries[0],
                     &request,
@@ -10533,10 +10337,11 @@ mod tests {
             "a pre-reset writer must not repopulate the new network cache"
         );
         let new_network = resolver
+            .cache
             .provider_epoch_network_generation
             .load(Ordering::Relaxed);
         assert_ne!(new_network, old_network);
-        resolver.cache_provider_epoch_response_for_network(
+        resolver.cache.cache_provider_epoch_response_for_network(
             &request.queries[0],
             &answer,
             7,
@@ -10545,6 +10350,7 @@ mod tests {
         );
         assert!(
             resolver
+                .cache
                 .cached_provider_epoch_response(
                     &request.queries[0],
                     &request,
@@ -10572,7 +10378,8 @@ mod tests {
             })],
             false,
         );
-        resolver.lru_cache = Some(ResponseCache::new(16, TtlConfig::default()));
+        resolver.cache.lru_cache =
+            Some(ResponseCache::new(16, TtlConfig::default()));
         resolver.proxy_resolver = Some(vec![Arc::new(CountingClient {
             response: response_with_a(Ipv4Addr::new(192, 0, 2, 11)),
             hits: Arc::new(AtomicUsize::new(0)),
@@ -10615,6 +10422,7 @@ mod tests {
             .await;
         assert!(
             resolver
+                .cache
                 .cached_provider_epoch_response(
                     &request.queries[0],
                     &request,
@@ -10648,7 +10456,8 @@ mod tests {
             })],
             false,
         );
-        resolver.lru_cache = Some(ResponseCache::new(16, TtlConfig::default()));
+        resolver.cache.lru_cache =
+            Some(ResponseCache::new(16, TtlConfig::default()));
         resolver.proxy_resolver = Some(vec![Arc::new(CountingClient {
             response: response_with_a(Ipv4Addr::new(192, 0, 2, 11)),
             hits: Arc::new(AtomicUsize::new(0)),
@@ -10734,11 +10543,22 @@ mod tests {
         let now = Instant::now();
         let mut newer = response_with_a(Ipv4Addr::new(192, 0, 2, 42));
         newer.answers[0].ttl = 120;
-        resolver.cache_provider_epoch_response(&request.queries[0], &newer, 8, now);
+        resolver.cache.cache_provider_epoch_response(
+            &request.queries[0],
+            &newer,
+            8,
+            now,
+        );
         let mut older = response_with_a(Ipv4Addr::new(192, 0, 2, 43));
         older.answers[0].ttl = 120;
-        resolver.cache_provider_epoch_response(&request.queries[0], &older, 7, now);
+        resolver.cache.cache_provider_epoch_response(
+            &request.queries[0],
+            &older,
+            7,
+            now,
+        );
         let cached = resolver
+            .cache
             .cached_provider_epoch_response(&request.queries[0], &request, 8, now)
             .expect("a stale writer must not remove a newer valid answer");
         assert_eq!(
@@ -10757,7 +10577,7 @@ mod tests {
         let now = Instant::now();
         let mut current = response_with_a(Ipv4Addr::new(192, 0, 2, 42));
         current.answers[0].ttl = 120;
-        resolver.cache_provider_epoch_response(
+        resolver.cache.cache_provider_epoch_response(
             &request.queries[0],
             &current,
             8,
@@ -10765,6 +10585,7 @@ mod tests {
         );
         assert!(
             resolver
+                .cache
                 .cached_provider_epoch_response(
                     &request.queries[0],
                     &request,
@@ -10775,6 +10596,7 @@ mod tests {
         );
         assert!(
             resolver
+                .cache
                 .cached_provider_epoch_response(
                     &request.queries[0],
                     &request,
@@ -10793,13 +10615,14 @@ mod tests {
         let now = Instant::now();
         let mut long_ttl = response_with_a(Ipv4Addr::new(192, 0, 2, 42));
         long_ttl.answers[0].ttl = PROVIDER_EPOCH_CACHE_MAX_TTL + 60;
-        resolver.cache_provider_epoch_response(
+        resolver.cache.cache_provider_epoch_response(
             &request.queries[0],
             &long_ttl,
             1,
             now,
         );
         let cached = resolver
+            .cache
             .cached_provider_epoch_response(&request.queries[0], &request, 1, now)
             .expect("cache entry should exist at insertion time");
         assert_eq!(cached.answers[0].ttl, PROVIDER_EPOCH_CACHE_MAX_TTL);
@@ -10814,12 +10637,18 @@ mod tests {
         let now = Instant::now();
         let mut response = response_with_a(Ipv4Addr::new(192, 0, 2, 42));
         response.answers[0].ttl = 120;
-        resolver.cache_provider_epoch_response(&lower.queries[0], &response, 5, now);
+        resolver.cache.cache_provider_epoch_response(
+            &lower.queries[0],
+            &response,
+            5,
+            now,
+        );
         let mut upper = test_query_with_type(rr::RecordType::A);
         upper.queries[0]
             .set_name(rr::Name::from_ascii("PrOxY.ExAmPlE.CoM.").unwrap());
         upper.metadata.id = 3456;
         let hit = resolver
+            .cache
             .cached_provider_epoch_response(&upper.queries[0], &upper, 5, now)
             .expect("case variants of a DNS QNAME must share an epoch entry");
         assert_eq!(hit.metadata.id, 3456);
@@ -10827,6 +10656,7 @@ mod tests {
         let txt = test_query_with_type(rr::RecordType::TXT);
         assert!(
             resolver
+                .cache
                 .cached_provider_epoch_response(&txt.queries[0], &txt, 5, now,)
                 .is_none(),
             "different record types must not share an epoch answer"
@@ -10841,9 +10671,12 @@ mod tests {
         let now = Instant::now();
         let mut zero_ttl = response_with_a(Ipv4Addr::new(192, 0, 2, 42));
         zero_ttl.answers[0].ttl = 0;
-        resolver.cache_provider_epoch_response(query, &zero_ttl, 5, now);
+        resolver
+            .cache
+            .cache_provider_epoch_response(query, &zero_ttl, 5, now);
         assert!(
             resolver
+                .cache
                 .cached_provider_epoch_response(query, &request, 5, now)
                 .is_none()
         );
@@ -10853,17 +10686,23 @@ mod tests {
             300,
             0,
         );
-        resolver.cache_provider_epoch_response(query, &negative, 5, now);
+        resolver
+            .cache
+            .cache_provider_epoch_response(query, &negative, 5, now);
         assert!(
             resolver
+                .cache
                 .cached_provider_epoch_response(query, &request, 5, now)
                 .is_none()
         );
         let mut invalid = response_with_a(Ipv4Addr::new(192, 0, 2, 42));
         invalid.metadata.truncation = true;
-        resolver.cache_provider_epoch_response(query, &invalid, 5, now);
+        resolver
+            .cache
+            .cache_provider_epoch_response(query, &invalid, 5, now);
         assert!(
             resolver
+                .cache
                 .cached_provider_epoch_response(query, &request, 5, now)
                 .is_none()
         );
@@ -10883,18 +10722,24 @@ mod tests {
             60,
         );
         negative.metadata.authentic_data = true;
-        resolver.cache_provider_epoch_response(query, &negative, 5, now);
+        resolver
+            .cache
+            .cache_provider_epoch_response(query, &negative, 5, now);
         assert!(
             resolver
+                .cache
                 .cached_provider_epoch_response(query, &request, 5, now)
                 .is_none(),
             "an AD response cannot be merged into an unsigned Question-only cache"
         );
         let mut not_response = response_with_a(Ipv4Addr::new(192, 0, 2, 42));
         not_response.metadata.message_type = op::MessageType::Query;
-        resolver.cache_provider_epoch_response(query, &not_response, 5, now);
+        resolver
+            .cache
+            .cache_provider_epoch_response(query, &not_response, 5, now);
         assert!(
             resolver
+                .cache
                 .cached_provider_epoch_response(query, &request, 5, now)
                 .is_none(),
             "invalid DNS message type cannot enter the cache"
@@ -10912,7 +10757,7 @@ mod tests {
             })],
             false,
         );
-        assert!(resolver.lru_cache.is_none());
+        assert!(resolver.cache.lru_cache.is_none());
         resolver.proxy_resolver = Some(vec![Arc::new(CountingClient {
             response: response_with_a(Ipv4Addr::new(192, 0, 2, 11)),
             hits: Arc::new(AtomicUsize::new(0)),
@@ -10934,7 +10779,7 @@ mod tests {
         resolver.exchange(&query).await.unwrap();
         resolver.exchange(&query).await.unwrap();
         assert_eq!(hits.load(Ordering::SeqCst), 2);
-        assert_eq!(resolver.provider_epoch_cache.lock().unwrap().len(), 0);
+        assert_eq!(resolver.cache.provider_epoch_cache.lock().unwrap().len(), 0);
     }
 
     #[tokio::test]
@@ -10949,19 +10794,20 @@ mod tests {
                 rr::Name::from_ascii(format!("unique-{index}.example.com."))
                     .unwrap(),
             );
-            resolver.cache_provider_epoch_response(
+            resolver.cache.cache_provider_epoch_response(
                 &request.queries[0],
                 &response,
                 1,
                 now,
             );
         }
-        let len = resolver.provider_epoch_cache.lock().unwrap().len();
+        let len = resolver.cache.provider_epoch_cache.lock().unwrap().len();
         assert_eq!(len, PROVIDER_EPOCH_CACHE_CAPACITY);
         request.queries[0]
             .set_name(rr::Name::from_ascii("unique-0.example.com.").unwrap());
         assert!(
             resolver
+                .cache
                 .cached_provider_epoch_response(
                     &request.queries[0],
                     &request,
@@ -10980,6 +10826,7 @@ mod tests {
         );
         assert!(
             resolver
+                .cache
                 .cached_provider_epoch_response(
                     &request.queries[0],
                     &request,
@@ -10992,6 +10839,7 @@ mod tests {
         resolver.reset_transports().await.unwrap();
         assert!(
             resolver
+                .cache
                 .cached_provider_epoch_response(
                     &request.queries[0],
                     &request,
@@ -11016,7 +10864,8 @@ mod tests {
             })],
             false,
         );
-        resolver.lru_cache = Some(ResponseCache::new(16, TtlConfig::default()));
+        resolver.cache.lru_cache =
+            Some(ResponseCache::new(16, TtlConfig::default()));
         resolver.proxy_resolver = Some(vec![Arc::new(CountingClient {
             response: response_with_a(Ipv4Addr::new(192, 0, 2, 11)),
             hits: Arc::new(AtomicUsize::new(0)),
@@ -11169,7 +11018,7 @@ mod tests {
         )
         .await
         .expect("IDNA static node should compile into an ASCII DNS matcher");
-        resolver.lru_cache = None;
+        resolver.cache.lru_cache = None;
         let node_hits = Arc::new(AtomicUsize::new(0));
         let main_hits = Arc::new(AtomicUsize::new(0));
         let policy_hits = Arc::new(AtomicUsize::new(0));
@@ -11208,7 +11057,7 @@ mod tests {
     #[tokio::test]
     async fn static_proxy_server_non_address_query_uses_dedicated_node_dns() {
         let mut resolver = EnhancedResolver::new_default().await;
-        resolver.lru_cache = None;
+        resolver.cache.lru_cache = None;
 
         let proxy_hits = Arc::new(AtomicUsize::new(0));
         let main_hits = Arc::new(AtomicUsize::new(0));
@@ -11253,7 +11102,8 @@ mod tests {
     async fn static_proxy_node_must_not_return_preexisting_public_cache_answer() {
         // Static node bootstrap must never reuse a cached public response.
         let mut resolver = EnhancedResolver::from_clients(vec![], false);
-        resolver.lru_cache = Some(ResponseCache::new(16, TtlConfig::default()));
+        resolver.cache.lru_cache =
+            Some(ResponseCache::new(16, TtlConfig::default()));
         let node_hits = Arc::new(AtomicUsize::new(0));
         let main_hits = Arc::new(AtomicUsize::new(0));
         resolver.proxy_resolver = Some(vec![Arc::new(CountingClient {
@@ -11267,7 +11117,7 @@ mod tests {
             id: "public-dns",
         })];
         let request = test_query_with_type(rr::RecordType::A);
-        resolver.lru_cache.as_ref().unwrap().insert(
+        resolver.cache.lru_cache.as_ref().unwrap().insert(
             request.queries[0].clone(),
             Ok(response_with_a(Ipv4Addr::new(192, 0, 2, 10))),
             Instant::now(),
@@ -11293,7 +11143,7 @@ mod tests {
     #[tokio::test]
     async fn static_proxy_txt_specific_policy_failure_must_not_fallback() {
         let mut resolver = EnhancedResolver::from_clients(vec![], false);
-        resolver.lru_cache = None;
+        resolver.cache.lru_cache = None;
         let default_hits = Arc::new(AtomicUsize::new(0));
         let main_hits = Arc::new(AtomicUsize::new(0));
         let fallback_hits = Arc::new(AtomicUsize::new(0));
@@ -11343,7 +11193,7 @@ mod tests {
     #[tokio::test]
     async fn static_proxy_txt_bootstrap_failure_must_not_use_public_dns() {
         let mut resolver = EnhancedResolver::new_default().await;
-        resolver.lru_cache = None;
+        resolver.cache.lru_cache = None;
         let main_hits = Arc::new(AtomicUsize::new(0));
         let fallback_hits = Arc::new(AtomicUsize::new(0));
         resolver.proxy_resolver = Some(vec![Arc::new(FailingClient {
@@ -11384,7 +11234,8 @@ mod tests {
             Some(vec![]),
             false,
         );
-        resolver.lru_cache = Some(ResponseCache::new(16, TtlConfig::default()));
+        resolver.cache.lru_cache =
+            Some(ResponseCache::new(16, TtlConfig::default()));
         let policy_hits = Arc::new(AtomicUsize::new(0));
         let main_hits = Arc::new(AtomicUsize::new(0));
         let fallback_hits = Arc::new(AtomicUsize::new(0));
@@ -11495,7 +11346,8 @@ mod tests {
             hits: main_hits.clone(),
             id: "public-main",
         })];
-        resolver.lru_cache = Some(ResponseCache::new(16, TtlConfig::default()));
+        resolver.cache.lru_cache =
+            Some(ResponseCache::new(16, TtlConfig::default()));
         let mut request = test_query_with_type(rr::RecordType::A);
         request.metadata.recursion_desired = true;
         for _ in 0..2 {
@@ -11530,7 +11382,7 @@ mod tests {
                 })],
                 false,
             );
-            resolver.lru_cache = None;
+            resolver.cache.lru_cache = None;
             resolver.proxy_resolver = Some(vec![Arc::new(CountingClient {
                 response: response_with_a(Ipv4Addr::new(192, 0, 2, 91)),
                 hits: default_hits.clone(),
@@ -11600,7 +11452,7 @@ mod tests {
                 })],
                 false,
             );
-            resolver.lru_cache = None;
+            resolver.cache.lru_cache = None;
             resolver.proxy_resolver = Some(vec![Arc::new(CountingClient {
                 response: response_with_a(Ipv4Addr::new(192, 0, 2, 91)),
                 hits: default_hits.clone(),
@@ -12394,7 +12246,8 @@ mod tests {
             })]),
             false,
         );
-        resolver.lru_cache = Some(ResponseCache::new(16, TtlConfig::default()));
+        resolver.cache.lru_cache =
+            Some(ResponseCache::new(16, TtlConfig::default()));
         resolver.proxy_resolver = Some(vec![Arc::new(PendingBootstrapClient {
             hits: dedicated_hits.clone(),
         })]);
@@ -12435,6 +12288,7 @@ mod tests {
         assert_eq!(public_hits.load(Ordering::SeqCst), 0);
         assert!(
             resolver
+                .cache
                 .lru_cache
                 .as_ref()
                 .unwrap()
@@ -12507,7 +12361,7 @@ mod tests {
             )]))
             .expect("comma-separated selectors must compile into runtime policy");
         let mut resolver = EnhancedResolver::new_default().await;
-        resolver.lru_cache = None;
+        resolver.cache.lru_cache = None;
         let policy_hits = Arc::new(AtomicUsize::new(0));
         let main_hits = Arc::new(AtomicUsize::new(0));
         let mut policy = crate::common::trie::StringTrie::new();
@@ -12638,7 +12492,7 @@ mod tests {
     #[tokio::test]
     async fn dns_rule_set_is_ordered_and_fail_closed_until_registration() {
         let mut resolver = EnhancedResolver::new_default().await;
-        resolver.lru_cache = None;
+        resolver.cache.lru_cache = None;
         let main_hits = Arc::new(AtomicUsize::new(0));
         let domain_hits = Arc::new(AtomicUsize::new(0));
         let ruleset_hits = Arc::new(AtomicUsize::new(0));
@@ -12733,7 +12587,7 @@ mod tests {
     #[tokio::test]
     async fn dns_rule_set_upstream_failure_does_not_query_public_dns() {
         let mut resolver = EnhancedResolver::new_default().await;
-        resolver.lru_cache = None;
+        resolver.cache.lru_cache = None;
         let public_hits = Arc::new(AtomicUsize::new(0));
         let provider = RuleProviderImpl::new(
             "private-domain".to_owned(),
@@ -12817,7 +12671,7 @@ mod tests {
             id: "geosite-policy",
         });
         let mut resolver = EnhancedResolver::new_default().await;
-        resolver.lru_cache = None;
+        resolver.cache.lru_cache = None;
         resolver.main = vec![Arc::new(CountingClient {
             response: response_with_a(Ipv4Addr::new(198, 51, 100, 21)),
             hits: main_hits.clone(),
@@ -12952,7 +12806,7 @@ mod tests {
             matchers,
             Arc::new(OnceLock::new()),
         );
-        direct.lru_cache = None;
+        direct.cache.lru_cache = None;
 
         let mut query = test_query_with_type(rr::RecordType::A);
         query.queries[0]
@@ -13020,7 +12874,7 @@ mod tests {
             Arc::new(OnceLock::new()),
             registry,
         );
-        direct.lru_cache = None;
+        direct.cache.lru_cache = None;
 
         let mut query = test_query_with_type(rr::RecordType::A);
         query.queries[0]
@@ -13048,7 +12902,7 @@ mod tests {
             })
         });
         let mut resolver = EnhancedResolver::new_default().await;
-        resolver.lru_cache = None;
+        resolver.cache.lru_cache = None;
         let public_hits = Arc::new(AtomicUsize::new(0));
         resolver.main = vec![Arc::new(CountingClient {
             response: response_with_a(Ipv4Addr::new(198, 51, 100, 22)),
@@ -13101,7 +12955,7 @@ mod tests {
     #[tokio::test]
     async fn nameserver_policy_second_upstream_responds_after_first_failure() {
         let mut resolver = EnhancedResolver::new_default().await;
-        resolver.lru_cache = None;
+        resolver.cache.lru_cache = None;
         let selected_hits = Arc::new(AtomicUsize::new(0));
         let public_hits = Arc::new(AtomicUsize::new(0));
         let mut policy = crate::common::trie::StringTrie::new();
@@ -13147,7 +13001,7 @@ mod tests {
     #[tokio::test]
     async fn nameserver_policy_all_upstreams_failed_never_falls_back_to_main() {
         let mut resolver = EnhancedResolver::new_default().await;
-        resolver.lru_cache = None;
+        resolver.cache.lru_cache = None;
         let public_hits = Arc::new(AtomicUsize::new(0));
         let fallback_hits = Arc::new(AtomicUsize::new(0));
         let mut policy = crate::common::trie::StringTrie::new();
@@ -13193,7 +13047,7 @@ mod tests {
     #[tokio::test]
     async fn nameserver_policy_works_without_fallback() {
         let mut resolver = EnhancedResolver::new_default().await;
-        resolver.lru_cache = None;
+        resolver.cache.lru_cache = None;
 
         let policy_hits = Arc::new(AtomicUsize::new(0));
         let main_hits = Arc::new(AtomicUsize::new(0));
