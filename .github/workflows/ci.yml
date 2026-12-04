@@ -260,7 +260,7 @@ jobs:
 
       - name: Cargo fmt
         if: ${{ github.event_name == 'pull_request' }}
-        uses: clechasseur/rs-cargo@62dc8b04d9946cc72018b0c80bd0695ba1f89426 # v5.1.1
+        uses: clechasseur/rs-cargo@95d06e9c9dfee0281fe6450f675ed7a40e551f3f # v5.1.2
         with:
           command: fmt
           args: --all -- --check
@@ -269,7 +269,7 @@ jobs:
 
       - name: Cargo clippy
         if: ${{ github.event_name == 'pull_request' }}
-        uses: clechasseur/rs-cargo@62dc8b04d9946cc72018b0c80bd0695ba1f89426 # v5.1.1
+        uses: clechasseur/rs-cargo@95d06e9c9dfee0281fe6450f675ed7a40e551f3f # v5.1.2
         with:
           tool: ${{ matrix.tool }}
           command: clippy
@@ -278,7 +278,7 @@ jobs:
           CLASH_DOCKER_TEST: "true"
 
       - name: Cargo test
-        uses: clechasseur/rs-cargo@62dc8b04d9946cc72018b0c80bd0695ba1f89426 # v5.1.1
+        uses: clechasseur/rs-cargo@95d06e9c9dfee0281fe6450f675ed7a40e551f3f # v5.1.2
         if: ${{ !matrix.no-test &&  github.event_name == 'pull_request' }}
         with:
           tool: ${{ matrix.tool }}
@@ -291,7 +291,7 @@ jobs:
 
       - name: Cargo build
         if: github.event_name != 'pull_request'
-        uses: clechasseur/rs-cargo@62dc8b04d9946cc72018b0c80bd0695ba1f89426 # v5.1.1
+        uses: clechasseur/rs-cargo@95d06e9c9dfee0281fe6450f675ed7a40e551f3f # v5.1.2
         with:
           tool: ${{ matrix.tool }}
           command: build
@@ -410,7 +410,7 @@ jobs:
           GITHUB_REPO: ${{ github.repository }}
 
       - name: Github stable release
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3
         if: startsWith(github.ref, 'refs/tags/v')
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
@@ -422,7 +422,7 @@ jobs:
             LICENSE*
 
       - name: Github nightly release
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3
         if: startsWith(github.ref, 'refs/heads/master')
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
