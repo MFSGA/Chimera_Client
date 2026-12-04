@@ -127,6 +127,11 @@ S00 原则：不改变任何 DNS 运行时决策，不删除/重命名旧字段�
 
 ### 待推进
 
-- 提取 DNS policy 匹配和查询编排，保留声明顺序及未准备好的 RuleSet/GeoSite 失败关闭行为。
+- 提取 DNS 查询编排，保留声明顺序及未准备好的 RuleSet/GeoSite 失败关闭行为。
 - 评估同一查询的并发合并：须考虑实际出口、上游、规则和 Provider/网络世代及取消恢复；不能只按域名合并。
 - `dns.policy-rules` 继续按现有 S02/S03/S04 边界推进。可信 bootstrap、动态出口及缓存隔离没有接入生产前，保留启动拒绝；完整条件见 [S04 记录](dns-s04a-isolation.md)。
+
+### DNS policy 匹配组件
+
+- `PolicyMatcher` 管理旧 `nameserver-policy` 的域名 trie、有序 GeoSite/RuleSet 分段和注册表，代理节点策略的选择器匹配也移入独立模块。DIRECT 子 resolver 继续共享原先的策略与传输重置所有权。
+- `cargo test -p clash-lib --lib --locked app::dns::resolver::enhanced::tests:: -- --test-threads=1`：223 passed、7 ignored；`cargo check -p clash-lib --locked` 和 `cargo check -p clash-lib --no-default-features --locked` 通过。测试覆盖现有声明顺序、未就绪时拒绝回退、DIRECT 共享及网络重置路径；未覆盖真实网络切换。
