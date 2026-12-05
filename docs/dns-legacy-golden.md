@@ -110,3 +110,46 @@ DNSSEC 单元回归在 `exchange_with_resolver` helper 层覆盖 DO/CD/AD 与 TS
 本地未跟踪文件和 `ref-meow` submodule 的既有改动均保持原样。实现提交 `redacted-client-snapshot-0946` 已通过独立 L2 审查（APPROVE，无阻断发现）；审查指出 safe SRV 请求同时带 AD 且上游返回需清理的地址附加记录时会按既有策略返回 SERVFAIL，这是已记录的 fail-closed 行为。该提交位于本地 `master`，提交时相对 `origin/master` ahead 2，尚未推送。`git verify-commit HEAD` 通过，GPG 签名有效但本地信任级别未知（`%G? = U`）；GitHub Verified 和远端 CI 未核实。
 
 S00 原则：不改变任何 DNS 运行时决策，不删除/重命名旧字段；保护用户未提交文件。提交、审查和 CI 状态必须根据实际执行结果记录，而不是预先标成 pass。
+
+## 2026-12-05：DNS resolver 分层迭代
+
+### 基线与范围
+
+- 2026-12-05 基线：任务分支、`master` 和 `origin/master` 均为 `redacted-client-snapshot-0691`。`master` 工作区已有 `ref-meow` 检出差异，本轮在独立任务工作区操作。
+- 固定 gitlink：`ref` 为 `2f62452678211746348b97e72fee0e78b8dc1b40`，`ref-mihomo` 为 `100ff73ae769c15562d6e174e88bf0da401ec4e2`，`ref-meow` 为 `78eda596eda76d3f4df00aa0cb56a8cad4d3b0c9`。参考目录不属于当前 workspace。
+- 保留现有 DNS 上游、`nameserver-policy`、Proxy Provider 引导解析、Fake-IP、DIRECT 和 `respect-rules` 路径；分层不改变旧配置和网络行为。
+- 对照 `ref-meow/crates/meow-dns/src/{resolver,cache,client}.rs`，以职责划分为参考；缓存实现继续使用本地 Hickory 及既有世代保护，不复制上游代码。
+
+### 缓存组件
+
+- 将普通正、负缓存、Provider 世代缓存与网络重置世代收拢至 `ResolverCache`，将负缓存 TTL、缓存准入和读写辅助方法移入独立文件。网络重置仍先持有 Provider 世代缓存锁，再推进网络世代、清理其他缓存并释放锁。
+- `cargo test -p clash-lib --lib --locked app::dns::resolver::enhanced::tests:: -- --test-threads=1`：重构前后均为 223 passed、7 ignored；`cargo check -p clash-lib --no-default-features --locked`、`cargo fmt --all -- --check` 通过。忽略项依赖真实网络，平台切换和实际 TUN 未在本轮验证。
+
+### 待推进
+
+- 为 DNS 调用链提供可信的实际出口身份/代际快照，之后再评估安全的并发请求合并。
+- `dns.policy-rules` 继续按现有 S02/S03/S04 边界推进。可信 bootstrap、动态出口及缓存隔离没有接入生产前，保留启动拒绝；完整条件见 [S04 记录](dns-s04a-isolation.md)。
+
+### DNS policy 匹配组件
+
+- `PolicyMatcher` 管理旧 `nameserver-policy` 的域名 trie、有序 GeoSite/RuleSet 分段和注册表，代理节点策略的选择器匹配也移入独立模块。DIRECT 子 resolver 继续共享原先的策略与传输重置所有权。
+- `cargo test -p clash-lib --lib --locked app::dns::resolver::enhanced::tests:: -- --test-threads=1`：223 passed、7 ignored；`cargo check -p clash-lib --locked` 和 `cargo check -p clash-lib --no-default-features --locked` 通过。测试覆盖现有声明顺序、未就绪时拒绝回退、DIRECT 共享及网络重置路径；未覆盖真实网络切换。
+
+### DNS 上游查询组件
+
+- 将既有上游竞速、负响应等待及错误聚合移入独立模块，保留 `EnhancedResolver::batch_exchange` 入口供 DHCP 等调用。先前已有的 200 ms 负响应等待、10 秒批次超时和健康计数保持不变。
+- `cargo test -p clash-lib --lib --locked app::dns::resolver::enhanced::tests:: -- --test-threads=1`：223 passed、7 ignored，包含快速负响应、较慢正响应及多个上游失败的回归。测试未覆盖真实公网 DNS。
+
+### DNS 查询编排组件
+
+- 将 `EnhancedResolver` 的查询分类、缓存候选选择/重验、Provider 节点隔离、policy 上游派发、A/AAAA fallback 与代际校验迁入 `enhanced/query.rs`。`enhanced.rs` 保留 resolver 构造、发布/退役、网络重置和公共 `ClashResolver` 接口；查询实现的输入与返回语义未改变。
+- `cargo test -p clash-lib --lib --locked app::dns::resolver::enhanced::tests:: -- --test-threads=1`：226 passed、7 ignored。该模块切分复用所有现有并发、缓存 handoff、Provider ABA、取消与 fallback 回归。
+- 暂不加入请求 singleflight：目前请求入口没有稳定的实际出口/动态代理叶节点身份，缓存隔离里的 Strict DNS key 也没有生产请求路径保证的 pinned egress。按 QNAME 合并可能跨越不同 policy/upstream、Provider 或网络代际；下一步需先定义可验证的出口快照和失效边界，再评估合并。
+
+### DIRECT 子 resolver 的共享传输重置
+
+- 独立审查发现 DIRECT 子 resolver 在共享父级 DNS policy 的域名、GeoSite 或 RuleSet upstream 时，也会再次重置相同客户端。`direct-nameserver-follow-policy: false` 时，子 resolver 的 fallback 同样包装并引用父级 main upstream；父子各自去重，导致底层连接重置两次。此前新增的最小用例在修复前分别复现 `7` 对预期 `4`、`3` 对预期 `2`。
+- 现在只在生产构造将父级 main 交给 DIRECT fallback 时标记其由父级持有；独立 DIRECT fallback 仍由子 resolver 重置。共享 policy segments 与域名 policy 都只由其父级遍历，子 resolver 仍重置自己的 main clients。取消、失败关闭和父子 reset 锁顺序没有改变。
+- `cargo test -p clash-lib --lib --locked app::dns::resolver::enhanced::tests:: -- --test-threads=1`：226 passed、7 ignored；新用例覆盖共享域名/GeoSite/RuleSet policy、共享父级 fallback 以及独立 fallback。
+- `cargo check -p clash-lib --locked`、`cargo check -p clash-lib --no-default-features --locked`、`cargo fmt --all -- --check`、`git diff --check` 通过。
+- `cargo test -p clash-lib --test api_reload_tests --locked dns_owner -- --test-threads=1`：3 passed；`cargo test -p clash-lib --test api_tests --locked network_reset_reports_dns_and_connection_pool_counts -- --exact`：1 passed。集成测试日志有端口占用诊断，但所有过滤到的用例通过。真实物理网卡切换、TUN 与跨平台恢复仍未验证。
