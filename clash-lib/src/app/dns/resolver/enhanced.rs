@@ -120,6 +120,8 @@ pub struct EnhancedResolver {
     main: Vec<ThreadSafeDNSClient>,
 
     fallback: Option<Vec<ThreadSafeDNSClient>>,
+    /// DIRECT fallback aliases the parent's main clients; the parent resets them.
+    fallback_is_parent_shared: bool,
     fallback_domain_filters: Option<Vec<Box<dyn FallbackDomainFilter>>>,
     fallback_ip_filters: Option<Vec<Box<dyn FallbackIPFilter>>>,
 
@@ -259,6 +261,11 @@ impl EnhancedResolver {
         self
     }
 
+    fn with_shared_parent_fallback(mut self) -> Self {
+        self.fallback_is_parent_shared = true;
+        self
+    }
+
     fn with_parent_transport_gate(
         mut self,
         parent_failure: Arc<AtomicBool>,
@@ -308,6 +315,7 @@ impl EnhancedResolver {
             hosts: None,
             main,
             fallback,
+            fallback_is_parent_shared: false,
             fallback_domain_filters: None,
             fallback_ip_filters: None,
             cache: ResolverCache::new(None),
@@ -369,6 +377,7 @@ impl EnhancedResolver {
             .await
             .expect("default DNS client configuration should be valid"),
             fallback: None,
+            fallback_is_parent_shared: false,
             fallback_domain_filters: None,
             fallback_ip_filters: None,
             cache: ResolverCache::new(None),
@@ -467,6 +476,7 @@ impl EnhancedResolver {
             )
             .await?,
             fallback: None,
+            fallback_is_parent_shared: false,
             fallback_domain_filters: None,
             fallback_ip_filters: None,
             cache: ResolverCache::new(None),
@@ -812,7 +822,7 @@ impl EnhancedResolver {
                     cfg.rule_set_policy_registry.clone(),
                 )
             } else {
-                direct
+                direct.with_shared_parent_fallback()
             };
             Some(Arc::new(
                 direct
@@ -884,6 +894,7 @@ impl EnhancedResolver {
             } else {
                 None
             },
+            fallback_is_parent_shared: false,
             fallback_domain_filters: if !cfg.fallback_filter.domain.is_empty() {
                 Some(vec![Box::new(DomainFilter::new(
                     &fallback_domain_patterns,
@@ -2491,7 +2502,9 @@ impl ClashResolver for EnhancedResolver {
         self.health.invalidate();
         self.cache.reset_for_network();
         let mut clients = self.main.clone();
-        if let Some(fallback) = &self.fallback {
+        if !self.fallback_is_parent_shared
+            && let Some(fallback) = &self.fallback
+        {
             clients.extend(fallback.iter().cloned());
         }
         if let Some(proxy_resolver) = &self.proxy_resolver {
@@ -2509,7 +2522,9 @@ impl ClashResolver for EnhancedResolver {
             });
         }
 
-        if let Some(segments) = &self.policy.segments {
+        if !self.policy.is_parent_shared
+            && let Some(segments) = &self.policy.segments
+        {
             for segment in segments.iter() {
                 match segment {
                     PolicySegment::Domains(domains) => {
@@ -3944,6 +3959,103 @@ mod tests {
 
         assert_eq!(primary.reset_transports().await.unwrap(), 1);
         assert_eq!(resets.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn shared_direct_policy_segments_are_reset_only_by_parent() {
+        let domain_resets = Arc::new(AtomicUsize::new(0));
+        let geosite_resets = Arc::new(AtomicUsize::new(0));
+        let ruleset_resets = Arc::new(AtomicUsize::new(0));
+        let direct_resets = Arc::new(AtomicUsize::new(0));
+        let client = |resets: &Arc<AtomicUsize>| -> ThreadSafeDNSClient {
+            Arc::new(ResetCountingClient {
+                resets: Arc::clone(resets),
+            })
+        };
+        let mut domains = crate::common::trie::StringTrie::new();
+        assert!(domains.insert(
+            "protected.example",
+            Arc::new(vec![client(&domain_resets)]),
+        ));
+        let segments = Arc::new(vec![
+            PolicySegment::Domains(domains),
+            PolicySegment::GeoSite {
+                code: "private".to_owned(),
+                clients: vec![client(&geosite_resets)],
+            },
+            PolicySegment::RuleSet {
+                name: "private".to_owned(),
+                clients: vec![client(&ruleset_resets)],
+            },
+        ]);
+        let mut parent = EnhancedResolver::from_clients(vec![], false);
+        parent.policy.segments = Some(Arc::clone(&segments));
+        let direct = EnhancedResolver::direct_with_optional_policy(
+            vec![client(&direct_resets)],
+            vec![],
+            false,
+            true,
+            None,
+        )
+        .with_shared_policy_segments(
+            Some(segments),
+            Arc::clone(&parent.policy.geosite_policy_matchers),
+            Arc::clone(&parent.policy.rule_set_policy_registry),
+        );
+        parent.direct_resolver = Some(Arc::new(direct));
+
+        assert_eq!(parent.reset_transports().await.unwrap(), 4);
+        for count in [domain_resets, geosite_resets, ruleset_resets, direct_resets] {
+            assert_eq!(count.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_direct_fallback_is_reset_only_by_parent() {
+        let main_resets = Arc::new(AtomicUsize::new(0));
+        let direct_resets = Arc::new(AtomicUsize::new(0));
+        let mut parent = EnhancedResolver::from_clients(
+            vec![Arc::new(ResetCountingClient {
+                resets: Arc::clone(&main_resets),
+            })],
+            false,
+        );
+        let direct = EnhancedResolver::direct_with_optional_policy(
+            vec![Arc::new(ResetCountingClient {
+                resets: Arc::clone(&direct_resets),
+            })],
+            parent.main.clone(),
+            false,
+            false,
+            None,
+        )
+        .with_shared_parent_fallback();
+        parent.direct_resolver = Some(Arc::new(direct));
+
+        assert_eq!(parent.reset_transports().await.unwrap(), 2);
+        assert_eq!(main_resets.load(Ordering::SeqCst), 1);
+        assert_eq!(direct_resets.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn standalone_direct_fallback_is_reset_by_child() {
+        let fallback_resets = Arc::new(AtomicUsize::new(0));
+        let direct_resets = Arc::new(AtomicUsize::new(0));
+        let direct = EnhancedResolver::direct_with_optional_policy(
+            vec![Arc::new(ResetCountingClient {
+                resets: Arc::clone(&direct_resets),
+            })],
+            vec![Arc::new(ResetCountingClient {
+                resets: Arc::clone(&fallback_resets),
+            })],
+            false,
+            false,
+            None,
+        );
+
+        assert_eq!(direct.reset_transports().await.unwrap(), 2);
+        assert_eq!(fallback_resets.load(Ordering::SeqCst), 1);
+        assert_eq!(direct_resets.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

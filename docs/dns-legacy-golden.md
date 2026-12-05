@@ -140,3 +140,11 @@ S00 原则：不改变任何 DNS 运行时决策，不删除/重命名旧字段�
 
 - 将既有上游竞速、负响应等待及错误聚合移入独立模块，保留 `EnhancedResolver::batch_exchange` 入口供 DHCP 等调用。先前已有的 200 ms 负响应等待、10 秒批次超时和健康计数保持不变。
 - `cargo test -p clash-lib --lib --locked app::dns::resolver::enhanced::tests:: -- --test-threads=1`：223 passed、7 ignored，包含快速负响应、较慢正响应及多个上游失败的回归。测试未覆盖真实公网 DNS。
+
+### DIRECT 子 resolver 的共享传输重置
+
+- 独立审查发现 DIRECT 子 resolver 在共享父级 DNS policy 的域名、GeoSite 或 RuleSet upstream 时，也会再次重置相同客户端。`direct-nameserver-follow-policy: false` 时，子 resolver 的 fallback 同样包装并引用父级 main upstream；父子各自去重，导致底层连接重置两次。此前新增的最小用例在修复前分别复现 `7` 对预期 `4`、`3` 对预期 `2`。
+- 现在只在生产构造将父级 main 交给 DIRECT fallback 时标记其由父级持有；独立 DIRECT fallback 仍由子 resolver 重置。共享 policy segments 与域名 policy 都只由其父级遍历，子 resolver 仍重置自己的 main clients。取消、失败关闭和父子 reset 锁顺序没有改变。
+- `cargo test -p clash-lib --lib --locked app::dns::resolver::enhanced::tests:: -- --test-threads=1`：226 passed、7 ignored；新用例覆盖共享域名/GeoSite/RuleSet policy、共享父级 fallback 以及独立 fallback。
+- `cargo check -p clash-lib --locked`、`cargo check -p clash-lib --no-default-features --locked`、`cargo fmt --all -- --check`、`git diff --check` 通过。
+- `cargo test -p clash-lib --test api_reload_tests --locked dns_owner -- --test-threads=1`：3 passed；`cargo test -p clash-lib --test api_tests --locked network_reset_reports_dns_and_connection_pool_counts -- --exact`：1 passed。集成测试日志有端口占用诊断，但所有过滤到的用例通过。真实物理网卡切换、TUN 与跨平台恢复仍未验证。
