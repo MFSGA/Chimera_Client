@@ -127,8 +127,7 @@ S00 原则：不改变任何 DNS 运行时决策，不删除/重命名旧字段�
 
 ### 待推进
 
-- 继续整理 DNS 查询编排，保留声明顺序及未准备好的 RuleSet/GeoSite 失败关闭行为。
-- 评估同一查询的并发合并：须考虑实际出口、上游、规则和 Provider/网络世代及取消恢复；不能只按域名合并。
+- 为 DNS 调用链提供可信的实际出口身份/代际快照，之后再评估安全的并发请求合并。
 - `dns.policy-rules` 继续按现有 S02/S03/S04 边界推进。可信 bootstrap、动态出口及缓存隔离没有接入生产前，保留启动拒绝；完整条件见 [S04 记录](dns-s04a-isolation.md)。
 
 ### DNS policy 匹配组件
@@ -140,6 +139,12 @@ S00 原则：不改变任何 DNS 运行时决策，不删除/重命名旧字段�
 
 - 将既有上游竞速、负响应等待及错误聚合移入独立模块，保留 `EnhancedResolver::batch_exchange` 入口供 DHCP 等调用。先前已有的 200 ms 负响应等待、10 秒批次超时和健康计数保持不变。
 - `cargo test -p clash-lib --lib --locked app::dns::resolver::enhanced::tests:: -- --test-threads=1`：223 passed、7 ignored，包含快速负响应、较慢正响应及多个上游失败的回归。测试未覆盖真实公网 DNS。
+
+### DNS 查询编排组件
+
+- 将 `EnhancedResolver` 的查询分类、缓存候选选择/重验、Provider 节点隔离、policy 上游派发、A/AAAA fallback 与代际校验迁入 `enhanced/query.rs`。`enhanced.rs` 保留 resolver 构造、发布/退役、网络重置和公共 `ClashResolver` 接口；查询实现的输入与返回语义未改变。
+- `cargo test -p clash-lib --lib --locked app::dns::resolver::enhanced::tests:: -- --test-threads=1`：226 passed、7 ignored。该模块切分复用所有现有并发、缓存 handoff、Provider ABA、取消与 fallback 回归。
+- 暂不加入请求 singleflight：目前请求入口没有稳定的实际出口/动态代理叶节点身份，缓存隔离里的 Strict DNS key 也没有生产请求路径保证的 pinned egress。按 QNAME 合并可能跨越不同 policy/upstream、Provider 或网络代际；下一步需先定义可验证的出口快照和失效边界，再评估合并。
 
 ### DIRECT 子 resolver 的共享传输重置
 
