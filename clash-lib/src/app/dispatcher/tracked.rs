@@ -980,11 +980,13 @@ impl Drop for TrackedDatagram {
 #[cfg(test)]
 mod flow_context_tests {
     use std::{
-        io,
         net::SocketAddr,
         pin::Pin,
         task::{Context, Poll},
     };
+
+    #[cfg(feature = "hysteria")]
+    use std::io;
 
     #[cfg(feature = "hysteria")]
     use crate::app::dispatcher::OwnedChunkChainedStreamWrapper;

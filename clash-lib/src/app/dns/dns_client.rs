@@ -2327,9 +2327,13 @@ mod dns_comparisons {
         };
         value
     }
+    #[cfg(any(feature = "aws-lc-rs", feature = "ring"))]
     #[tokio::test]
     async fn respect_rules_routes_dns_upstream_hostname_without_second_lookup() {
+        #[cfg(feature = "aws-lc-rs")]
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        #[cfg(all(not(feature = "aws-lc-rs"), feature = "ring"))]
+        let _ = rustls::crypto::ring::default_provider().install_default();
         for net in [
             DNSNetMode::Tcp,
             DNSNetMode::Udp,
