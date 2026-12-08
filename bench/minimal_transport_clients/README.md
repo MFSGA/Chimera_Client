@@ -160,6 +160,11 @@ bootstrap's `hysteria` feature and is diagnostic-only. `raw-concrete` returns
 the concrete HY2 stream before boxing. `raw-concrete-no-udp-rx` uses that same
 TCP stream path while skipping the idle HY2 UDP receive task; use it only for
 TCP-only ablations, since it intentionally cannot receive HY2 UDP datagrams.
+`raw-concrete-chunks` is a download-copy ablation: it takes owned Quinn chunks
+and writes them to the local TCP peer with vectored writes, while preserving a
+64 KiB upload copy loop. It bypasses product traffic accounting and relay
+wrappers, so it measures the copy path only and must not be used as a product
+forwarding mode.
 `raw-concrete-socket2-no-udp-rx` also skips the idle receive task and forces the
 standalone client's socket2 creation plus Tokio-to-Quinn wrapping sequence in
 the Handler. The override is limited to numeric loopback endpoints without an
