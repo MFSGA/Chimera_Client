@@ -54,9 +54,6 @@ use crate::{
     session::{Session, SocksAddr},
 };
 
-#[cfg(not(feature = "transport-bench-api"))]
-use crate::app::dispatcher::ChainedStreamWrapper;
-
 #[derive(Clone)]
 pub struct SalamanderObfs {
     pub key: Vec<u8>,
@@ -1194,7 +1191,6 @@ impl DialWithConnector for Handler {
     }
 }
 
-#[cfg(feature = "transport-bench-api")]
 fn poll_hy2_owned_chunks(
     stream: &mut Box<chimera_hysteria2_core::Hy2TcpStream>,
     cx: &mut std::task::Context<'_>,
@@ -1248,16 +1244,10 @@ impl OutboundHandler for Handler {
             .core_client
             .open_tcp_stream(&conn.authenticated, &sess.destination.to_string())
             .await?;
-        #[cfg(feature = "transport-bench-api")]
         let chained = crate::app::dispatcher::OwnedChunkChainedStreamWrapper::new_with_network_path_id(
             Box::new(stream),
             conn.pool_context.path_id.clone(),
             poll_hy2_owned_chunks,
-        );
-        #[cfg(not(feature = "transport-bench-api"))]
-        let chained = ChainedStreamWrapper::new_with_network_path_id(
-            Box::new(stream),
-            conn.pool_context.path_id.clone(),
         );
         chained.append_to_chain(self.name()).await;
         Ok(Box::new(chained))
@@ -1298,16 +1288,10 @@ impl OutboundHandler for Handler {
             .core_client
             .open_tcp_stream(&conn.authenticated, &sess.destination.to_string())
             .await?;
-        #[cfg(feature = "transport-bench-api")]
         let chained = crate::app::dispatcher::OwnedChunkChainedStreamWrapper::new_with_network_path_id(
             Box::new(stream),
             conn.pool_context.path_id.clone(),
             poll_hy2_owned_chunks,
-        );
-        #[cfg(not(feature = "transport-bench-api"))]
-        let chained = ChainedStreamWrapper::new_with_network_path_id(
-            Box::new(stream),
-            conn.pool_context.path_id.clone(),
         );
         chained.append_to_chain(self.name()).await;
         Ok(Box::new(chained))

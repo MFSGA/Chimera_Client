@@ -17,14 +17,15 @@ use anyhow::{Context, anyhow, ensure};
 use serde::de::DeserializeOwned;
 use serde_yaml::Value;
 
-#[cfg(all(feature = "hysteria", feature = "transport-bench-api"))]
-use crate::common::io::copy_bidirectional_with_report_owned_chunks;
 use crate::{
     app::{
         dispatcher::{BoxedChainedStream, StatisticsManager, TrackedStream},
         dns::{SystemResolver, ThreadSafeDNSResolver},
     },
-    common::io::{ShutdownMode, copy_bidirectional_with_report},
+    common::io::{
+        ShutdownMode, copy_bidirectional_with_report,
+        copy_bidirectional_with_report_copy,
+    },
     proxy::OutboundHandler,
     session::{Network, Session, SocksAddr, Type},
 };
@@ -235,7 +236,7 @@ impl Client {
             .clone();
         let mut tracked = TrackedStream::new(outbound, manager, session, None).await;
         let inbound = Box::new(inbound) as Box<dyn crate::proxy::ClientStream>;
-        copy_bidirectional_with_report(
+        copy_bidirectional_with_report_copy(
             inbound,
             &mut tracked,
             buffer_size,
@@ -248,10 +249,11 @@ impl Client {
         .map_err(std::io::Error::other)
     }
 
-    /// Run the product tracked relay with owned receive chunks when the
-    /// connected outbound transport exposes that capability. This remains a
-    /// benchmark-only path until its complete workload is compared with the
-    /// regular product relay.
+    /// Exercise the product tracked relay's automatic owned-chunk selection
+    /// when the connected outbound transport exposes that capability. This
+    /// helper is benchmark-only; the selected relay path is also used by the
+    /// normal product build. Use `copy_tcp_with_product_tracking` to force the
+    /// buffered-copy baseline.
     #[cfg(all(feature = "hysteria", feature = "transport-bench-api"))]
     pub async fn copy_tcp_with_product_tracking_owned_chunks(
         &self,
@@ -269,7 +271,7 @@ impl Client {
             .clone();
         let mut tracked = TrackedStream::new(outbound, manager, session, None).await;
         let inbound = Box::new(inbound) as Box<dyn crate::proxy::ClientStream>;
-        copy_bidirectional_with_report_owned_chunks(
+        copy_bidirectional_with_report(
             inbound,
             &mut tracked,
             buffer_size,
