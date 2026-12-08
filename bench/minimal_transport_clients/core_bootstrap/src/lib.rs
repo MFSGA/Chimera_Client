@@ -7,12 +7,21 @@ use std::{
     process,
 };
 
+#[cfg(feature = "hysteria")]
+use std::io::IoSlice;
+#[cfg(feature = "hysteria")]
+use bytes::Bytes;
 use clash_lib::transport_bench::Client;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
 };
+#[cfg(feature = "hysteria")]
+use tokio::io::AsyncWrite;
 use tracing_subscriber::EnvFilter;
+
+#[cfg(feature = "hysteria")]
+const MAX_QUIC_READ_CHUNKS: usize = 8;
 
 pub type ClientFactory = fn(&Path, &str) -> anyhow::Result<Client>;
 
@@ -33,6 +42,8 @@ enum RelayMode {
     RawCore,
     #[cfg(feature = "hysteria")]
     RawConcrete,
+    #[cfg(feature = "hysteria")]
+    RawConcreteChunks,
     #[cfg(feature = "hysteria")]
     RawConcreteNoUdpRx,
     #[cfg(feature = "hysteria")]
@@ -81,7 +92,7 @@ impl Arguments {
                 }
                 Some("--relay-mode") => {
                     let available_modes = if cfg!(feature = "hysteria") {
-                        "tokio, product-copy, raw-core, raw-concrete, raw-concrete-no-udp-rx, or raw-concrete-socket2-no-udp-rx"
+                        "tokio, product-copy, raw-core, raw-concrete, raw-concrete-chunks, raw-concrete-no-udp-rx, or raw-concrete-socket2-no-udp-rx"
                     } else {
                         "tokio or product-copy"
                     };
@@ -101,6 +112,8 @@ impl Arguments {
                         "raw-core" => RelayMode::RawCore,
                         #[cfg(feature = "hysteria")]
                         "raw-concrete" => RelayMode::RawConcrete,
+                        #[cfg(feature = "hysteria")]
+                        "raw-concrete-chunks" => RelayMode::RawConcreteChunks,
                         #[cfg(feature = "hysteria")]
                         "raw-concrete-no-udp-rx" => RelayMode::RawConcreteNoUdpRx,
                         #[cfg(feature = "hysteria")]
@@ -301,6 +314,54 @@ async fn handle_connection(
             Ok(())
         }
         #[cfg(feature = "hysteria")]
+        RelayMode::RawConcreteChunks => {
+            let outbound = match client
+                .connect_tcp_concrete_hysteria_for_bench(source, destination)
+                .await
+            {
+                Ok(outbound) => outbound,
+                Err(error) => {
+                    let _ = write_reply(&mut client_stream, 1).await;
+                    return Err(error);
+                }
+            };
+            write_reply(&mut client_stream, 0).await?;
+            let (mut send, mut recv) = outbound.into_bench_parts();
+            let (mut tcp_reader, mut tcp_writer) = client_stream.into_split();
+
+            let upload = async move {
+                let mut buffer = vec![0u8; 64 * 1024];
+                loop {
+                    let read = tcp_reader.read(&mut buffer).await?;
+                    if read == 0 {
+                        break;
+                    }
+                    send.write_all(&buffer[..read]).await?;
+                }
+                send.shutdown().await
+            };
+
+            let download = async move {
+                let mut chunks: [Bytes; MAX_QUIC_READ_CHUNKS] =
+                    std::array::from_fn(|_| Bytes::new());
+                loop {
+                    let count = recv
+                        .read_chunks(&mut chunks)
+                        .await
+                        .map_err(io::Error::other)?;
+                    let Some(count) = count else {
+                        break;
+                    };
+                    write_chunks_vectored(&mut tcp_writer, &chunks[..count]).await?;
+                    chunks.fill(Bytes::new());
+                }
+                tcp_writer.shutdown().await
+            };
+
+            tokio::try_join!(upload, download)?;
+            Ok(())
+        }
+        #[cfg(feature = "hysteria")]
         RelayMode::RawConcreteNoUdpRx | RelayMode::RawConcreteSocket2NoUdpRx => {
             let mut outbound = match client
                 .connect_tcp_concrete_hysteria_for_bench(source, destination)
@@ -335,6 +396,8 @@ impl std::fmt::Display for RelayMode {
             #[cfg(feature = "hysteria")]
             Self::RawConcrete => f.write_str("raw-concrete"),
             #[cfg(feature = "hysteria")]
+            Self::RawConcreteChunks => f.write_str("raw-concrete-chunks"),
+            #[cfg(feature = "hysteria")]
             Self::RawConcreteNoUdpRx => f.write_str("raw-concrete-no-udp-rx"),
             #[cfg(feature = "hysteria")]
             Self::RawConcreteSocket2NoUdpRx => {
@@ -342,6 +405,64 @@ impl std::fmt::Display for RelayMode {
             }
         }
     }
+}
+
+#[cfg(feature = "hysteria")]
+async fn write_chunks_vectored<'a, W>(
+    writer: &mut W,
+    chunks: &'a [Bytes],
+) -> io::Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    let mut chunk_index = 0;
+    let mut chunk_offset = 0;
+    let mut slices: [IoSlice<'a>; MAX_QUIC_READ_CHUNKS] =
+        std::array::from_fn(|_| IoSlice::new(&[]));
+
+    while chunk_index < chunks.len() {
+        let mut slice_count = 0;
+        for (index, chunk) in chunks.iter().enumerate().skip(chunk_index) {
+            let offset = if index == chunk_index {
+                chunk_offset
+            } else {
+                0
+            };
+            if offset < chunk.len() {
+                slices[slice_count] = IoSlice::new(&chunk[offset..]);
+                slice_count += 1;
+            }
+        }
+        if slice_count == 0 {
+            return Ok(());
+        }
+
+        let written = writer.write_vectored(&slices[..slice_count]).await?;
+        if written == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "vectored QUIC chunk write returned zero",
+            ));
+        }
+
+        let mut remaining = written;
+        while chunk_index < chunks.len() {
+            let chunk_remaining =
+                chunks[chunk_index].len().saturating_sub(chunk_offset);
+            if remaining < chunk_remaining {
+                chunk_offset += remaining;
+                break;
+            }
+            remaining -= chunk_remaining;
+            chunk_index += 1;
+            chunk_offset = 0;
+            if remaining == 0 {
+                break;
+            }
+        }
+    }
+
+    Ok(())
 }
 
 async fn read_connect_request(stream: &mut TcpStream) -> io::Result<SocketAddr> {
@@ -411,6 +532,31 @@ mod tests {
     use super::{Arguments, RelayMode};
     use std::{ffi::OsString, net::SocketAddr};
 
+    #[cfg(feature = "hysteria")]
+    #[tokio::test]
+    async fn vectored_chunk_write_retries_partial_writes() {
+        use super::write_chunks_vectored;
+        use bytes::Bytes;
+        use tokio::io::{AsyncReadExt, duplex};
+
+        let chunks = [
+            Bytes::from_static(b"abc"),
+            Bytes::from_static(b"defghijk"),
+            Bytes::from_static(b"lmno"),
+        ];
+        let (mut writer, mut reader) = duplex(5);
+        let mut received = [0u8; 15];
+
+        let (write_result, read_result) = tokio::join!(
+            write_chunks_vectored(&mut writer, &chunks),
+            reader.read_exact(&mut received),
+        );
+
+        write_result.expect("all QUIC chunks should be written");
+        read_result.expect("all vectored bytes should be received");
+        assert_eq!(&received, b"abcdefghijklmno");
+    }
+
     fn parse_with_listen(listen: Option<&str>) -> Result<Arguments, String> {
         let mut args = vec![
             OsString::from("--config"),
@@ -475,6 +621,23 @@ mod tests {
                 .expect("raw-concrete mode should parse");
         #[cfg(feature = "hysteria")]
         assert_eq!(raw_concrete.relay_mode, RelayMode::RawConcrete);
+
+        #[cfg(feature = "hysteria")]
+        let raw_concrete_chunks = [
+            "--config",
+            "benchmark.yaml",
+            "--proxy-name",
+            "bench",
+            "--relay-mode",
+            "raw-concrete-chunks",
+        ]
+        .map(OsString::from);
+        #[cfg(feature = "hysteria")]
+        let raw_concrete_chunks =
+            Arguments::parse(raw_concrete_chunks, "127.0.0.1:1080".parse().unwrap())
+                .expect("raw-concrete-chunks mode should parse");
+        #[cfg(feature = "hysteria")]
+        assert_eq!(raw_concrete_chunks.relay_mode, RelayMode::RawConcreteChunks);
 
         #[cfg(feature = "hysteria")]
         let raw_concrete_no_udp_rx = [

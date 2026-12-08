@@ -178,7 +178,7 @@ zero_copy = []
 tls = []
 
 extended-health-check = []
-transport-bench-api = []
+transport-bench-api = ["chimera-hysteria2-core?/bench-api"]
 splice-diagnostics = ["chimera-reality-core/splice-diagnostics"]
 
 aws-lc-rs = [
