@@ -715,6 +715,7 @@ name = "chimera-transport-bench-bootstrap"
 version = "0.29.1"
 dependencies = [
  "anyhow",
+ "bytes",
  "clash-lib",
  "tokio",
  "tracing-subscriber",

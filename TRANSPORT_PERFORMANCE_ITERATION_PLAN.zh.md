@@ -18,6 +18,7 @@
 | 1b | 修正 HY2 上下行速率独立解析及认证协商 | Client converter、HY2 auth/controller | 仅上行、仅下行、双向和 auto 四组行为对齐固定官方实现 | 代码及定向验证完成 |
 | 2 | 普通直连将已按路由/网卡/mark 选出的 UDP socket 原生交给 Quinn | Client connector、HY2 建连 | 对照通用适配器提升吞吐并降低 CPU；覆盖切网、保护、代理链、混淆和平台回退 | Linux 回环 A/B 显著改善上传和 CPU；组合兼容与 remote-host 远端待补 |
 | 2a | Linux 直连 HY2 在未显式设值时，q4+ 自动请求 1 MiB UDP 接收缓冲 | Client connector、HY2 建连 | 与旧二进制 ABBA；校验 socket 实际值和内容；检查 API/全双工及真实线路边界 | 旧 32 KiB Server 回环最高 +32.8%；更新 Server 与官方 Server 下无稳定吞吐增益、socket drops 显著减少；暂作丢包缓解候选，remote-host 复核后再决定默认策略 |
+| 2c | 以 Quinn `read_chunks` + vectored write 诊断 HY2 下载拷贝成本 | Client HY2 stream、隔离 benchmark relay | 固定连接池和并发，比较有效吞吐、CPU/GiB、内存、UDP drops 与 API 尾延迟；确认是否能保留产品跟踪和关闭语义 | 回环原始 relay 下载 +4.66%；上传差异在噪声内。当前只证明隔离数据拷贝路径有潜力，产品 `TrackedStream` 路径尚未验证，未产品化；详见[owned-chunks 结果](bench/minimal_transport_clients/RESULTS_HY2_OWNED_CHUNKS_2026-12-09.md) |
 | 3 | HY2 连接、认证、驱动、取消及路径代际收敛为单个会话所有者 | Client HY2 lifecycle | 并发冷启动只产生必要握手；切网后旧槽不能复用；取消、重连及 UDP 亲和性通过 | 待执行 |
 | 4 | 在现有可配置 K=1–8 固定 QUIC 会话池上验证并发扩池策略 | Client HY2 pool | 保留低并发资源开销；多流接近 q4/q8 吞吐；API p95/p99、RSS、切网和失败恢复达标 | 固定池已实现；q1/q4/q8 本机对照完成；按并发扩缩待设计 |
 | 5a | 服务端 HY2 relay copy buffer 按方向设置：QUIC→TCP 128 KiB、TCP→QUIC 32 KiB | Server H3RawStream ↔ TCP relay | 反向顺序 ABBA 比较上传/下载、CPU、API p95/p99、正确性与并发内存 | 64 路 API 混合负载改善尾延迟；256 路上传 +22.4%，内存增量符合估算；512 路吞吐不确定；remote-host/WAN、1000 路与长时内存待测 |
@@ -147,3 +148,19 @@
 - GSO ABBA 固定 Server 128/32 KiB relay buffer、Client、源站和发生器；64 路全双工、每流上下行各 64 MiB、每格至少 15 秒，顺序开→关→关→开，四格都通过双向 1 MiB 内容校验。GSO 开启上传/下载中位数为 13.092/10.728 Gbit/s，关闭为 12.765/4.777 Gbit/s；关闭 GSO 后下载低 55.5%，上传低 2.5%。独立 Quinn 计数诊断中，开启的 `tx_packets/tx_ios` 中位数 6.326，关闭为 1.000。
 - GRO ABBA 使用隔离的 `quinn-udp 0.5.14` 副本，只跳过 Server 活动 UDP socket 的 `UDP_GRO` 设置；其它条件、全双工负载、轮换顺序和内容校验相同。GRO 开启上传/下载中位数为 12.996/10.804 Gbit/s，关闭为 6.237/10.585 Gbit/s；关闭 GRO 后上传低 52.0%，下载低 2.0%。`udp_rx.ios` 是连接层解码包计数，不能证明内核 GRO；结论只取自该单变量开关 ABBA。
 - 这些 loopback 结果说明 Linux Server 的 GSO/GRO 默认路径已经在关键方向带来明显吞吐收益，因此没有给生产代码增加冗余开关或改默认值。所有开关版均为临时隔离构建，不进入产品源码；GSO/GRO 收益是否能在 remote-host/WAN 重现仍待验证。
+
+**阶段 2c，风险 L2。2026-12-09 Linux loopback owned-chunks 诊断**
+
+- 目标：根据 Client 下载方向 profile 中 Quinn 接收拷贝的采样热点，判断把 `RecvStream::read_chunks` 返回的 owned `Bytes` 直接 vectored-write 到本地 TCP，是否值得尝试进入产品 relay。
+- 实现只增加 benchmark feature API 和 `raw-concrete-chunks` 诊断模式；默认产品 relay、HY2 拥塞控制、服务端和其他传输均未改变。独立 Reviewer 对最终代码 diff 给出 `APPROVE_WITH_EVIDENCE`；审查发现的 HY2 专用导入 feature gate 与 Bytes 尾槽保留问题已修复。错误注入/取消路径未专门测试。
+- 两种模式均通过 512 路 × 1 MiB 的完整内容 smoke。正式测量每格 512 条并发流、所选方向合计 8 GiB，5 次/模式，交错顺序 ABBA、BAAB、AB；4 条 API keepalive worker 各 10 请求/秒。正式吞吐轮的内容校验不是完整哈希校验，因此结果只与单独的 full-verify smoke 配套解读。
+- Client 二进制 SHA-256 `f47e7978313bc40acccb25e71bbaf561ffa1554ec36d46445318b7d64009623b`，基于 Client `redacted-client-snapshot-0251` 加本地 benchmark-only diff；Server 是 `redacted-server-snapshot-0670`，二进制 SHA-256 `b430f547746f072446308b4da73390d0a957c7e9395079d810b3ef3dc7560059`。Linux loopback、8 个逻辑 CPU 亲和、HY2 TLS/H3、q4、512 流、64 KiB 上传缓冲、请求 1 MiB UDP 接收缓冲；`ss` 读到 Client/Server socket 接收缓冲分别为 2 MiB / 8 MiB。未开 profiler。
+
+| 测量方向 | `raw-concrete` 中位数 | `raw-concrete-chunks` 中位数 | 差异 | CV（基线 / 候选） | CPU 秒/GiB（Client / Server，基线→候选） | API p95/p99 中位数（基线→候选） |
+|---|---:|---:|---:|---:|---:|---:|
+| 下载 | 9.485 Gbit/s | 9.926 Gbit/s | +4.66% | 1.85% / 1.38% | 2.053/2.215 → 2.059/2.165 | 281.6/483.9 → 291.8/560.1 ms |
+| 上传 | 10.597 Gbit/s | 10.967 Gbit/s | +3.48% | 4.29% / 4.54% | 2.264/1.661 → 2.266/1.701 | 487.9/777.9 → 464.4/862.0 ms |
+
+- 每种模式每个方向均完成 2,560 条连接、API 错误为 0。下载客户端 HWM 中位数 267.3→195.4 MiB，Client UDP drops 61,142→58,461；上传 Server HWM 201.2→200.5 MiB，Server UDP drops 3,168→3,864。所有这些都是 5 轮中位数。
+- 下载各交错分段的中位数提升约 +5.7% 至 +6.5%，支持“隔离下载数据路径存在可复现收益”；但 API p95/p99 点估计分别升高约 3.6%/15.7%，且 CPU/GiB 基本不变。上传差异小于轮间波动，三个分段的差值方向不一致，不能认定为收益。
+- **决策：不把该路径直接并入产品 relay。** 两个诊断模式都在 `ChainedStreamWrapper` / `TrackedStream` 之前分流；它们没有验证产品流量统计、`TrafficProof`、close notification、方向 idle timeout、HTTP CONNECT `FlushOnly` 或完整 relay 取消语义。下一步先为产品 relay 设计能保留这些契约的 HY2 owned-chunk 能力，再用同一混合负载做产品路径 A/B；如成本或 API 尾延迟退化明显则放弃该方案。此结果不代表 remote-host/WAN、其他 Client 或真实应用提升。

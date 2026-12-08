@@ -459,6 +459,17 @@ pub struct Hy2TcpStream {
     recv: quinn::RecvStream,
 }
 
+impl Hy2TcpStream {
+    /// Consume the stream into its QUIC halves for isolated transport benchmarks.
+    ///
+    /// Product forwarding should keep using the `AsyncRead`/`AsyncWrite` facade
+    /// so the normal relay and traffic accounting remain in effect.
+    #[cfg(feature = "bench-api")]
+    pub fn into_bench_parts(self) -> (quinn::SendStream, quinn::RecvStream) {
+        (self.send, self.recv)
+    }
+}
+
 impl std::fmt::Debug for Hy2TcpStream {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.debug_struct("Hy2TcpStream").finish()

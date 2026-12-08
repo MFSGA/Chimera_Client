@@ -11,6 +11,7 @@ hysteria = ["clash-lib/hysteria"]
 
 [dependencies]
 anyhow = "1"
+bytes = "1"
 clash-lib = { path = "../../../clash-lib", default-features = false, features = ["transport-bench-api"] }
 tokio = { version = "1", features = ["io-util", "net", "rt-multi-thread"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
