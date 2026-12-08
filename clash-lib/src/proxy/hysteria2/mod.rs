@@ -35,7 +35,7 @@ use crate::{
     app::{
         dispatcher::{
             BoxedChainedDatagram, BoxedChainedStream, ChainedDatagram,
-            ChainedDatagramWrapper, ChainedStream, ChainedStreamWrapper,
+            ChainedDatagramWrapper, ChainedStream,
         },
         dns::ThreadSafeDNSResolver,
     },
@@ -53,6 +53,9 @@ use crate::{
     },
     session::{Session, SocksAddr},
 };
+
+#[cfg(not(feature = "transport-bench-api"))]
+use crate::app::dispatcher::ChainedStreamWrapper;
 
 #[derive(Clone)]
 pub struct SalamanderObfs {
@@ -1191,6 +1194,15 @@ impl DialWithConnector for Handler {
     }
 }
 
+#[cfg(feature = "transport-bench-api")]
+fn poll_hy2_owned_chunks(
+    stream: &mut Box<chimera_hysteria2_core::Hy2TcpStream>,
+    cx: &mut std::task::Context<'_>,
+    chunks: &mut [Bytes],
+) -> std::task::Poll<io::Result<Option<usize>>> {
+    stream.poll_read_chunks(cx, chunks)
+}
+
 #[async_trait::async_trait]
 impl OutboundHandler for Handler {
     fn name(&self) -> &str {
@@ -1236,6 +1248,13 @@ impl OutboundHandler for Handler {
             .core_client
             .open_tcp_stream(&conn.authenticated, &sess.destination.to_string())
             .await?;
+        #[cfg(feature = "transport-bench-api")]
+        let chained = crate::app::dispatcher::OwnedChunkChainedStreamWrapper::new_with_network_path_id(
+            Box::new(stream),
+            conn.pool_context.path_id.clone(),
+            poll_hy2_owned_chunks,
+        );
+        #[cfg(not(feature = "transport-bench-api"))]
         let chained = ChainedStreamWrapper::new_with_network_path_id(
             Box::new(stream),
             conn.pool_context.path_id.clone(),
@@ -1279,6 +1298,13 @@ impl OutboundHandler for Handler {
             .core_client
             .open_tcp_stream(&conn.authenticated, &sess.destination.to_string())
             .await?;
+        #[cfg(feature = "transport-bench-api")]
+        let chained = crate::app::dispatcher::OwnedChunkChainedStreamWrapper::new_with_network_path_id(
+            Box::new(stream),
+            conn.pool_context.path_id.clone(),
+            poll_hy2_owned_chunks,
+        );
+        #[cfg(not(feature = "transport-bench-api"))]
         let chained = ChainedStreamWrapper::new_with_network_path_id(
             Box::new(stream),
             conn.pool_context.path_id.clone(),

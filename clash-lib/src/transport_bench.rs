@@ -17,6 +17,8 @@ use anyhow::{Context, anyhow, ensure};
 use serde::de::DeserializeOwned;
 use serde_yaml::Value;
 
+#[cfg(all(feature = "hysteria", feature = "transport-bench-api"))]
+use crate::common::io::copy_bidirectional_with_report_owned_chunks;
 use crate::{
     app::{
         dispatcher::{BoxedChainedStream, StatisticsManager, TrackedStream},
@@ -234,6 +236,40 @@ impl Client {
         let mut tracked = TrackedStream::new(outbound, manager, session, None).await;
         let inbound = Box::new(inbound) as Box<dyn crate::proxy::ClientStream>;
         copy_bidirectional_with_report(
+            inbound,
+            &mut tracked,
+            buffer_size,
+            std::time::Duration::from_secs(10),
+            std::time::Duration::from_secs(10),
+            ShutdownMode::HalfClose,
+        )
+        .await
+        .map(|_| ())
+        .map_err(std::io::Error::other)
+    }
+
+    /// Run the product tracked relay with owned receive chunks when the
+    /// connected outbound transport exposes that capability. This remains a
+    /// benchmark-only path until its complete workload is compared with the
+    /// regular product relay.
+    #[cfg(all(feature = "hysteria", feature = "transport-bench-api"))]
+    pub async fn copy_tcp_with_product_tracking_owned_chunks(
+        &self,
+        inbound: TcpStream,
+        outbound: BoxedChainedStream,
+        source: SocketAddr,
+        destination: SocketAddr,
+        buffer_size: usize,
+    ) -> std::io::Result<()> {
+        let session = tcp_session(source, destination);
+        let manager = self
+            .statistics
+            .get_or_init(|| async { StatisticsManager::new() })
+            .await
+            .clone();
+        let mut tracked = TrackedStream::new(outbound, manager, session, None).await;
+        let inbound = Box::new(inbound) as Box<dyn crate::proxy::ClientStream>;
+        copy_bidirectional_with_report_owned_chunks(
             inbound,
             &mut tracked,
             buffer_size,

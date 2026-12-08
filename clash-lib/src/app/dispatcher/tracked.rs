@@ -1,6 +1,8 @@
 use std::{io, pin::Pin, sync::Arc, task::Poll};
 
 use async_trait::async_trait;
+#[cfg(all(feature = "hysteria", feature = "transport-bench-api"))]
+use bytes::Bytes;
 use downcast_rs::{Downcast, impl_downcast};
 use futures::{Sink, Stream};
 use tokio::{
@@ -44,6 +46,22 @@ pub trait ChainedStream: ProxyStream + Downcast {
     /// platform-owned or already-established transport).
     fn network_path_ids(&self) -> Vec<NetworkPathId> {
         Vec::new()
+    }
+    /// Whether this stream can yield owned receive chunks without copying
+    /// them into an `AsyncRead` buffer.
+    #[cfg(all(feature = "hysteria", feature = "transport-bench-api"))]
+    fn supports_owned_chunk_read(&self) -> bool {
+        false
+    }
+    /// Poll an optional owned-chunk receive path. Streams without this
+    /// capability keep using the ordinary `AsyncRead` relay.
+    #[cfg(all(feature = "hysteria", feature = "transport-bench-api"))]
+    fn poll_read_owned_chunks(
+        &mut self,
+        _cx: &mut std::task::Context<'_>,
+        _chunks: &mut [Bytes],
+    ) -> Poll<io::Result<Option<usize>>> {
+        Poll::Ready(Err(io::ErrorKind::Unsupported.into()))
     }
     async fn append_to_chain(&self, name: &str);
 }
@@ -97,6 +115,111 @@ impl<T> ChainedStreamWrapper<T> {
 
     pub fn inner_mut(&mut self) -> &mut T {
         &mut self.inner
+    }
+}
+
+#[cfg(all(feature = "hysteria", feature = "transport-bench-api"))]
+pub(crate) type PollOwnedChunks<T> = for<'cx> fn(
+    &mut T,
+    &mut std::task::Context<'cx>,
+    &mut [Bytes],
+) -> Poll<io::Result<Option<usize>>>;
+
+/// Chained stream wrapper for transports that can expose owned receive chunks.
+/// The ordinary wrapper remains zero-overhead for all other stream types.
+#[cfg(all(feature = "hysteria", feature = "transport-bench-api"))]
+pub(crate) struct OwnedChunkChainedStreamWrapper<T> {
+    inner: ChainedStreamWrapper<T>,
+    poll_owned_chunks: PollOwnedChunks<T>,
+}
+
+#[cfg(all(feature = "hysteria", feature = "transport-bench-api"))]
+impl<T> OwnedChunkChainedStreamWrapper<T> {
+    pub(crate) fn new_with_network_path_id(
+        inner: T,
+        network_path_id: Option<NetworkPathId>,
+        poll_owned_chunks: PollOwnedChunks<T>,
+    ) -> Self {
+        Self {
+            inner: ChainedStreamWrapper::new_with_network_path_id(
+                inner,
+                network_path_id,
+            ),
+            poll_owned_chunks,
+        }
+    }
+}
+
+#[cfg(all(feature = "hysteria", feature = "transport-bench-api"))]
+#[async_trait]
+impl<T> ChainedStream for OwnedChunkChainedStreamWrapper<T>
+where
+    T: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
+{
+    fn chain(&self) -> &ProxyChain {
+        self.inner.chain()
+    }
+
+    fn network_path_ids(&self) -> Vec<NetworkPathId> {
+        self.inner.network_path_ids()
+    }
+
+    fn supports_owned_chunk_read(&self) -> bool {
+        true
+    }
+
+    fn poll_read_owned_chunks(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+        chunks: &mut [Bytes],
+    ) -> Poll<io::Result<Option<usize>>> {
+        (self.poll_owned_chunks)(self.inner.inner_mut(), cx, chunks)
+    }
+
+    async fn append_to_chain(&self, name: &str) {
+        self.inner.append_to_chain(name).await;
+    }
+}
+
+#[cfg(all(feature = "hysteria", feature = "transport-bench-api"))]
+impl<T> AsyncRead for OwnedChunkChainedStreamWrapper<T>
+where
+    T: AsyncRead + Unpin,
+{
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+#[cfg(all(feature = "hysteria", feature = "transport-bench-api"))]
+impl<T> AsyncWrite for OwnedChunkChainedStreamWrapper<T>
+where
+    T: AsyncWrite + Unpin,
+{
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
 
@@ -274,6 +397,54 @@ impl TrackedStream {
 
     pub fn inner_mut(&mut self) -> &mut BoxedChainedStream {
         &mut self.inner
+    }
+
+    #[cfg(all(feature = "hysteria", feature = "transport-bench-api"))]
+    pub(crate) fn supports_owned_chunk_read(&self) -> bool {
+        self.inner.supports_owned_chunk_read()
+    }
+
+    #[cfg(all(feature = "hysteria", feature = "transport-bench-api"))]
+    pub(crate) fn poll_read_owned_chunks(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+        chunks: &mut [Bytes],
+    ) -> Poll<io::Result<Option<usize>>> {
+        match self.close_notify.try_recv() {
+            Ok(_) | Err(TryRecvError::Closed) => {
+                return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+            }
+            Err(TryRecvError::Empty) => {}
+        }
+
+        let result = self.inner.poll_read_owned_chunks(cx, chunks);
+        if let Poll::Ready(Ok(Some(count))) = &result {
+            if *count == 0 || *count > chunks.len() {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "owned-chunk reader returned an invalid chunk count",
+                )));
+            }
+            let received: usize = chunks[..*count].iter().map(Bytes::len).sum();
+            if received > 0 {
+                if let Some(proof) = &self.traffic_proof {
+                    proof.received(received);
+                }
+                self.manager.push_downloaded(received);
+                self.tracker.download_total.fetch_add(
+                    received as u64,
+                    std::sync::atomic::Ordering::Release,
+                );
+                if self.tracker.session_holder.inbound_user.is_some() {
+                    self.tracker.user_download.fetch_add(
+                        received as u64,
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                }
+            }
+        }
+
+        result
     }
 
     #[cfg(all(target_os = "linux", feature = "zero_copy"))]
@@ -809,11 +980,14 @@ impl Drop for TrackedDatagram {
 #[cfg(test)]
 mod flow_context_tests {
     use std::{
+        io,
         net::SocketAddr,
         pin::Pin,
         task::{Context, Poll},
     };
 
+    #[cfg(all(feature = "hysteria", feature = "transport-bench-api"))]
+    use crate::app::dispatcher::OwnedChunkChainedStreamWrapper;
     use crate::{
         app::{
             dispatcher::{StatisticsManager, tracked::ChainedStreamWrapper},
@@ -821,12 +995,38 @@ mod flow_context_tests {
         },
         session::{Network, Session, SocksAddr, Type},
     };
+    #[cfg(all(feature = "hysteria", feature = "transport-bench-api"))]
+    use bytes::Bytes;
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
     use super::{
         BoxedChainedDatagram, BoxedChainedStream, ChainedDatagramWrapper,
         TrackedDatagram, TrackedStream,
     };
+
+    #[cfg(all(feature = "hysteria", feature = "transport-bench-api"))]
+    fn poll_duplex_owned_chunks(
+        stream: &mut tokio::io::DuplexStream,
+        cx: &mut Context<'_>,
+        chunks: &mut [Bytes],
+    ) -> Poll<io::Result<Option<usize>>> {
+        if chunks.is_empty() {
+            return Poll::Ready(Err(io::ErrorKind::InvalidInput.into()));
+        }
+        let mut storage = [0; 64];
+        let mut read_buf = ReadBuf::new(&mut storage);
+        match Pin::new(stream).poll_read(cx, &mut read_buf) {
+            Poll::Ready(Ok(())) if read_buf.filled().is_empty() => {
+                Poll::Ready(Ok(None))
+            }
+            Poll::Ready(Ok(())) => {
+                chunks[0] = Bytes::copy_from_slice(read_buf.filled());
+                Poll::Ready(Ok(Some(1)))
+            }
+            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+            Poll::Pending => Poll::Pending,
+        }
+    }
 
     struct IdleDatagram;
 
@@ -969,6 +1169,48 @@ mod flow_context_tests {
         let summary = manager.summary().await;
         assert_eq!(summary.download_total, 4);
         assert_eq!(summary.upload_total, 2);
+    }
+
+    #[cfg(all(feature = "hysteria", feature = "transport-bench-api"))]
+    #[tokio::test]
+    async fn tracked_stream_counts_owned_chunks_and_authenticated_user_bytes() {
+        let manager = StatisticsManager::new();
+        let (io, mut peer) = tokio::io::duplex(64);
+        let inner: BoxedChainedStream =
+            Box::new(OwnedChunkChainedStreamWrapper::new_with_network_path_id(
+                io,
+                None,
+                poll_duplex_owned_chunks,
+            ));
+        let session = Session {
+            inbound_user: Some("alice".to_owned()),
+            ..Default::default()
+        };
+        let mut tracked =
+            TrackedStream::new(inner, manager.clone(), session, None).await;
+        let tracker = tracked.tracker_info();
+        let mut chunks: [Bytes; 2] = std::array::from_fn(|_| Bytes::new());
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+
+        peer.write_all(b"owned").await.expect("fixture payload");
+        assert!(matches!(
+            tracked.poll_read_owned_chunks(&mut cx, &mut chunks),
+            Poll::Ready(Ok(Some(1)))
+        ));
+        assert_eq!(chunks[0], Bytes::from_static(b"owned"));
+        assert_eq!(
+            tracker
+                .download_total
+                .load(std::sync::atomic::Ordering::Acquire),
+            5
+        );
+        assert_eq!(
+            tracker
+                .user_download
+                .load(std::sync::atomic::Ordering::Acquire),
+            5
+        );
+        assert_eq!(manager.summary().await.download_total, 5);
     }
 
     #[cfg(all(target_os = "linux", feature = "zero_copy"))]
