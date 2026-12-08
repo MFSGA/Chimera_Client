@@ -1070,10 +1070,12 @@ mod tests {
     use super::{
         CopyBidirectional, CopyBidirectionalHooks, CopyBidirectionalOutcome,
         CopyBuffer, CopyBufferState, OwnedChunkCopyBuffer, ShutdownMode,
-        TransferState, copy_bidirectional_with_report,
-        copy_buf_bidirectional_with_probe, copy_buf_bidirectional_with_report,
-        copy_buf_bidirectional_with_timeout,
+        TransferState, copy_buf_bidirectional_with_probe,
+        copy_buf_bidirectional_with_report, copy_buf_bidirectional_with_timeout,
     };
+
+    #[cfg(feature = "hysteria")]
+    use super::copy_bidirectional_with_report;
 
     struct ChunkFeed {
         batches: VecDeque<Vec<Bytes>>,
