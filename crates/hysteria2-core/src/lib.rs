@@ -8,6 +8,9 @@
 mod congestion;
 mod tcp_codec;
 
+#[cfg(feature = "bench-api")]
+use std::future::Future;
+
 use std::{
     io,
     net::SocketAddr,
@@ -457,6 +460,34 @@ fn select_brutal_bps(
 pub struct Hy2TcpStream {
     send: quinn::SendStream,
     recv: quinn::RecvStream,
+}
+
+impl Hy2TcpStream {
+    /// Consume the stream into its QUIC halves for isolated transport benchmarks.
+    ///
+    /// Product forwarding should keep using the `AsyncRead`/`AsyncWrite` facade
+    /// so the normal relay and traffic accounting remain in effect.
+    #[cfg(feature = "bench-api")]
+    pub fn into_bench_parts(self) -> (quinn::SendStream, quinn::RecvStream) {
+        (self.send, self.recv)
+    }
+
+    /// Poll a cancel-safe Quinn read that returns owned receive chunks.
+    ///
+    /// The ordinary `AsyncRead` implementation remains the general-purpose
+    /// interface. This capability lets a relay write Quinn-owned bytes
+    /// directly without first copying them into an intermediate read buffer.
+    #[cfg(feature = "bench-api")]
+    pub fn poll_read_chunks(
+        &mut self,
+        cx: &mut Context<'_>,
+        chunks: &mut [Bytes],
+    ) -> Poll<io::Result<Option<usize>>> {
+        let mut read = std::pin::pin!(self.recv.read_chunks(chunks));
+        read.as_mut()
+            .poll(cx)
+            .map(|result| result.map_err(io::Error::other))
+    }
 }
 
 impl std::fmt::Debug for Hy2TcpStream {
