@@ -1,14 +1,14 @@
 /// copy of https://github.com/eycorsican/leaf/blob/a77a1e497ae034f3a2a89c8628d5e7ebb2af47f0/leaf/src/common/io.rs
 use std::future::Future;
 use std::{
-    io,
+    io::{self, IoSlice},
     mem::MaybeUninit,
     pin::Pin,
     task::{Context, Poll},
     time::Duration,
 };
 
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 use futures::ready;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
@@ -211,10 +211,191 @@ impl CopyBuffer {
     }
 }
 
+const OWNED_CHUNK_BATCH_SIZE: usize = 8;
+
+type PollOwnedChunks<R> = for<'cx> fn(
+    &mut R,
+    &mut Context<'cx>,
+    &mut [Bytes],
+) -> Poll<io::Result<Option<usize>>>;
+
+#[derive(Debug)]
+struct OwnedChunkCopyBuffer {
+    chunks: [Bytes; OWNED_CHUNK_BATCH_SIZE],
+    chunk_count: usize,
+    chunk_index: usize,
+    chunk_offset: usize,
+    read_done: bool,
+    need_flush: bool,
+    amount_transferred: u64,
+}
+
+impl OwnedChunkCopyBuffer {
+    fn new() -> Self {
+        Self {
+            chunks: std::array::from_fn(|_| Bytes::new()),
+            chunk_count: 0,
+            chunk_index: 0,
+            chunk_offset: 0,
+            read_done: false,
+            need_flush: false,
+            amount_transferred: 0,
+        }
+    }
+
+    fn amount_transferred(&self) -> u64 {
+        self.amount_transferred
+    }
+
+    fn is_drained_and_open(&self) -> bool {
+        self.chunk_index == self.chunk_count && !self.read_done
+    }
+
+    fn poll_copy<R, W>(
+        &mut self,
+        cx: &mut Context<'_>,
+        reader: &mut R,
+        mut writer: Pin<&mut W>,
+        poll_read_chunks: PollOwnedChunks<R>,
+    ) -> Poll<io::Result<u64>>
+    where
+        R: Unpin + ?Sized,
+        W: AsyncWrite + ?Sized,
+    {
+        loop {
+            if self.chunk_index == self.chunk_count && !self.read_done {
+                self.chunks.fill(Bytes::new());
+                match poll_read_chunks(reader, cx, &mut self.chunks) {
+                    Poll::Ready(Ok(Some(count))) => {
+                        if count == 0 || count > self.chunks.len() {
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "owned-chunk reader returned an invalid chunk count",
+                            )));
+                        }
+                        self.chunk_count = count;
+                        self.chunk_index = 0;
+                        self.chunk_offset = 0;
+                    }
+                    Poll::Ready(Ok(None)) => self.read_done = true,
+                    Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                    Poll::Pending => {
+                        if self.need_flush {
+                            ready!(writer.as_mut().poll_flush(cx))?;
+                            self.need_flush = false;
+                        }
+                        return Poll::Pending;
+                    }
+                }
+            }
+
+            if self.chunk_index < self.chunk_count {
+                let mut slices: [IoSlice<'_>; OWNED_CHUNK_BATCH_SIZE] =
+                    std::array::from_fn(|_| IoSlice::new(&[]));
+                let mut slice_count = 0;
+                for index in self.chunk_index..self.chunk_count {
+                    let offset = if index == self.chunk_index {
+                        self.chunk_offset
+                    } else {
+                        0
+                    };
+                    if offset < self.chunks[index].len() {
+                        slices[slice_count] =
+                            IoSlice::new(&self.chunks[index][offset..]);
+                        slice_count += 1;
+                    }
+                }
+
+                if slice_count == 0 {
+                    self.chunk_index = self.chunk_count;
+                    continue;
+                }
+
+                let available: usize =
+                    slices[..slice_count].iter().map(|slice| slice.len()).sum();
+                let written = ready!(
+                    writer
+                        .as_mut()
+                        .poll_write_vectored(cx, &slices[..slice_count])
+                )?;
+                if written > available {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "vectored writer exceeded the supplied chunks",
+                    )));
+                }
+                if written == 0 {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "vectored owned-chunk write returned zero",
+                    )));
+                }
+
+                self.amount_transferred += written as u64;
+                self.need_flush = true;
+                let mut remaining = written;
+                while self.chunk_index < self.chunk_count {
+                    let chunk_remaining = self.chunks[self.chunk_index]
+                        .len()
+                        .saturating_sub(self.chunk_offset);
+                    if remaining < chunk_remaining {
+                        self.chunk_offset += remaining;
+                        remaining = 0;
+                        break;
+                    }
+                    remaining -= chunk_remaining;
+                    self.chunks[self.chunk_index] = Bytes::new();
+                    self.chunk_index += 1;
+                    self.chunk_offset = 0;
+                    if remaining == 0 {
+                        break;
+                    }
+                }
+                debug_assert_eq!(
+                    remaining, 0,
+                    "writer exceeded vectored input length"
+                );
+                continue;
+            }
+
+            if self.read_done {
+                ready!(writer.as_mut().poll_flush(cx))?;
+                return Poll::Ready(Ok(self.amount_transferred));
+            }
+        }
+    }
+}
+
+enum CopyBufferState {
+    Buffered(CopyBuffer),
+    OwnedChunks(Box<OwnedChunkCopyBuffer>),
+}
+
+impl CopyBufferState {
+    fn amount_transferred(&self) -> u64 {
+        match self {
+            Self::Buffered(buffer) => buffer.amount_transferred(),
+            Self::OwnedChunks(buffer) => buffer.amount_transferred(),
+        }
+    }
+
+    fn is_drained_and_open(&self) -> bool {
+        match self {
+            Self::Buffered(buffer) => buffer.is_drained_and_open(),
+            Self::OwnedChunks(buffer) => buffer.is_drained_and_open(),
+        }
+    }
+}
+
 enum TransferState {
-    Running(CopyBuffer),
+    Running(CopyBufferState),
     ShuttingDown(u64),
     Done,
+}
+
+struct CopyBidirectionalHooks<A: ?Sized, B: ?Sized> {
+    splice_probe: Option<fn(&mut A, &mut B) -> bool>,
+    owned_chunk_reader: Option<PollOwnedChunks<B>>,
 }
 
 struct CopyBidirectional<'a, A: ?Sized, B: ?Sized> {
@@ -231,6 +412,7 @@ struct CopyBidirectional<'a, A: ?Sized, B: ?Sized> {
     shutdown_mode: ShutdownMode,
     idle_timeout: bool,
     splice_probe: Option<fn(&mut A, &mut B) -> bool>,
+    owned_chunk_reader: Option<PollOwnedChunks<B>>,
 }
 
 fn reset_idle_timeout(
@@ -265,6 +447,7 @@ where
             shutdown_mode,
             idle_timeout,
             splice_probe,
+            owned_chunk_reader,
         } = &mut *self;
 
         let splice_counts = if allows_zero_copy_for_shutdown_mode(*shutdown_mode) {
@@ -275,7 +458,10 @@ where
                 ) if upload.is_drained_and_open()
                     && download.is_drained_and_open() =>
                 {
-                    Some((*a_to_b_count + upload.amt, *b_to_a_count + download.amt))
+                    Some((
+                        *a_to_b_count + upload.amount_transferred(),
+                        *b_to_a_count + download.amount_transferred(),
+                    ))
                 }
                 _ => None,
             }
@@ -300,7 +486,16 @@ where
             match a_to_b {
                 TransferState::Running(buf) => {
                     let transferred_before = buf.amount_transferred();
-                    let res = buf.poll_copy(cx, a.as_mut(), b.as_mut());
+                    let res = match buf {
+                        CopyBufferState::Buffered(buffer) => {
+                            buffer.poll_copy(cx, a.as_mut(), b.as_mut())
+                        }
+                        CopyBufferState::OwnedChunks(_) => {
+                            Poll::Ready(Err(io::Error::other(
+                                "owned chunks are only valid for the download direction",
+                            )))
+                        }
+                    };
                     if buf.amount_transferred() != transferred_before {
                         reset_idle_timeout(a_to_b_delay, *a_to_b_timeout_duration);
                     }
@@ -369,7 +564,24 @@ where
             match b_to_a {
                 TransferState::Running(buf) => {
                     let transferred_before = buf.amount_transferred();
-                    let res = buf.poll_copy(cx, b.as_mut(), a.as_mut());
+                    let res = match buf {
+                        CopyBufferState::Buffered(buffer) => {
+                            buffer.poll_copy(cx, b.as_mut(), a.as_mut())
+                        }
+                        CopyBufferState::OwnedChunks(buffer) => {
+                            match owned_chunk_reader {
+                                Some(poll_read_chunks) => buffer.poll_copy(
+                                    cx,
+                                    &mut **b.as_mut().get_mut(),
+                                    a.as_mut(),
+                                    *poll_read_chunks,
+                                ),
+                                None => Poll::Ready(Err(io::Error::other(
+                                    "owned-chunk relay has no chunk reader",
+                                ))),
+                            }
+                        }
+                    };
                     if buf.amount_transferred() != transferred_before {
                         reset_idle_timeout(b_to_a_delay, *b_to_a_timeout_duration);
                     }
@@ -498,7 +710,10 @@ pub async fn copy_bidirectional_with_report(
                     a_to_b_timeout_duration,
                     b_to_a_timeout_duration,
                     shutdown_mode,
-                    Some(vision_splice_probe),
+                    CopyBidirectionalHooks {
+                        splice_probe: Some(vision_splice_probe),
+                        owned_chunk_reader: None,
+                    },
                 )
                 .await?
                 {
@@ -564,6 +779,52 @@ pub async fn copy_bidirectional_with_report(
             shutdown_mode,
         )
         .await
+    }
+}
+
+/// Benchmark-only relay variant that uses owned receive chunks when the
+/// tracked outbound stream advertises that capability.
+#[cfg(all(feature = "hysteria", feature = "transport-bench-api"))]
+pub async fn copy_bidirectional_with_report_owned_chunks(
+    mut a: Box<dyn ClientStream>,
+    b: &mut TrackedStream,
+    size: usize,
+    a_to_b_timeout_duration: Duration,
+    b_to_a_timeout_duration: Duration,
+    shutdown_mode: ShutdownMode,
+) -> Result<BidirectionalCopyReport, CopyBidirectionalError> {
+    if !b.supports_owned_chunk_read() {
+        return copy_bidirectional_with_report(
+            a,
+            b,
+            size,
+            a_to_b_timeout_duration,
+            b_to_a_timeout_duration,
+            shutdown_mode,
+        )
+        .await;
+    }
+
+    match copy_buf_bidirectional_with_probe(
+        &mut a,
+        b,
+        size,
+        a_to_b_timeout_duration,
+        b_to_a_timeout_duration,
+        shutdown_mode,
+        CopyBidirectionalHooks {
+            splice_probe: None,
+            owned_chunk_reader: Some(TrackedStream::poll_read_owned_chunks),
+        },
+    )
+    .await?
+    {
+        CopyBidirectionalOutcome::Complete(report) => Ok(report),
+        CopyBidirectionalOutcome::SpliceReady { .. } => {
+            Err(CopyBidirectionalError::Other(io::Error::other(
+                "owned-chunk relay unexpectedly requested splice",
+            )))
+        }
     }
 }
 
@@ -668,7 +929,10 @@ where
         a_to_b_timeout_duration,
         b_to_a_timeout_duration,
         shutdown_mode,
-        None,
+        CopyBidirectionalHooks {
+            splice_probe: None,
+            owned_chunk_reader: None,
+        },
     )
     .await?
     {
@@ -690,17 +954,33 @@ async fn copy_buf_bidirectional_with_probe<A, B>(
     a_to_b_timeout_duration: Duration,
     b_to_a_timeout_duration: Duration,
     shutdown_mode: ShutdownMode,
-    splice_probe: Option<fn(&mut A, &mut B) -> bool>,
+    hooks: CopyBidirectionalHooks<A, B>,
 ) -> Result<CopyBidirectionalOutcome, CopyBidirectionalError>
 where
     A: AsyncRead + AsyncWrite + Unpin + ?Sized,
     B: AsyncRead + AsyncWrite + Unpin + ?Sized,
 {
+    let CopyBidirectionalHooks {
+        splice_probe,
+        owned_chunk_reader,
+    } = hooks;
+    let b_to_a = if owned_chunk_reader.is_some() {
+        TransferState::Running(CopyBufferState::OwnedChunks(Box::new(
+            OwnedChunkCopyBuffer::new(),
+        )))
+    } else {
+        TransferState::Running(CopyBufferState::Buffered(
+            CopyBuffer::new_with_capacity(size)?,
+        ))
+    };
+
     CopyBidirectional {
         a,
         b,
-        a_to_b: TransferState::Running(CopyBuffer::new_with_capacity(size)?),
-        b_to_a: TransferState::Running(CopyBuffer::new_with_capacity(size)?),
+        a_to_b: TransferState::Running(CopyBufferState::Buffered(
+            CopyBuffer::new_with_capacity(size)?,
+        )),
+        b_to_a,
         a_to_b_count: 0,
         b_to_a_count: 0,
         a_to_b_delay: None,
@@ -710,6 +990,7 @@ where
         shutdown_mode,
         idle_timeout: false,
         splice_probe,
+        owned_chunk_reader,
     }
     .await
 }
@@ -718,12 +999,15 @@ where
 #[allow(clippy::items_after_test_module)]
 mod tests {
     use std::{
+        collections::VecDeque,
         future::Future,
+        io::{self, IoSlice},
         pin::Pin,
         task::{Context, Poll},
         time::Duration,
     };
 
+    use bytes::Bytes;
     use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt, duplex},
@@ -731,10 +1015,366 @@ mod tests {
     };
 
     use super::{
-        CopyBidirectional, CopyBidirectionalOutcome, CopyBuffer, ShutdownMode,
-        TransferState, copy_buf_bidirectional_with_report,
-        copy_buf_bidirectional_with_timeout,
+        CopyBidirectional, CopyBidirectionalHooks, CopyBidirectionalOutcome,
+        CopyBuffer, CopyBufferState, OwnedChunkCopyBuffer, ShutdownMode,
+        TransferState, copy_buf_bidirectional_with_probe,
+        copy_buf_bidirectional_with_report, copy_buf_bidirectional_with_timeout,
     };
+
+    struct ChunkFeed {
+        batches: VecDeque<Vec<Bytes>>,
+    }
+
+    fn poll_feed_chunks(
+        feed: &mut ChunkFeed,
+        _cx: &mut Context<'_>,
+        slots: &mut [Bytes],
+    ) -> Poll<io::Result<Option<usize>>> {
+        assert!(slots.iter().all(Bytes::is_empty));
+        match feed.batches.pop_front() {
+            Some(batch) => {
+                let count = batch.len();
+                slots[..count].clone_from_slice(&batch);
+                Poll::Ready(Ok(Some(count)))
+            }
+            None => Poll::Ready(Ok(None)),
+        }
+    }
+
+    struct PartialVectoredWriter {
+        written: Vec<u8>,
+        max_write: usize,
+        fail: bool,
+        vectored_calls: usize,
+    }
+
+    impl AsyncWrite for PartialVectoredWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            input: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let this = self.get_mut();
+            if this.fail {
+                return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+            }
+            let count = input.len().min(this.max_write);
+            this.written.extend_from_slice(&input[..count]);
+            Poll::Ready(Ok(count))
+        }
+
+        fn poll_write_vectored(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            inputs: &[IoSlice<'_>],
+        ) -> Poll<io::Result<usize>> {
+            let this = self.get_mut();
+            this.vectored_calls += 1;
+            if this.fail {
+                return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+            }
+            let mut remaining = this.max_write;
+            let mut total = 0;
+            for input in inputs {
+                let count = input.len().min(remaining);
+                this.written.extend_from_slice(&input[..count]);
+                remaining -= count;
+                total += count;
+                if remaining == 0 {
+                    break;
+                }
+            }
+            Poll::Ready(Ok(total))
+        }
+
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn owned_chunk_copy_handles_partial_vectored_writes_and_releases_batches()
+    {
+        let mut feed = ChunkFeed {
+            batches: VecDeque::from([
+                vec![
+                    Bytes::from_static(b"abc"),
+                    Bytes::from_static(b"defgh"),
+                    Bytes::from_static(b"ij"),
+                ],
+                vec![Bytes::from_static(b"klm")],
+            ]),
+        };
+        let mut writer = PartialVectoredWriter {
+            written: Vec::new(),
+            max_write: 4,
+            fail: false,
+            vectored_calls: 0,
+        };
+        let mut buffer = OwnedChunkCopyBuffer::new();
+
+        let amount = std::future::poll_fn(|cx| {
+            buffer.poll_copy(cx, &mut feed, Pin::new(&mut writer), poll_feed_chunks)
+        })
+        .await
+        .expect("owned chunks should copy successfully");
+
+        assert_eq!(amount, 13);
+        assert_eq!(writer.written, b"abcdefghijklm");
+        assert!(writer.vectored_calls >= 4);
+    }
+
+    #[tokio::test]
+    async fn owned_chunk_copy_propagates_zero_write_and_writer_errors() {
+        for (max_write, fail, expected_kind) in [
+            (0, false, io::ErrorKind::WriteZero),
+            (8, true, io::ErrorKind::BrokenPipe),
+        ] {
+            let mut feed = ChunkFeed {
+                batches: VecDeque::from([vec![Bytes::from_static(b"payload")]]),
+            };
+            let mut writer = PartialVectoredWriter {
+                written: Vec::new(),
+                max_write,
+                fail,
+                vectored_calls: 0,
+            };
+            let mut buffer = OwnedChunkCopyBuffer::new();
+            let result = std::future::poll_fn(|cx| {
+                buffer.poll_copy(
+                    cx,
+                    &mut feed,
+                    Pin::new(&mut writer),
+                    poll_feed_chunks,
+                )
+            })
+            .await;
+
+            assert_eq!(result.expect_err("write should fail").kind(), expected_kind);
+        }
+    }
+
+    struct OwnedRelayPeer {
+        feed: ChunkFeed,
+        uploaded: Vec<u8>,
+        shutdown_called: bool,
+        stall_chunks: bool,
+    }
+
+    impl AsyncRead for OwnedRelayPeer {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    impl AsyncWrite for OwnedRelayPeer {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            input: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.get_mut().uploaded.extend_from_slice(input);
+            Poll::Ready(Ok(input.len()))
+        }
+
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<io::Result<()>> {
+            self.get_mut().shutdown_called = true;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    fn poll_relay_peer_chunks(
+        peer: &mut OwnedRelayPeer,
+        cx: &mut Context<'_>,
+        slots: &mut [Bytes],
+    ) -> Poll<io::Result<Option<usize>>> {
+        if peer.stall_chunks {
+            return Poll::Pending;
+        }
+        poll_feed_chunks(&mut peer.feed, cx, slots)
+    }
+
+    #[tokio::test]
+    async fn owned_chunk_relay_preserves_half_close_and_transfer_counts() {
+        let (mut relay_client, mut client) = tokio::io::duplex(1024);
+        let client_task = tokio::spawn(async move {
+            client.write_all(b"request").await?;
+            client.shutdown().await?;
+            let mut response = Vec::new();
+            client.read_to_end(&mut response).await?;
+            Ok::<_, io::Error>(response)
+        });
+        let mut peer = OwnedRelayPeer {
+            feed: ChunkFeed {
+                batches: VecDeque::from([vec![Bytes::from_static(b"response")]]),
+            },
+            uploaded: Vec::new(),
+            shutdown_called: false,
+            stall_chunks: false,
+        };
+
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(1),
+            copy_buf_bidirectional_with_probe(
+                &mut relay_client,
+                &mut peer,
+                64,
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+                ShutdownMode::HalfClose,
+                CopyBidirectionalHooks {
+                    splice_probe: None,
+                    owned_chunk_reader: Some(poll_relay_peer_chunks),
+                },
+            ),
+        )
+        .await
+        .expect("owned relay should finish")
+        .expect("owned relay should not fail");
+
+        match outcome {
+            CopyBidirectionalOutcome::Complete(report) => {
+                assert_eq!(report.uploaded, 7);
+                assert_eq!(report.downloaded, 8);
+                assert!(!report.idle_timeout);
+            }
+            CopyBidirectionalOutcome::SpliceReady { .. } => {
+                panic!("owned relay must not request splice")
+            }
+        }
+        assert_eq!(peer.uploaded, b"request");
+        assert!(peer.shutdown_called);
+        assert_eq!(
+            client_task.await.expect("client task").expect("client io"),
+            b"response"
+        );
+    }
+
+    #[tokio::test]
+    async fn owned_chunk_relay_honors_flush_only_shutdown_mode() {
+        let (mut relay_client, mut client) = tokio::io::duplex(1024);
+        let client_task = tokio::spawn(async move {
+            client.write_all(b"request").await?;
+            client.shutdown().await?;
+            let mut response = [0; 8];
+            client.read_exact(&mut response).await?;
+            Ok::<_, io::Error>(response)
+        });
+        let mut peer = OwnedRelayPeer {
+            feed: ChunkFeed {
+                batches: VecDeque::from([vec![Bytes::from_static(b"response")]]),
+            },
+            uploaded: Vec::new(),
+            shutdown_called: false,
+            stall_chunks: false,
+        };
+
+        let outcome = copy_buf_bidirectional_with_probe(
+            &mut relay_client,
+            &mut peer,
+            64,
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            ShutdownMode::FlushOnly,
+            CopyBidirectionalHooks {
+                splice_probe: None,
+                owned_chunk_reader: Some(poll_relay_peer_chunks),
+            },
+        )
+        .await
+        .expect("FlushOnly relay should finish");
+
+        assert!(matches!(outcome, CopyBidirectionalOutcome::Complete(_)));
+        assert_eq!(peer.uploaded, b"request");
+        assert!(!peer.shutdown_called);
+        assert_eq!(
+            client_task.await.expect("client task").expect("client io"),
+            *b"response"
+        );
+    }
+
+    #[tokio::test]
+    async fn owned_chunk_relay_closes_stalled_half_after_idle_timeout() {
+        let (mut relay_client, mut client) = tokio::io::duplex(1024);
+        let client_task = tokio::spawn(async move {
+            client.write_all(b"request").await?;
+            client.shutdown().await?;
+            let mut response = Vec::new();
+            client.read_to_end(&mut response).await?;
+            Ok::<_, io::Error>(response)
+        });
+        let mut peer = OwnedRelayPeer {
+            feed: ChunkFeed {
+                batches: VecDeque::new(),
+            },
+            uploaded: Vec::new(),
+            shutdown_called: false,
+            stall_chunks: true,
+        };
+
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(1),
+            copy_buf_bidirectional_with_probe(
+                &mut relay_client,
+                &mut peer,
+                64,
+                Duration::from_millis(20),
+                Duration::from_millis(20),
+                ShutdownMode::HalfClose,
+                CopyBidirectionalHooks {
+                    splice_probe: None,
+                    owned_chunk_reader: Some(poll_relay_peer_chunks),
+                },
+            ),
+        )
+        .await
+        .expect("idle timeout should close the stalled half")
+        .expect("idle timeout is a successful relay result");
+
+        match outcome {
+            CopyBidirectionalOutcome::Complete(report) => {
+                assert_eq!(report.uploaded, 7);
+                assert_eq!(report.downloaded, 0);
+                assert!(report.idle_timeout);
+            }
+            CopyBidirectionalOutcome::SpliceReady { .. } => {
+                panic!("owned relay must not request splice")
+            }
+        }
+        assert_eq!(peer.uploaded, b"request");
+        assert!(peer.shutdown_called);
+        assert!(
+            client_task
+                .await
+                .expect("client task")
+                .expect("client io")
+                .is_empty()
+        );
+    }
 
     fn splice_ready_for_duplex(
         _a: &mut tokio::io::DuplexStream,
@@ -753,10 +1393,10 @@ mod tests {
         let copy = CopyBidirectional {
             a: &mut a,
             b: &mut b,
-            a_to_b: TransferState::Running(upload),
-            b_to_a: TransferState::Running(
+            a_to_b: TransferState::Running(CopyBufferState::Buffered(upload)),
+            b_to_a: TransferState::Running(CopyBufferState::Buffered(
                 CopyBuffer::new_with_capacity(8).unwrap(),
-            ),
+            )),
             a_to_b_count: 0,
             b_to_a_count: 0,
             a_to_b_delay: None,
@@ -766,6 +1406,7 @@ mod tests {
             shutdown_mode: ShutdownMode::HalfClose,
             idle_timeout: false,
             splice_probe: Some(splice_ready_for_duplex),
+            owned_chunk_reader: None,
         };
         let mut copy = Box::pin(copy);
         let waker = futures::task::noop_waker();
@@ -800,12 +1441,12 @@ mod tests {
         let copy = CopyBidirectional {
             a: &mut a,
             b: &mut b,
-            a_to_b: TransferState::Running(
+            a_to_b: TransferState::Running(CopyBufferState::Buffered(
                 CopyBuffer::new_with_capacity(8).unwrap(),
-            ),
-            b_to_a: TransferState::Running(
+            )),
+            b_to_a: TransferState::Running(CopyBufferState::Buffered(
                 CopyBuffer::new_with_capacity(8).unwrap(),
-            ),
+            )),
             a_to_b_count: 0,
             b_to_a_count: 0,
             a_to_b_delay: None,
@@ -815,6 +1456,7 @@ mod tests {
             shutdown_mode: ShutdownMode::FlushOnly,
             idle_timeout: false,
             splice_probe: Some(splice_ready_for_duplex),
+            owned_chunk_reader: None,
         };
         let mut copy = Box::pin(copy);
         let waker = futures::task::noop_waker();

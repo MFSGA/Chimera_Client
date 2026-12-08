@@ -151,18 +151,25 @@ stream, matching the product listener's TCP option for this measurement. This
 keeps DNS out of the measured path and makes the bridge suitable for the
 existing generator. It is benchmark harness code, not the product SOCKS
 listener. The HY2 direct-core binary also accepts `--relay-mode tokio`,
-`product-copy`, or `raw-core`: `raw-core` returns the production HY2 stream
-before `ChainedStreamWrapper` is applied, isolating that wrapper while keeping
-the handler, connector, authenticated QUIC connection, and Tokio copy loop.
+`product-copy`, `product-chunks`, or `raw-core`: `raw-core` returns the
+production HY2 stream before `ChainedStreamWrapper` is applied, isolating that
+wrapper while keeping the handler, connector, authenticated QUIC connection,
+and Tokio copy loop.
 Both paths still use a trait object; this removes the outer metadata/forwarding
-wrapper rather than all dynamic dispatch. The mode is enabled only by the
-bootstrap's `hysteria` feature and is diagnostic-only. `raw-concrete` returns
-the concrete HY2 stream before boxing. `raw-concrete-no-udp-rx` uses that same
-TCP stream path while skipping the idle HY2 UDP receive task; use it only for
+wrapper rather than all dynamic dispatch. The modes are diagnostic-only.
+`product-copy` uses the benchmark bridge with the production `TrackedStream`
+and bidirectional-copy path, but skips the full App dispatcher and does not
+attach a `TrafficProof`. `product-chunks` keeps that tracked relay path and
+changes the HY2 receive direction to consume owned Quinn `Bytes` chunks with
+vectored writes. It is available only in benchmark builds with `hysteria` and
+`transport-bench-api`; it is not selected by normal product builds.
+`raw-concrete` returns the concrete HY2 stream before boxing.
+`raw-concrete-no-udp-rx` uses that same TCP stream path while skipping the idle
+HY2 UDP receive task; use it only for
 TCP-only ablations, since it intentionally cannot receive HY2 UDP datagrams.
-`raw-concrete-chunks` is a download-copy ablation: it takes owned Quinn chunks
-and writes them to the local TCP peer with vectored writes, while preserving a
-64 KiB upload copy loop. It bypasses product traffic accounting and relay
+`raw-concrete-chunks` is a lower-level download-copy ablation: it takes owned
+Quinn chunks and writes them to the local TCP peer with vectored writes, while
+preserving a 64 KiB upload copy loop. It bypasses product tracking and relay
 wrappers, so it measures the copy path only and must not be used as a product
 forwarding mode.
 `raw-concrete-socket2-no-udp-rx` also skips the idle receive task and forces the
