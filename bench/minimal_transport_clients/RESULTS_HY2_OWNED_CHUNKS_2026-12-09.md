@@ -58,3 +58,74 @@ A/B 在同一候选二进制中仅切换 relay mode。Server、源站、客户�
 - `CARGO_TARGET_DIR=/tmp/chimera-client-hotspot-target-20261209 cargo clippy --locked -p chimera-transport-bench-bootstrap --all-targets --features 'hysteria,clash-lib/default' -- -D warnings`：通过。
 - `CARGO_TARGET_DIR=/tmp/chimera-client-hotspot-target-20261209 CARGO_PROFILE_RELEASE_STRIP=none cargo build --locked --release -p chimera-hy2-core-perf-client --no-default-features --features hy2-core`：通过。
 - 独立 L2 Reviewer 对 benchmark API、feature gate、vectored partial writes、EOF 和缓冲回收给出 `APPROVE_WITH_EVIDENCE`，未发现未解决阻断项。取消/错误注入没有单独覆盖。
+
+## 阶段二：经过 TrackedStream 的产品转发对照（2026-12-09）
+
+### 目标和边界
+
+第一阶段的裸 relay 绕过了产品跟踪层，无法确认收益能否保留在 `TrackedStream` 上。本阶段新增只供 benchmark 使用的 `product-chunks` 路径，与 `product-copy` 共用 SOCKS 桥、HY2 Handler、客户端连接池、`TrackedStream` 和双向转发状态机；只在 HY2→本地 SOCKS 的接收方向把 Quinn `Bytes` chunk 批量 vectored-write。普通产品构建仍使用原 relay，不会选择 owned-chunk 分支。
+
+这仍是直接 Handler/测试桥，不启动完整 App dispatcher，也没有注入 `TrafficProof`，没有后台 API 负载；因此它能验证 `TrackedStream` 计量和 relay 状态机的基线行为，但不能代表完整 App 热路径或混合负载尾延迟。
+
+### 固定条件
+
+| 项目 | 条件 |
+|---|---|
+| Client 源码 | 本地 `master` 基线 `redacted-client-snapshot-1004` 加本次未提交 benchmark-only 改动 |
+| A/B 使用的 Client Release 二进制 SHA-256 | `aae144cfab903c54816e47e3f5f5c9763819d959b44886484f2ce9ceb5477f7d` |
+| Server 源码 | `master` / `origin/master` `redacted-server-snapshot-0670` |
+| Server Release 二进制 SHA-256 | `700dd1e7a1ba3465f838a02d6ebb14f7be103fcfdf60c6590cd91a57de6bb004` |
+| 发生器 / TLS 源站 SHA-256 | `a873f66b94465c0b61a0a8aa5babdbd047113ded4cff599dccbfb8b63f878b25` / `60f3248d5502b17a73ac4c686acc83f0b85752b0ab519c8b52dd8554f871c11b` |
+| 协议和网络 | Linux loopback，Hysteria 2 TLS/H3，固定本机 HTTPS 内容源站 |
+| 并发和会话 | 512 条 SOCKS TCP 流，Client HY2 q4；所有进程固定在同一组 8 个逻辑 CPU 上 |
+| 每格传输量 | 主测方向每流 16 MiB（合计 8 GiB）；反方向每流 1 MiB（合计 512 MiB） |
+| 重复次数与顺序 | 两轮反向平衡顺序；每轮每方向各 5 次/模式，合计每方向每模式 10 次 |
+| correctness | 两轮各自都先做 `product-copy`、`product-chunks` full-verify smoke：512 流、每流双向各 1 MiB；正式吞吐流量按发生器返回成功，不逐流做完整哈希校验 |
+
+所有正式格使用相同 Client 和 Server 二进制、配置、源站、并发、缓冲和 CPU 亲和；只切换 `product-copy` / `product-chunks`。第一轮脚本误把 JSONL 的 `summary` 记录当作返回结果，所以进度和摘要文件中的吞吐字段为空；逐格 JSONL 内的 `record_type=run` 数据完整。第二轮修正了记录选择，并确认摘要数值与 run 记录相同。下表重新从两轮的 run 记录计算。原始遥测未提交：其中包含主机元数据，报告仅保留聚合值。
+
+### 结果
+
+| 方向 | relay mode | 样本数 | 有效吞吐中位数 | CV | 样本范围 |
+|---|---|---:|---:|---:|---:|
+| 下载 | `product-copy` | 10 | 9.628 Gbit/s | 0.96% | 9.486–9.780 Gbit/s |
+| 下载 | `product-chunks` | 10 | 10.108 Gbit/s | 1.31% | 9.918–10.380 Gbit/s |
+| 上传 | `product-copy` | 10 | 11.043 Gbit/s | 2.63% | 10.189–11.283 Gbit/s |
+| 上传 | `product-chunks` | 10 | 10.904 Gbit/s | 4.55% | 9.859–11.056 Gbit/s |
+
+CV 为总体变异系数。下载 `product-chunks` 的中位数高 `4.99%`；两轮六个交错分段全部为正，范围 `+4.13%` 到 `+6.10%`。上传中位数低 `1.27%`，CV 更高；六个分段中五个为负，单次波动拉低了候选组，现有数据不支持上传收益。
+
+| 方向 | 指标 | `product-copy` | `product-chunks` | 解读 |
+|---|---|---:|---:|---|
+| 下载 | Client CPU 秒/GiB | 2.218 | 2.244 | 约 +1.2%，吞吐提升并非来自降低 Client CPU |
+| 下载 | Server CPU 秒/GiB | 2.394 | 2.331 | 约 −2.6% |
+| 下载 | TLS 源站 CPU 秒/GiB | 0.504 | 0.502 | 基本持平 |
+| 下载 | Client 每进程 HWM 中位数 | 284.0 MiB | 205.5 MiB | 约 −27.6%；每格重启 Client，因此可按模式比较 |
+| 下载 | 全局 UDP `RcvbufErrors` 中位数 | 58,621 | 55,969 | `/proc/net/snmp` 系统级增量，不能归属到某个 socket |
+| 上传 | Client CPU 秒/GiB | 2.444 | 2.476 | 约 +1.3% |
+| 上传 | Server CPU 秒/GiB | 1.887 | 1.891 | 基本持平 |
+| 上传 | TLS 源站 CPU 秒/GiB | 0.554 | 0.556 | 基本持平 |
+| 上传 | Client 每进程 HWM 中位数 | 161.2 MiB | 129.4 MiB | 候选较低；主方向以外仍有 512 MiB 下行流量 |
+| 上传 | 全局 UDP `RcvbufErrors` 中位数 | 5,618 | 5,930 | 系统级计数，不是进程归因 |
+
+CPU 秒/GiB 以 8 GiB 主方向数据作分母，同时包含反方向 512 MiB 业务流量。Server 和 TLS 源站进程贯穿整轮复用，故不报告其 HWM；Client 每个测量格单独启动。该负载没有 API 请求，所以没有 API p95/p99 数据。下载中每格出现约 5.2–6.6 万的系统级 UDP 接收缓冲错误增量；它们可能影响绝对吞吐，虽然两模式在相同设置下交错运行，且两轮的相对差异保持稳定。
+
+### 结论和下一步
+
+- 在当前 loopback、512 流负载下，owned-chunk 路径有可重复的下载吞吐提升，Client 峰值内存也较低；CPU/GiB 总体接近，不足以证明 CPU 热点已消除。
+- 上传不提升；不能把下载路径收益外推到上行。
+- **暂不把 owned-chunk 设为普通产品默认。** 下一步先在相同 512 流吞吐下加入固定节奏的 Controller/API 负载，测 API p95/p99、失败率、流量统计和长连接公平性；之后再用 remote-host/WAN 复测。当前结论只覆盖本机 Linux 回环和 benchmark 直连 Handler，不覆盖完整 App dispatcher、TrafficProof、UDP 应用、其他平台或真实链路。
+
+### 验证与审查状态
+
+- 两轮 40 个正式测量格均产出有效 `run` 记录；A/B 两轮共 4 个 512 流 full-verify smoke 均成功。修正 `bench-api` feature 边界后重建的最终 Client 二进制 SHA-256 为 `4258b157c04042f486256b517369d47040f61d7990bc44bc124ad19182c4c24d`，该二进制的 `product-copy` 和 `product-chunks` 又各通过 512 流 full-verify smoke。A/B 未在 gate 修正后的二进制重跑；修正仅限制普通构建中的 API 暴露，benchmark feature 构建仍编译同一实现。
+- `cargo fmt --all -- --check`：通过；`git diff --check`：通过。
+- `CARGO_TARGET_DIR=/tmp/chimera-client-product-chunks-target-20261209 cargo test --locked -p clash-lib --features 'hysteria,transport-bench-api' --lib common::io::tests`：10 passed。
+- `CARGO_TARGET_DIR=/tmp/chimera-client-product-chunks-target-20261209 cargo test --locked -p clash-lib --features 'hysteria,transport-bench-api' --lib app::dispatcher::tracked::flow_context_tests`：5 passed。
+- `CARGO_TARGET_DIR=/tmp/chimera-client-product-chunks-target-20261209 cargo test --locked -p chimera-transport-bench-bootstrap --features 'hysteria,clash-lib/default'`：5 passed。
+- `CARGO_TARGET_DIR=/tmp/chimera-client-product-chunks-target-20261209 cargo clippy --locked -p clash-lib --all-targets --features 'hysteria,transport-bench-api' -- -D warnings`：通过；Cargo 仍报告仓库既有的未使用 `memory-stats` / `sysinfo` 和 vendor lint-inheritance manifest warnings。
+- `CARGO_TARGET_DIR=/tmp/chimera-client-product-chunks-target-20261209 cargo check --locked -p clash-lib --features hysteria` 与 `CARGO_TARGET_DIR=/tmp/chimera-client-product-chunks-target-20261209 cargo check --locked -p chimera-transport-bench-bootstrap`：通过，覆盖正常 HY2 与默认无 HY2 benchmark bootstrap。
+- Release 二进制由 `CARGO_TARGET_DIR=/tmp/chimera-client-product-chunks-target-20261209 CARGO_PROFILE_RELEASE_STRIP=none cargo build --locked --release --manifest-path bench/minimal_transport_clients/hy2_core_client/Cargo.toml --features hy2-core` 构建；最终 feature-gate 修正后的产物身份见上一项。
+- `cargo check --locked -p clash-lib --no-default-features --features hysteria` 未通过：仓库现有 `dns_client.rs` / `common/tls.rs` dead-code warnings 被 lint policy 视为错误；本轮未改这些文件。普通 HY2 feature 检查通过。
+- 独立 L2 Reviewer 已对当前工作树代码 diff 给出 `APPROVE_WITH_EVIDENCE`，未发现代码阻断；Reviewer 未重跑测试或读取原始遥测。提交后还需将提交 SHA 与本次审查的 tree 对上。取消/底层 I/O 错误注入、API 混合负载、完整 App dispatcher 和其他平台仍未覆盖。
+- `cargo check --locked -p clash-lib --no-default-features --features hysteria` 曾被仓库已有的 `dns_client.rs` / `common/tls.rs` dead-code warning（该仓库配置按 error 处理）阻断；默认 HY2 构建通过，受影响文件不在本次改动中。

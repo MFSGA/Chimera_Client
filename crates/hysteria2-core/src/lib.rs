@@ -8,6 +8,9 @@
 mod congestion;
 mod tcp_codec;
 
+#[cfg(feature = "bench-api")]
+use std::future::Future;
+
 use std::{
     io,
     net::SocketAddr,
@@ -467,6 +470,23 @@ impl Hy2TcpStream {
     #[cfg(feature = "bench-api")]
     pub fn into_bench_parts(self) -> (quinn::SendStream, quinn::RecvStream) {
         (self.send, self.recv)
+    }
+
+    /// Poll a cancel-safe Quinn read that returns owned receive chunks.
+    ///
+    /// The ordinary `AsyncRead` implementation remains the general-purpose
+    /// interface. This capability lets a relay write Quinn-owned bytes
+    /// directly without first copying them into an intermediate read buffer.
+    #[cfg(feature = "bench-api")]
+    pub fn poll_read_chunks(
+        &mut self,
+        cx: &mut Context<'_>,
+        chunks: &mut [Bytes],
+    ) -> Poll<io::Result<Option<usize>>> {
+        let mut read = std::pin::pin!(self.recv.read_chunks(chunks));
+        read.as_mut()
+            .poll(cx)
+            .map(|result| result.map_err(io::Error::other))
     }
 }
 

@@ -8,16 +8,16 @@ use std::{
 };
 
 #[cfg(feature = "hysteria")]
-use std::io::IoSlice;
-#[cfg(feature = "hysteria")]
 use bytes::Bytes;
 use clash_lib::transport_bench::Client;
+#[cfg(feature = "hysteria")]
+use std::io::IoSlice;
+#[cfg(feature = "hysteria")]
+use tokio::io::AsyncWrite;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
 };
-#[cfg(feature = "hysteria")]
-use tokio::io::AsyncWrite;
 use tracing_subscriber::EnvFilter;
 
 #[cfg(feature = "hysteria")]
@@ -38,6 +38,8 @@ enum RelayMode {
     #[default]
     Tokio,
     ProductCopy,
+    #[cfg(feature = "hysteria")]
+    ProductChunks,
     #[cfg(feature = "hysteria")]
     RawCore,
     #[cfg(feature = "hysteria")]
@@ -92,7 +94,7 @@ impl Arguments {
                 }
                 Some("--relay-mode") => {
                     let available_modes = if cfg!(feature = "hysteria") {
-                        "tokio, product-copy, raw-core, raw-concrete, raw-concrete-chunks, raw-concrete-no-udp-rx, or raw-concrete-socket2-no-udp-rx"
+                        "tokio, product-copy, product-chunks, raw-core, raw-concrete, raw-concrete-chunks, raw-concrete-no-udp-rx, or raw-concrete-socket2-no-udp-rx"
                     } else {
                         "tokio or product-copy"
                     };
@@ -108,6 +110,8 @@ impl Arguments {
                     relay_mode = match mode.as_str() {
                         "tokio" => RelayMode::Tokio,
                         "product-copy" => RelayMode::ProductCopy,
+                        #[cfg(feature = "hysteria")]
+                        "product-chunks" => RelayMode::ProductChunks,
                         #[cfg(feature = "hysteria")]
                         "raw-core" => RelayMode::RawCore,
                         #[cfg(feature = "hysteria")]
@@ -270,6 +274,26 @@ async fn handle_connection(
                 .await
         }
         #[cfg(feature = "hysteria")]
+        RelayMode::ProductChunks => {
+            let outbound = match client.connect_tcp(source, destination).await {
+                Ok(outbound) => outbound,
+                Err(error) => {
+                    let _ = write_reply(&mut client_stream, 1).await;
+                    return Err(error);
+                }
+            };
+            write_reply(&mut client_stream, 0).await?;
+            client
+                .copy_tcp_with_product_tracking_owned_chunks(
+                    client_stream,
+                    outbound,
+                    source,
+                    destination,
+                    64 * 1024,
+                )
+                .await
+        }
+        #[cfg(feature = "hysteria")]
         RelayMode::RawCore => {
             let mut outbound = match client
                 .connect_tcp_raw_hysteria_for_bench(source, destination)
@@ -391,6 +415,8 @@ impl std::fmt::Display for RelayMode {
         match self {
             Self::Tokio => f.write_str("tokio"),
             Self::ProductCopy => f.write_str("product-copy"),
+            #[cfg(feature = "hysteria")]
+            Self::ProductChunks => f.write_str("product-chunks"),
             #[cfg(feature = "hysteria")]
             Self::RawCore => f.write_str("raw-core"),
             #[cfg(feature = "hysteria")]
@@ -588,6 +614,23 @@ mod tests {
         let product = Arguments::parse(args, "127.0.0.1:1080".parse().unwrap())
             .expect("product-copy mode should parse");
         assert_eq!(product.relay_mode, RelayMode::ProductCopy);
+
+        #[cfg(feature = "hysteria")]
+        let product_chunks = [
+            "--config",
+            "benchmark.yaml",
+            "--proxy-name",
+            "bench",
+            "--relay-mode",
+            "product-chunks",
+        ]
+        .map(OsString::from);
+        #[cfg(feature = "hysteria")]
+        let product_chunks =
+            Arguments::parse(product_chunks, "127.0.0.1:1080".parse().unwrap())
+                .expect("product-chunks mode should parse");
+        #[cfg(feature = "hysteria")]
+        assert_eq!(product_chunks.relay_mode, RelayMode::ProductChunks);
 
         #[cfg(feature = "hysteria")]
         let raw_core = [
