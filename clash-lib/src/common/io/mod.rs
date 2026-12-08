@@ -657,7 +657,60 @@ where
     }
 }
 
+/// Relay a tracked stream, using its owned-chunk receive path when available.
 pub async fn copy_bidirectional_with_report(
+    a: Box<dyn ClientStream>,
+    b: &mut TrackedStream,
+    size: usize,
+    a_to_b_timeout_duration: Duration,
+    b_to_a_timeout_duration: Duration,
+    shutdown_mode: ShutdownMode,
+) -> Result<BidirectionalCopyReport, CopyBidirectionalError> {
+    #[cfg(feature = "hysteria")]
+    if b.supports_owned_chunk_read() {
+        return copy_bidirectional_with_report_owned_chunks(
+            a,
+            b,
+            size,
+            a_to_b_timeout_duration,
+            b_to_a_timeout_duration,
+            shutdown_mode,
+        )
+        .await;
+    }
+
+    copy_bidirectional_with_report_standard(
+        a,
+        b,
+        size,
+        a_to_b_timeout_duration,
+        b_to_a_timeout_duration,
+        shutdown_mode,
+    )
+    .await
+}
+
+#[cfg(feature = "transport-bench-api")]
+pub(crate) async fn copy_bidirectional_with_report_copy(
+    a: Box<dyn ClientStream>,
+    b: &mut TrackedStream,
+    size: usize,
+    a_to_b_timeout_duration: Duration,
+    b_to_a_timeout_duration: Duration,
+    shutdown_mode: ShutdownMode,
+) -> Result<BidirectionalCopyReport, CopyBidirectionalError> {
+    copy_bidirectional_with_report_standard(
+        a,
+        b,
+        size,
+        a_to_b_timeout_duration,
+        b_to_a_timeout_duration,
+        shutdown_mode,
+    )
+    .await
+}
+
+async fn copy_bidirectional_with_report_standard(
     mut a: Box<dyn ClientStream>,
     b: &mut TrackedStream,
     size: usize,
@@ -782,10 +835,10 @@ pub async fn copy_bidirectional_with_report(
     }
 }
 
-/// Benchmark-only relay variant that uses owned receive chunks when the
-/// tracked outbound stream advertises that capability.
-#[cfg(all(feature = "hysteria", feature = "transport-bench-api"))]
-pub async fn copy_bidirectional_with_report_owned_chunks(
+/// Relay variant that uses owned receive chunks when the tracked outbound
+/// stream advertises that capability.
+#[cfg(feature = "hysteria")]
+pub(crate) async fn copy_bidirectional_with_report_owned_chunks(
     mut a: Box<dyn ClientStream>,
     b: &mut TrackedStream,
     size: usize,
@@ -794,7 +847,7 @@ pub async fn copy_bidirectional_with_report_owned_chunks(
     shutdown_mode: ShutdownMode,
 ) -> Result<BidirectionalCopyReport, CopyBidirectionalError> {
     if !b.supports_owned_chunk_read() {
-        return copy_bidirectional_with_report(
+        return copy_bidirectional_with_report_standard(
             a,
             b,
             size,
@@ -1017,8 +1070,9 @@ mod tests {
     use super::{
         CopyBidirectional, CopyBidirectionalHooks, CopyBidirectionalOutcome,
         CopyBuffer, CopyBufferState, OwnedChunkCopyBuffer, ShutdownMode,
-        TransferState, copy_buf_bidirectional_with_probe,
-        copy_buf_bidirectional_with_report, copy_buf_bidirectional_with_timeout,
+        TransferState, copy_bidirectional_with_report,
+        copy_buf_bidirectional_with_probe, copy_buf_bidirectional_with_report,
+        copy_buf_bidirectional_with_timeout,
     };
 
     struct ChunkFeed {
@@ -1272,6 +1326,74 @@ mod tests {
             client_task.await.expect("client task").expect("client io"),
             b"response"
         );
+    }
+
+    #[cfg(feature = "hysteria")]
+    #[tokio::test]
+    async fn bidirectional_report_selects_owned_chunks_when_supported() {
+        use crate::app::dispatcher::{
+            OwnedChunkChainedStreamWrapper, StatisticsManager, TrackedStream,
+        };
+
+        let manager = StatisticsManager::new();
+        let (relay_client, mut client) = duplex(1024);
+        let client_task = tokio::spawn(async move {
+            client.write_all(b"request").await?;
+            client.shutdown().await?;
+            let mut response = Vec::new();
+            client.read_to_end(&mut response).await?;
+            Ok::<_, io::Error>(response)
+        });
+        let peer = OwnedRelayPeer {
+            feed: ChunkFeed {
+                batches: VecDeque::from([vec![Bytes::from_static(b"response")]]),
+            },
+            uploaded: Vec::new(),
+            shutdown_called: false,
+            stall_chunks: false,
+        };
+        let inner: crate::app::dispatcher::BoxedChainedStream =
+            Box::new(OwnedChunkChainedStreamWrapper::new_with_network_path_id(
+                peer,
+                None,
+                poll_relay_peer_chunks,
+            ));
+        let mut tracked = TrackedStream::new(
+            inner,
+            manager.clone(),
+            crate::session::Session::default(),
+            None,
+        )
+        .await;
+        let tracker = tracked.tracker_info();
+
+        let report = copy_bidirectional_with_report(
+            Box::new(relay_client),
+            &mut tracked,
+            64,
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            ShutdownMode::HalfClose,
+        )
+        .await
+        .expect("relay should select and complete owned-chunk forwarding");
+
+        assert_eq!(report.uploaded, 7);
+        assert_eq!(report.downloaded, 8);
+        assert!(!report.idle_timeout);
+        assert_eq!(
+            client_task.await.expect("client task").expect("client io"),
+            b"response"
+        );
+        assert_eq!(
+            tracker
+                .download_total
+                .load(std::sync::atomic::Ordering::Acquire),
+            8
+        );
+        let summary = manager.summary().await;
+        assert_eq!(summary.upload_total, 7);
+        assert_eq!(summary.download_total, 8);
     }
 
     #[tokio::test]

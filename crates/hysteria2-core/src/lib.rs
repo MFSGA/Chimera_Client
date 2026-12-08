@@ -8,7 +8,6 @@
 mod congestion;
 mod tcp_codec;
 
-#[cfg(feature = "bench-api")]
 use std::future::Future;
 
 use std::{
@@ -475,9 +474,8 @@ impl Hy2TcpStream {
     /// Poll a cancel-safe Quinn read that returns owned receive chunks.
     ///
     /// The ordinary `AsyncRead` implementation remains the general-purpose
-    /// interface. This capability lets a relay write Quinn-owned bytes
-    /// directly without first copying them into an intermediate read buffer.
-    #[cfg(feature = "bench-api")]
+    /// interface. A relay that supports vectored writes can forward Quinn-owned
+    /// bytes without first copying them into an intermediate read buffer.
     pub fn poll_read_chunks(
         &mut self,
         cx: &mut Context<'_>,
@@ -486,8 +484,14 @@ impl Hy2TcpStream {
         let mut read = std::pin::pin!(self.recv.read_chunks(chunks));
         read.as_mut()
             .poll(cx)
-            .map(|result| result.map_err(io::Error::other))
+            .map(|result| result.map_err(map_quinn_read_error))
     }
+}
+
+fn map_quinn_read_error(error: quinn::ReadError) -> io::Error {
+    // Match Quinn's AsyncRead conversion so reset/connection-loss diagnostics
+    // keep their established io::ErrorKind.
+    io::Error::from(error)
 }
 
 impl std::fmt::Debug for Hy2TcpStream {
@@ -566,6 +570,21 @@ mod tests {
         assert_eq!(select_brutal_bps(Some(10), ServerCcRx::Fixed(0)), Some(10));
         assert_eq!(select_brutal_bps(None, ServerCcRx::Fixed(8)), None);
         assert_eq!(select_brutal_bps(None, ServerCcRx::Fixed(0)), None);
+    }
+
+    #[test]
+    fn owned_chunk_read_errors_match_quinn_async_read_kinds() {
+        let reset = super::map_quinn_read_error(quinn::ReadError::Reset(
+            quinn::VarInt::from_u32(1),
+        ));
+        assert_eq!(reset.kind(), std::io::ErrorKind::ConnectionReset);
+
+        let closed = super::map_quinn_read_error(quinn::ReadError::ClosedStream);
+        assert_eq!(closed.kind(), std::io::ErrorKind::NotConnected);
+
+        let invalid =
+            super::map_quinn_read_error(quinn::ReadError::IllegalOrderedRead);
+        assert_eq!(invalid.kind(), std::io::ErrorKind::InvalidInput);
     }
 
     #[tokio::test]
