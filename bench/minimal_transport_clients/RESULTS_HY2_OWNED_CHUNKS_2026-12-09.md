@@ -129,3 +129,51 @@ CPU 秒/GiB 以 8 GiB 主方向数据作分母，同时包含反方向 512 MiB �
 - `cargo check --locked -p clash-lib --no-default-features --features hysteria` 未通过：仓库现有 `dns_client.rs` / `common/tls.rs` dead-code warnings 被 lint policy 视为错误；本轮未改这些文件。普通 HY2 feature 检查通过。
 - 独立 L2 Reviewer 对签名提交 `9f456608e75dc4ba95532b4bcb4b9ca07a331959` 给出 `APPROVE_WITH_EVIDENCE`；其父提交为 `96180c1b03fd343ce3327925a7cda25ab0af0f3f`，审查确认 commit tree `caaccf9f15d284a75929c28bb181888ec044a1f6` 与已审查工作树一致。Reviewer 未重跑测试或读取原始遥测。取消/底层 I/O 错误注入、API 混合负载、完整 App dispatcher 和其他平台仍未覆盖。
 - `cargo check --locked -p clash-lib --no-default-features --features hysteria` 曾被仓库已有的 `dns_client.rs` / `common/tls.rs` dead-code warning（该仓库配置按 error 处理）阻断；默认 HY2 构建通过，受影响文件不在本次改动中。
+
+## 阶段三：产品 relay 自动选择与 API 混合负载（2026-12-09）
+
+### 实现范围
+
+把 owned-chunk 能力从 benchmark-only API 提升为 HY2 产品路径：HY2 stream 在 `hysteria` feature 下暴露 owned `Bytes` 接收能力；普通 `copy_bidirectional_with_report` 只在 `TrackedStream` 声明支持时选择 vectored relay，其他流保持原 buffered-copy 路径。流量计量仍通过 `TrackedStream` 更新。Quinn read errors 沿用 `AsyncRead` 的 `io::ErrorKind` 映射。Benchmark 的 `product-copy` 强制旧路径作基线，`product-chunks` 调用普通产品 relay，验证自动选择行为。上行方向、UDP、Server、接收缓冲默认值均未改。
+
+### 固定条件与身份
+
+| 项目 | 条件 |
+|---|---|
+| Client 源码 | 基线 `304fba61ebc512a2663e8b3581917835d4692dc3`，最终代码 diff SHA-256 `8e3be09c8a6d2e4b4aa647de3586ff29df3f86eb40bb28b33acd47cd47e709be` |
+| Client A/B 测量 release 二进制 SHA-256 | `aa9525fb7508b791ef1d3c87b1501a503d36f72481a761c2e5cd687093b179c4` |
+| 修复错误映射后最终 release 二进制 SHA-256 | `bf4d4ef7447ce3a4c59168bfaed5acef982a4e4422cbce8ad5491443ccff1b17` |
+| Server 源码 / release 二进制 | `5bafd3b6a463c1cb35c61074bce35f7e368da683` / `700dd1e7a1ba3465f838a02d6ebb14f7be103fcfdf60c6590cd91a57de6bb004` |
+| 发生器 / TLS 源站 SHA-256 | `a873f66b94465c0b61a0a8aa5babdbd047113ded4cff599dccbfb8b63f878b25` / `60f3248d5502b17a73ac4c686acc83f0b85752b0ab519c8b52dd8554f871c11b` |
+| 网络和协议 | Linux 本机 loopback，Hysteria 2 TLS/H3，固定 Chimera Server 和本地 TLS 源站；所有进程固定在同一组 8 个逻辑 CPU |
+| 连接和流量 | Client q4；每格 8 GiB 下载 + 512 MiB 上传；C64 每流 128 MiB/8 MiB，C512 每流 16 MiB/1 MiB |
+| API 探针 | 4 条持久 SOCKS HTTP worker，各目标 10 请求/秒；每格约 210–288 请求，API 错误必须为 0 |
+| 完整性验证 | 两 relay mode 各先跑 512 条并发、每条双向 1 MiB 的 `full_verify`；正式吞吐格还核对完成连接数和总字节数 |
+| 重复与顺序 | C64 每模式 7 格，C512 每模式 15 格；交错平衡顺序；每次重启 Client，Server 和源站不变 |
+
+吞吐按每格成功交付的下载业务字节计算。API p95/p99 是各格分位数的中位数；范围列展示各格分位数的最小值到最大值，不是逐请求合并分布。进程 UDP drops 按 `/proc` socket inode 归属到 Client/Server；没有用系统全局 `RcvbufErrors` 代替进程计数。
+
+### 结果
+
+| 并发 | Relay | 格数 | 下载中位吞吐 | CV / 范围 | API p95/p99 中位数 | Client UDP drops 中位数 | Client HWM 中位数 | Client CPU 秒/GiB |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| 64 | `product-copy` | 7 | 10.672 Gbit/s | 1.38% / 10.510–11.003 | 48.9 / 69.3 ms | 49,509 | 218.1 MiB | 2.111 |
+| 64 | `product-chunks` | 7 | 11.241 Gbit/s (**+5.33%**) | 1.11% / 10.960–11.382 | 47.2 / 76.3 ms | 43,423 (−12.3%) | 160.2 MiB (−26.5%) | 2.135 (+1.1%) |
+| 512 | `product-copy` | 15 | 9.652 Gbit/s | 3.32% / 8.516–9.940 | 262.0 / 446.2 ms | 59,183 | 284.4 MiB | 2.229 |
+| 512 | `product-chunks` | 15 | 10.159 Gbit/s (**+5.25%**) | 0.88% / 9.971–10.316 | 267.3 / 464.3 ms | 55,358 (−6.5%) | 201.0 MiB (−29.3%) | 2.251 (+1.0%) |
+
+- 所有正式格均成功完成全部 64 或 512 个连接、精确交付 8 GiB 下载和 512 MiB 上传；C64 两组共 3,859 个 API 请求，C512 两组共 7,292 个请求，全部零错误。
+- 两种模式各自的 full-verify smoke 均完成 512 条流，双向各交付 512 MiB 并通过内容校验。
+- A/B 测量二进制早于最终错误映射修正；正式样本中没有发生 Quinn read error，成功数据路径不受该修正影响。最终二进制重新跑了两个 512 流 full-verify smoke，均通过。
+- 两个并发档的中位下载吞吐均提升约 5.3%；owned-chunk 组的 Client UDP drops 和 HWM 都更低。Client CPU/GiB 略增约 1%，因此结果支持减少中间拷贝/内存压力，但不证明 Client CPU 成本下降。
+- API p95/p99 在 C64 分别变化 −3.5% / +10.2%，在 C512 为 +2.0% / +4.1%。各模式逐格范围明显重叠，API 请求数有限且单格 p99 对少量慢请求敏感；没有观察到 API 错误。现有数据未显示稳定的尾延迟回归，也不能证明尾延迟完全相同。
+- 这组测量仍是 Linux loopback 的直接 Handler/benchmark bridge；使用了生产 HY2 Handler、`TrackedStream`、计量和普通 relay 选择逻辑，但没有启动完整 App dispatcher 或注入 `TrafficProof`。没有验证 Bsy/WAN、真实物理 NIC、其他平台、UDP 应用和长时间调度公平性。
+
+### 决策与验证
+
+- **将 HY2 owned-chunk 接收路径接入普通产品 relay。** 当前数据支持在相同 Server、Client 二进制、连接池、负载和 API 探针下取得约 5% 本机下载提升；其他协议和上行保留原路径。若完整 App 或 Bsy/WAN 的 API 尾延迟/成功率出现稳定回退，应立即用同一场景撤回默认选择。
+- 自动路径回归：`CARGO_TARGET_DIR=/tmp/chimera-client-owned-chunks-product-target-20261209 cargo test --locked -p clash-lib --features hysteria --lib owned_chunk`：7 passed；`CARGO_TARGET_DIR=/tmp/chimera-client-owned-chunks-product-target-20261209 cargo test --locked -p clash-lib --features hysteria --lib common::io::tests`：11 passed；`CARGO_TARGET_DIR=/tmp/chimera-client-owned-chunks-product-target-20261209 cargo test --locked -p clash-lib --features hysteria --lib app::dispatcher::tracked::flow_context_tests`：5 passed。第一次新增测试编译曾发现统计管理器被重复包入 `Arc`，修正后上述命令全部通过。
+- Core 回归：`CARGO_TARGET_DIR=/tmp/chimera-client-owned-chunks-product-target-20261209 cargo test --locked -p chimera-hysteria2-core`：12 passed，其中包含 Quinn read-error kind 映射回归。
+- `CARGO_TARGET_DIR=/tmp/chimera-client-owned-chunks-product-target-20261209 cargo check --locked -p clash-lib --features hysteria`：通过；`CARGO_TARGET_DIR=/tmp/chimera-client-owned-chunks-product-target-20261209 cargo clippy --locked -p clash-lib --all-targets --features hysteria -- -D warnings`：通过。Cargo 仍打印仓库已有的 vendor lint-inheritance 和未使用 `memory-stats`/`sysinfo` 提示。
+- `CARGO_TARGET_DIR=/tmp/chimera-client-owned-chunks-product-target-20261209 CARGO_PROFILE_RELEASE_STRIP=none cargo build --locked --release -p chimera-hy2-core-perf-client --no-default-features --features hy2-core`：错误映射修复后重建通过；`python3 -u /tmp/chimera-hy2-product-chunks-api-final-smoke-20261209.py`：`product-copy`、`product-chunks` 均完成 512 流双向完整校验；`cargo fmt --all -- --check` 与 `git diff --check`：通过。
+- 独立 L2 review：`APPROVE_WITH_EVIDENCE`。Reviewer 确认 Quinn error-kind 阻断已修复，其他传输仍走原路径，relay 状态、流量计量和错误边界有测试覆盖；最终复审未重跑测试。后续必测项：完整 App dispatcher/`TrafficProof`、更长时间的多流公平性、Bsy/WAN 复测和 Windows/macOS 编译/运行覆盖。

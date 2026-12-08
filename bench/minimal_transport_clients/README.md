@@ -160,9 +160,12 @@ wrapper rather than all dynamic dispatch. The modes are diagnostic-only.
 `product-copy` uses the benchmark bridge with the production `TrackedStream`
 and bidirectional-copy path, but skips the full App dispatcher and does not
 attach a `TrafficProof`. `product-chunks` keeps that tracked relay path and
-changes the HY2 receive direction to consume owned Quinn `Bytes` chunks with
-vectored writes. It is available only in benchmark builds with `hysteria` and
-`transport-bench-api`; it is not selected by normal product builds.
+exercises the production HY2 owned-chunk receive path, which consumes owned
+Quinn `Bytes` chunks with vectored writes. The benchmark-only mode selector
+requires `hysteria` and `transport-bench-api`; normal product builds select the
+same path automatically when a tracked stream advertises this capability.
+`product-copy` forces the previous buffered-copy path and exists only as an A/B
+baseline.
 `raw-concrete` returns the concrete HY2 stream before boxing.
 `raw-concrete-no-udp-rx` uses that same TCP stream path while skipping the idle
 HY2 UDP receive task; use it only for
@@ -177,8 +180,10 @@ standalone client's socket2 creation plus Tokio-to-Quinn wrapping sequence in
 the Handler. The override is limited to numeric loopback endpoints without an
 interface binding, port hopping, obfuscation, or Linux socket mark. Use it only
 for this local TCP ablation; it does not replace the connector path in product
-builds. All relay modes, the socket override, and the UDP-task switch are
-behind the benchmark API feature and leave the normal product path enabled.
+builds. Benchmark relay selectors, the socket override, and the UDP-task
+switch are behind the benchmark API feature; the production HY2 receive
+capability is enabled by the `hysteria` feature and selected by the normal
+tracked relay.
 
 The runtime-front-end packages do not implement the general CLI's
 compatibility mode or `--controller-ipc` override. Benchmark configs must not
