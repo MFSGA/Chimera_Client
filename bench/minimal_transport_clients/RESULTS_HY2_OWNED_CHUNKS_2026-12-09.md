@@ -177,3 +177,85 @@ CPU 秒/GiB 以 8 GiB 主方向数据作分母，同时包含反方向 512 MiB �
 - `CARGO_TARGET_DIR=/tmp/chimera-client-owned-chunks-product-target-20261209 cargo check --locked -p clash-lib --features hysteria`：通过；`CARGO_TARGET_DIR=/tmp/chimera-client-owned-chunks-product-target-20261209 cargo clippy --locked -p clash-lib --all-targets --features hysteria -- -D warnings`：通过。Cargo 仍打印仓库已有的 vendor lint-inheritance 和未使用 `memory-stats`/`sysinfo` 提示。
 - `CARGO_TARGET_DIR=/tmp/chimera-client-owned-chunks-product-target-20261209 CARGO_PROFILE_RELEASE_STRIP=none cargo build --locked --release -p chimera-hy2-core-perf-client --no-default-features --features hy2-core`：错误映射修复后重建通过；`python3 -u /tmp/chimera-hy2-product-chunks-api-final-smoke-20261209.py`：`product-copy`、`product-chunks` 均完成 512 流双向完整校验；`cargo fmt --all -- --check` 与 `git diff --check`：通过。
 - 独立 L2 review：`APPROVE_WITH_EVIDENCE`。Reviewer 确认 Quinn error-kind 阻断已修复，其他传输仍走原路径，relay 状态、流量计量和错误边界有测试覆盖；最终复审未重跑测试。后续必测项：完整 App dispatcher/`TrafficProof`、更长时间的多流公平性、remote-host/WAN 复测和 Windows/macOS 编译/运行覆盖。
+
+**阶段 4，风险 L2。2026-12-09 Linux loopback q1/q4/q8 复测**
+
+### 目标与边界
+
+- 目标：在产品 HY2 owned-chunk relay 已启用的当前客户端上，比较固定 QUIC 会话池 `q1`、`q4`、`q8` 对高并发有效吞吐、API 尾延迟、CPU、内存和 UDP 丢包的影响。
+- 非目标：不改连接池代码或默认值；不把 loopback 的结论外推为 remote-host/WAN、物理网卡或一般用户负载的结论。
+- 单变量：只改变客户端 `quic-connections`；三个配置都请求相同的 `udp-recv-buffer-size: 1048576`。本轮未读取回操作系统实际 `SO_RCVBUF`，故该值是配置请求值，不是 socket 实际值的证明。
+
+### 固定条件与方法
+
+| 项目 | 条件 |
+|---|---|
+| 日期、系统 | 2026-12-09；Linux version omitted；x86-64 processor；压测进程固定在同一组 8 个逻辑 CPU |
+| 网络、服务端 | 本机 loopback；同一个 Hysteria 2 TLS/H3 Chimera Server 与本地测试源站；服务端使用 Linux 默认 GSO/GRO 路径 |
+| Client release 二进制 SHA-256 | `bf4d4ef7447ce3a4c59168bfaed5acef982a4e4422cbce8ad5491443ccff1b17`（产品 `product-chunks` 路径） |
+| Server 源码 / release 二进制 | `redacted-server-snapshot-0670` / `700dd1e7a1ba3465f838a02d6ebb14f7be103fcfdf60c6590cd91a57de6bb004` |
+| 负载 | 每格 512 条并发 TCP 流；每条上传 1 MiB、下载 16 MiB；总计成功交付 512 MiB 上传和 8 GiB 下载 |
+| API 混合负载 | 4 条持久探针连接，各以目标 10 请求/秒运行；报告每格 p95/p99 的中位数和范围，不是把全部请求合并后计算的分位数 |
+| 重复 | 每个池 6 格，q1/q4/q8 交错轮换，共 18 格；每个池另跑一次 512 流、双向各 1 MiB 的 full-verify smoke |
+| 完整性 | 所有 smoke 通过；正式格确认 512 条连接与精确总字节数，正式吞吐内容没有逐字节哈希校验 |
+| 发生器 / 测试源站 SHA-256 | `a873f66b94465c0b61a0a8aa5babdbd047113ded4cff599dccbfb8b63f878b25` / `60f3248d5502b17a73ac4c686acc83f0b85752b0ab519c8b52dd8554f871c11b` |
+
+吞吐按客户端成功交付的业务字节计算。CV 为 6 格间总体标准差除以均值。CPU 秒/GiB 按每格双向合计 8.5 GiB 归一化；Client HWM 是单格进程峰值内存的中位数。进程 UDP socket drops 按进程 socket 归属；系统 `Udp.RcvbufErrors` 是主机级增量，不能归属给某一进程或 socket。
+
+### 当前产品 relay 的并发阶梯：q1/q2/q4
+
+这组复测专门寻找连接池扩大的并发区间，和下方 512 流 q1/q4/q8 结果分开统计，**不跨两组直接比较绝对吞吐**。
+
+| 项目 | 条件 |
+|---|---|
+| Client release 二进制 SHA-256 | `bf4d4ef7447ce3a4c59168bfaed5acef982a4e4422cbce8ad5491443ccff1b17`；`product-chunks` 产品 relay 路径 |
+| Server 源码 / 专用 Hysteria 2 二进制 | `redacted-server-snapshot-0670` / `456768fe4b0fedfd620cf233ed47edd5c697286fbdfc47d24cb4578b2fedebca` |
+| 网络与业务 | 本机 loopback、HY2 TLS/H3；本地 TLS/TCP payload target；每个正式格上下行各交付 2 GiB |
+| 主机资源 | Linux version omitted、x86-64 processor；Server、Client、发生器和源站进程固定在同一组 8 个逻辑 CPU |
+| 并发与重复 | TCP 流数 1/2/4/8/16/32/64/128/256/512；每个并发 × q1/q2/q4 交错重复 3 次，共 90 格 |
+| API 探针 | 4 条持久 HTTP keep-alive 会话，各以目标 10 请求/秒运行 |
+| 正确性 | 正式格核对完成连接数和双向精确字节数；q1/q2/q4 在 32 或 512 流分别完成 full-verify smoke，共 9 组 |
+| Client 缓冲设置 | 三个池大小均请求 `udp-recv-buffer-size: 1048576`；本组没有读回实际 socket `SO_RCVBUF` |
+| 发生器 / TLS target SHA-256 | `a873f66b94465c0b61a0a8aa5babdbd047113ded4cff599dccbfb8b63f878b25` / `60f3248d5502b17a73ac4c686acc83f0b85752b0ab519c8b52dd8554f871c11b` |
+
+每个吞吐数是 3 次正式格的中位数；下表 API 列是每格 p95 的中位数。吞吐 CV 在每个连接数、池大小和方向的 3 次重复间重新计算，范围为 0.09%–5.27%；压测发生器每次只运行一个正式速率样本，因此不采用其单格 CV 字段。90/90 格完成所有 TCP 流、双向字节数准确、API 错误为 0；9/9 smoke 都通过完整内容校验。
+
+| 同时 TCP 流 | q1 下载/上传 Gbit/s | q2 下载/上传 Gbit/s | q4 下载/上传 Gbit/s | API p95 q1/q2/q4 ms |
+|---:|---:|---:|---:|---:|
+| 1 | 5.51 / 3.76 | 5.61 / 3.82 | 5.74 / 3.73 | 12.0 / 8.7 / 4.7 |
+| 2 | 5.49 / 3.82 | 9.78 / 7.26 | 10.39 / 7.17 | 8.9 / 7.6 / 4.6 |
+| 4 | 5.42 / 3.96 | 11.02 / 7.50 | 13.38 / 12.69 | 10.1 / 9.5 / 15.6 |
+| 8 | 6.62 / 4.43 | 10.67 / 8.06 | 13.56 / 12.71 | 13.8 / 12.5 / 20.1 |
+| 16 | 5.87 / 4.30 | 10.21 / 8.01 | 13.06 / 11.96 | 19.8 / 18.4 / 27.6 |
+| 32 | 5.71 / 4.27 | 9.56 / 8.00 | 11.95 / 11.45 | 27.4 / 29.7 / 55.0 |
+| 64 | 5.83 / 4.13 | 9.02 / 7.43 | 10.65 / 12.06 | 54.0 / 54.0 / 61.5 |
+| 128 | 5.20 / 3.97 | 8.80 / 7.40 | 10.67 / 11.86 | 106.6 / 85.0 / 140.8 |
+| 256 | 4.47 / 3.72 | 8.63 / 7.12 | 10.37 / 10.81 | 186.6 / 165.0 / 194.6 |
+| 512 | 1.69 / 3.41 | 7.78 / 6.57 | 9.27 / 8.35 | 384.5 / 276.0 / 232.2 |
+
+- 2–256 流下，q2 相对 q1 的下载吞吐提升 54.7%–103.3%，上传提升 80.0%–91.4%；512 流时分别提升 360.7% 和 92.4%。除 32 流 p95 增加 8.5% 外，q2 的 API p95 与 q1 相近或更低；512 流 q1 的 Client+Server CPU 合计约 14.69 CPU 秒/GiB，q2 降至 4.59，Client HWM 从 71.1 增至 104.6 MiB。
+- q4 相对 q2 在 4–32 流继续提高吞吐：下载约 +21%–28%、上传 +43%–69%，但 API p95 增加约 50%–85%，Client HWM 增到约 65–95 MiB。64–256 流 q4 再提高吞吐约 18%–21%（下载）、52%–62%（上传），Client HWM 为约 127–157 MiB；API 尾延迟的变化随并发档而变。512 流 q4 比 q2 快约 19%/27%，API p95/p99 反而低约 16%/26%，Client HWM 则由 104.6 增至 164.5 MiB。
+- 单流 q1/q2/q4 吞吐基本在重复波动范围内，预热多条 QUIC 会话没有可测的单流吞吐收益。当前回环数据指向：q2 是 2–256 并发时较均衡的显式档位；q4 是偏吞吐的档位，4–32 流会牺牲 API 尾延迟。此处只描述本机负载，不改变产品默认值，也不构成 WAN 配置建议。
+
+### 512 流 q1/q4/q8 对照
+
+| 指标 | q1 | q4 | q8 |
+|---|---:|---:|---:|
+| 下载 Gbit/s（中位数；CV；范围） | 1.459；1.86%；1.404–1.490 | 10.051；1.27%；9.755–10.131 | 10.195；0.74%；10.031–10.269 |
+| 上传 Gbit/s（中位数；CV；范围） | 3.123；2.93%；3.017–3.295 | 7.875；8.01%；6.479–8.230 | 7.853；5.84%；7.381–8.651 |
+| API p95 / p99 中位数（ms） | 434.3 / 662.0 | 244.5 / 473.1 | 332.0 / 596.4 |
+| Client / Server CPU 秒/GiB | 5.279 / 19.135 | 2.116 / 2.205 | 2.300 / 2.444 |
+| Client HWM 中位数（MiB） | 67.8 | 199.2 | 413.0 |
+| Client / Server UDP socket drops 中位数 | 501 / 0 | 56,172 / 399 | 127,551 / 3,559 |
+| 主机 `Udp.RcvbufErrors` 中位数 | 501 | 56,716 | 129,916 |
+| API 错误 / 每格 API 请求数中位数 | 0 / 911 | 0 / 251 | 0 / 221 |
+
+- 这组下载为 8 GiB、上传为 512 MiB，与上方等量上下行阶梯负载不同。q4 相对 q1 的下载和上传吞吐分别提高 **588.8%** 与 **152.2%**；API p95/p99 中位数分别降低约 **43.7%** 与 **28.5%**。这表明在本轮下载偏重的 512 流 loopback 混合负载下，单会话池成为明显限制，q4 提供了大部分吞吐收益。
+- q8 相对 q4 的下载只提高 **1.44%**，上传反而下降 **0.29%**；API p95/p99 分别升高 **35.8% / 26.1%**，Client HWM 增加约 **107%**，Client UDP drops 约为 **2.27 倍**。该负载下没有证据支持将池从 q4 扩至 q8。
+- 每格 API 错误均为 0。q1 的运行时间较长，所以每格探针请求数更多；p95/p99 是逐格分位数的中位数，不能将请求数或分位数范围误读为相同样本量的合并分布。
+- q4 可作为**本机高并发吞吐诊断配置**。不据此把产品默认值改成 q4：尚未覆盖低并发/短请求、电池与内存压力、拥塞链路、公平性、remote-host/WAN 和多个客户端实例争用。
+- q1 的 drops 较少但吞吐远低，q8 的吞吐略高但延迟、内存和丢包计数更差。socket drop 绝对值本身不是端到端丢包率；需要结合成功交付字节、延迟和重传观察。
+
+### 下一步
+
+本机阶梯已覆盖 1–512 流。下一步用当前主分支构建的客户端和同一服务端，在 remote-host/WAN 复跑 q1/q2/q4 的 8/64/256/512 流组合，并优先复核 q2 在 API 尾延迟方面的平衡性、q4 的高并发收益与额外内存成本。若远端趋势与回环一致，再决定是否实现按负载扩池或更改默认值；不把两台主机同一出口的并行会话当作独立网络路径。
