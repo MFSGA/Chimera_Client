@@ -917,7 +917,7 @@ pub struct OutboundHysteria2 {
     #[serde(default)]
     pub quic_connections: Option<u8>,
     /// Optional OS UDP receive buffer size in bytes for HY2 endpoint sockets.
-    /// On Linux, a direct connection with at least four QUIC connections
+    /// On Linux, a direct connection with at least two QUIC connections
     /// requests 1 MiB by default when this field and port hopping are unset.
     #[serde(default)]
     pub udp_recv_buffer_size: Option<usize>,
