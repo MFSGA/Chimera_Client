@@ -50,7 +50,7 @@ Q2 合计吞吐在四个 Client/Server 配对提升 63.3%–94.3%，上传与下
 
 ## 缓冲复制与 owned-chunk relay A/B
 
-`product-copy` 走标准缓冲复制；`product-chunks` 直接取得 Quinn owned `Bytes` 并 vectored-write 到本地 TCP。表格先列旧二进制 4 次/模式/配对，再列代码将产品默认改回 buffered 后的新二进制复核 2 次/模式/配对。吞吐格式均为上传/下载/合计 Gbit/s。
+`product-copy` 走标准缓冲复制；`product-chunks` 直接取得 Quinn owned `Bytes` 并 vectored-write 到本地 TCP。表格先列旧二进制 4 次/模式/配对，再列代码将产品默认改回 buffered 后的新二进制复核 2 次/模式/配对。**此处 owned-chunk 批次为 8**，是后来批次扫描前的历史结果；不能直接外推到当前 512 批次。吞吐格式均为上传/下载/合计 Gbit/s。
 
 | Server / 池 | 旧二进制 buffered（n=4） | 旧二进制 owned-chunks（n=4） | 旧二进制 buffered 相对 owned 下载增幅 | 新二进制 buffered（n=2） | 新二进制 owned（n=2） | 新二进制 buffered 相对 owned 下载增幅 |
 |---|---:|---:|---:|---:|---:|---:|
@@ -59,14 +59,14 @@ Q2 合计吞吐在四个 Client/Server 配对提升 63.3%–94.3%，上传与下
 | 官方 / Q1 | 2.629 / 2.076 / 4.697 | 2.962 / 0.900 / 3.902 | +130.7% | 2.679 / 1.915 / 4.594 | 3.016 / 0.873 / 3.889 | +119.4% |
 | 官方 / Q2 | 5.330 / 2.380 / 7.675 | 5.484 / 1.804 / 7.288 | +31.9% | 5.020 / 2.573 / 7.594 | 5.466 / 1.936 / 7.402 | +32.9% |
 
-两轮方向一致：owned-chunk 在单向下载诊断中曾有约 5% 收益，但 API 与上下行同时繁忙时，它在四个配对都降低下载。旧二进制中 buffered 下载比 owned 高 30.0%–130.7%；新二进制复核高 31.2%–119.4%，换算为 owned 相对 buffered 低 23.8%–54.4%。缓冲复制的上传略低，但总吞吐四个配对均较高；新二进制总吞吐高 2.6%–18.1%。API 错误仍为零，API 尾延迟没有出现统一恶化。CPU/HWM 数据未显示简单的 CPU 饱和解释。
+两轮方向一致：batch8 owned-chunk 在单向下载诊断中曾有约 5% 收益，但 API 与上下行同时繁忙时，它在四个配对都降低下载。旧二进制中 buffered 下载比 owned 高 30.0%–130.7%；新二进制复核高 31.2%–119.4%，换算为 owned 相对 buffered 低 23.8%–54.4%。缓冲复制的上传略低，但总吞吐四个配对均较高；新二进制总吞吐高 2.6%–18.1%。API 错误仍为零，API 尾延迟没有出现统一恶化。CPU/HWM 数据未显示简单的 CPU 饱和解释。之后的 4/8/16 流 batch512 对照见[批次大小结果](RESULTS_HY2_OWNED_CHUNK_BATCH_SIZE_2026-12-10.md)：在同一台本机 Chimera Server 上，下行与总吞吐方向反转，但 API p95/p99 略升；这并不推翻本表的官方 Server 结果，因为两轮批次大小不同。
 
-测量确认的是**relay 选路会导致该负载下的性能变化**，尚未确认 owned-chunk 为何损失下行吞吐。可能的调度、公平性或 socket 写批次原因仍须通过 profile/小步参数 A/B 证实，不能从这张表直接推断根因。
+测量确认的是**batch8 relay 选路会导致该负载下的性能变化**，尚未确认 batch8 owned-chunk 为何损失下行吞吐。可能的调度、公平性或 socket 写批次原因仍须通过 profile/小步参数 A/B 证实，不能从这张表直接推断根因。
 
 ## 决定与下一步
 
-- 正常产品 relay 默认使用 buffered copy；owned-chunk 作为显式基准模式保留，不自动选择。这个决定以网页/API 与后台双向繁忙时的总体交付为优先，接受其在单向下载下可能失去的约 5% 诊断收益。
+- 本表对应的 batch8 曾导致混合负载下行下降。当前工作树候选使用 batch512，并仅对 HY2-capable `TrackedStream` 自动选择 owned-chunk；同一 Chimera Server 本机的结果显示总吞吐提升，但 API p99 有约 2–8 ms 点估计回退。该结果仍需更长本机公平性复核及 remote-host/WAN 验证，不能用来声称远端提升。
 - Q1 继续是未配置时的默认会话池。Q2 的 loopback 吞吐优势可用于已确认支持多会话的高并发场景；它不是 WAN 普遍收益证明。
-- 下一项仍是本机：对 owned-chunk 的每轮批量大小/每次 poll 写预算做 profile 和单变量 A/B；同时记录方向各自 CPU、QUIC 发送/接收窗口、TCP socket 队列及定时器唤醒。目标是找到回环混合负载下的瓶颈机制，再决定是否保留专用路径。完成局部 A/B 前不去 remote-host 做“胜出”宣称。
+- 下一项仍是本机：保持 512 批次，用较长的 API+全双工负载检查公平性，并 profile `read_chunks` 批处理、每次 poll 写入预算、QUIC 窗口、TCP socket 队列及任务唤醒。确认延迟代价可接受后，再用同一 Client/Server/协议配置复核 remote-host/WAN；不把 loopback 结果表述为远端胜出。
 
 代码验证：`cargo fmt --all -- --check`、`git diff --check`；`cargo test --locked -p clash-lib --lib convert_hysteria2_quic_connection_counts --features hysteria`（1/1 passed）；`cargo test --locked -p clash-lib --lib common::io::tests --features 'hysteria,transport-bench-api'`（11/11 passed）；`cargo test --locked -p clash-lib --lib tracked_stream_counts_owned_chunks_and_authenticated_user_bytes --features 'hysteria,transport-bench-api'`（1/1 passed）；`cargo clippy --locked -p clash-lib --all-targets --features 'hysteria,transport-bench-api' -- -D warnings`、`cargo check --locked -p clash-lib --features hysteria` 与 `cargo build --locked --release -p chimera-hy2-core-perf-client --no-default-features --features hy2-core` 均成功。探索性 `cargo check --no-default-features --features hysteria` 仍被仓库现有 DNS/TLS 未使用字段的 `dead_code` lint 阻断；本次 owned-chunk relay helper 和测试 fixture 已限制到 `transport-bench-api`，不再触发该精简组合中的新告警。性能矩阵使用本地临时 runner 与凭据文件；凭据、具体配置和本机绝对路径未写入仓库。

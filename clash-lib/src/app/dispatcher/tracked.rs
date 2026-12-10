@@ -399,12 +399,12 @@ impl TrackedStream {
         &mut self.inner
     }
 
-    #[cfg(all(feature = "hysteria", feature = "transport-bench-api"))]
+    #[cfg(feature = "hysteria")]
     pub(crate) fn supports_owned_chunk_read(&self) -> bool {
         self.inner.supports_owned_chunk_read()
     }
 
-    #[cfg(all(feature = "hysteria", feature = "transport-bench-api"))]
+    #[cfg(feature = "hysteria")]
     pub(crate) fn poll_read_owned_chunks(
         &mut self,
         cx: &mut std::task::Context<'_>,
@@ -985,10 +985,10 @@ mod flow_context_tests {
         task::{Context, Poll},
     };
 
-    #[cfg(all(feature = "hysteria", feature = "transport-bench-api"))]
+    #[cfg(feature = "hysteria")]
     use std::io;
 
-    #[cfg(all(feature = "hysteria", feature = "transport-bench-api"))]
+    #[cfg(feature = "hysteria")]
     use crate::app::dispatcher::OwnedChunkChainedStreamWrapper;
     use crate::{
         app::{
@@ -997,7 +997,7 @@ mod flow_context_tests {
         },
         session::{Network, Session, SocksAddr, Type},
     };
-    #[cfg(all(feature = "hysteria", feature = "transport-bench-api"))]
+    #[cfg(feature = "hysteria")]
     use bytes::Bytes;
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
@@ -1006,7 +1006,7 @@ mod flow_context_tests {
         TrackedDatagram, TrackedStream,
     };
 
-    #[cfg(all(feature = "hysteria", feature = "transport-bench-api"))]
+    #[cfg(feature = "hysteria")]
     fn poll_duplex_owned_chunks(
         stream: &mut tokio::io::DuplexStream,
         cx: &mut Context<'_>,
@@ -1173,7 +1173,7 @@ mod flow_context_tests {
         assert_eq!(summary.upload_total, 2);
     }
 
-    #[cfg(all(feature = "hysteria", feature = "transport-bench-api"))]
+    #[cfg(feature = "hysteria")]
     #[tokio::test]
     async fn tracked_stream_counts_owned_chunks_and_authenticated_user_bytes() {
         let manager = StatisticsManager::new();
