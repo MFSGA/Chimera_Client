@@ -37,10 +37,31 @@
 
 4 流产品路径 ABBA 有一个明显偏低的 owned 上传格；该组合计吞吐 CV 为 9.39%，高于其它档，所以 4 流增幅不能单独当成稳态结论。8/16 流的趋势较稳定，但下行提升伴随上传略降、API p95/p99 小幅增加。API 没有失败，HTTP offered rate 约 40 req/s。客户端/服务端 CPU 的 10 秒中位用量分别是：4 流 21.94/17.05 → 22.10/18.34 CPU 秒；8 流 20.45/19.33 → 21.04/20.18；16 流 19.55/21.34 → 19.40/20.63。未观察到稳定的 CPU 节省；HWM 点估计也未呈现批次路径统一增内存。
 
+## 公平性预算复测：256 KiB 长测与 64 KiB 筛选
+
+为验证批量写入是否拖慢同一 runtime 上的短 API 请求，在 `Owned 512` 写路径每轮额外加入写入字节预算、flush 和主动让出。固定 Linux loopback、CPU affinity 0–7、同一 Chimera Server/BBR、Q2、生产 HY2 Handler、4 条业务流（2 上传 + 2 下载）和 40 req/s API。每格都做完整内容校验，API 错误数为 0。
+
+| 变体 | 每格负载时长与样本数 | 上传 / 下载 / 合计中位数 Gbit/s | API p95 / p99 中位数 ms | Client/Server CPU 秒中位数 | Client/Server VmHWM MiB 中位数 |
+|---|---:|---:|---:|---:|---:|
+| Buffered 对照 | 90 秒，n=4 | 6.221 / 3.233 / 8.980 | 10.646 / 20.875 | 186.13 / 150.03 | 58.30 / 116.07 |
+| Owned 512 + 256 KiB 写入预算 | 90 秒，n=4 | 5.013 / 4.372 / 9.316 | 16.565 / 27.701 | 181.00 / 153.52 | 60.13 / 127.03 |
+| Buffered 对照 | 10 秒，n=4 | 6.442 / 2.736 / 9.207 | 8.814 / 15.254 | 21.92 / 17.26 | 49.90 / 47.63 |
+| Owned 512 + 64 KiB 写入预算 | 10 秒，n=4 | 6.071 / 4.190 / 10.249 | 12.578 / 26.538 | 22.51 / 18.46 | 49.45 / 54.14 |
+
+按每轮 ABBA 配对后再取中位数，256 KiB 长测相对 buffered 的上传 / 下载 / 合计变化为 −19.4% / +36.4% / +0.2%，API p95 / p99 增加 50.9% / 40.3%，Server VmHWM 中位数多约 9.4%。64 KiB 的 10 秒筛选变化为 −6.1% / +53.2% / +10.4%，API p95 / p99 增加 43.2% / 41.7%；它没有长测复核。不同负载时长的中位数不能横向比较，只比较同一时长的配对格。
+
+256 KiB 预算没有带来可确认的交互公平性改善，64 KiB 短测也显示下载吞吐与 API 尾延迟继续互相牵制。因此本次试验的预算、flush 与主动让出代码不保留；生产 `Owned 512` 路径恢复为无该预算的已提交版本。结论只适用于这组本机 loopback 工作负载，不说明公网链路或不同业务流数量下的表现。
+
+紧接着对 buffered 与 owned512 混合负载采集的 Client/Server CPU profile 记录在[本机 profile 结果](RESULTS_HY2_CPU_PROFILE_2026-12-10.md)。其样本合并了两种 relay，适合列出共同热点，不足以证明 owned512 或某个方向造成了特定函数开销。
+
+试验 Client 工作树基线为 `redacted-client-snapshot-0648`，其上仅叠加本次未提交预算实验；两个临时 runner 沿用了旧的 `source_commits.client=redacted-client-snapshot-0144...` 字段，因此该字段不代表这次实际构建，本文按 Git HEAD 与实验差异更正。256 KiB / 64 KiB 候选 Client 二进制 SHA-256 分别为 `ac8ea3580ee83f2b1a504ede5a0257ac60345f82ba3da140a5ad584f76d72ec7` / `44ce22911bf52caffdda5cf22484808925a7877fa51bbc7f92f5a40644630e07`；Server 二进制为 `ea8f379cc9d214cdc8a45236a0bd15726b1da8f7b7ee6a48eb763818fd3df466`；发生器 SHA-256 为 `a873f66b94465c0b61a0a8aa5babdbd047113ded4cff599dccbfb8b63f878b25`；内容目标 SHA-256 为 `60f3248d5502b17a73ac4c686acc83f0b85752b0ab519c8b52dd8554f871c11b`。临时 runner 和连接配置留在本机，未加入仓库。
+
+256 KiB 版本验证：`cargo fmt --all`、`cargo test --locked -p clash-lib --lib common::io::tests --features 'hysteria,transport-bench-api'`（12/12）、`cargo check --locked -p clash-lib --features hysteria`、`cargo clippy --locked -p clash-lib --all-targets --features 'hysteria,transport-bench-api' -- -D warnings` 和 HY2 core release 构建通过。64 KiB 只改预算常量后，`cargo fmt --all -- --check`、同一 12 项定向测试及 HY2 core release 构建通过；没有为这个常量筛选重复跑 Clippy。最终代码已恢复到 `redacted-client-snapshot-0648`，文档差异通过 `git diff --check`。
+
 ## 实现决策与限制
 
 - 在当前本机 Chimera Server 条件下，512 chunks 是已测大小中更好的下行与合计吞吐候选；1024 没有继续带来收益。当前工作树的 HY2-capable `TrackedStream` 会自动走 512 owned-chunk 路径，其他流继续 buffered。4 流已直接验证生产选路；8/16 流验证的是同一 owned-chunk copy kernel 的显式基准路径。
-- 这是吞吐与交互尾延迟的取舍：4/8/16 流的 API p99 点估计分别增加约 7.6/2.2/6.2 ms。数据暂不支持称为全场景最优，也没有覆盖 90 秒以上公平性、真实网卡、RTT/丢包、remote-host/WAN、Windows/macOS 或浏览器应用。
-- 下一步先在本机做较长时公平性/尾延迟复核，并确认 `read_chunks` 大批量处理是否需要每轮写入预算或主动让出；再在同一 Client×Server×协议下用 remote-host/WAN 验证。未完成这些验证前，本文结论只限于本机吞吐候选。
+- 这是吞吐与交互尾延迟的取舍：4/8/16 流的 API p99 点估计分别增加约 7.6/2.2/6.2 ms。新增的 90 秒公平性结果只覆盖 4 流；更长时、多流公平性、真实网卡、RTT/丢包、remote-host/WAN、Windows/macOS 和浏览器应用仍未验证。
+- 批次 512 的长时对照和混合路径 CPU profile 已完成；每轮写入预算没有压低 API 尾延迟，合并 profile 也未隔离 relay 模式的热点。下一步按模式和方向分层 profile，并在相同本机负载下比较 256/512 owned 批次；再基于证据选择具体热路径，之后用同一 Client×Server×协议组合复测 remote-host/WAN。未完成 WAN 复核前，本文结论只限于本机。
 
 本轮产品路径 Client 二进制 SHA-256：`6da5f36dec4bf0dc8dd3de011da8efe939bee86ba198dc571c42f34408ebb6aa`。Server SHA-256：`ea8f379cc9d214cdc8a45236a0bd15726b1da8f7b7ee6a48eb763818fd3df466`。发生器 SHA-256：`a873f66b94465c0b61a0a8aa5babdbd047113ded4cff599dccbfb8b63f878b25`。内容目标 SHA-256：`60f3248d5502b17a73ac4c686acc83f0b85752b0ab519c8b52dd8554f871c11b`。Client 基线提交为 `redacted-client-snapshot-0152`；Server 源码提交为 `redacted-server-snapshot-1409`。
