@@ -264,7 +264,8 @@ impl OwnedChunkCopyBuffer {
     {
         loop {
             if self.chunk_index == self.chunk_count && !self.read_done {
-                self.chunks.fill(Bytes::new());
+                // Only the previous batch can hold payload; the unused tail stays empty.
+                self.chunks[..self.chunk_count].fill(Bytes::new());
                 match poll_read_chunks(reader, cx, &mut self.chunks) {
                     Poll::Ready(Ok(Some(count))) => {
                         if count == 0 || count > self.chunks.len() {
