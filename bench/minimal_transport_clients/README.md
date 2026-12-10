@@ -158,15 +158,18 @@ and Tokio copy loop.
 Both paths still use a trait object; this removes the outer metadata/forwarding
 wrapper rather than all dynamic dispatch. The modes are diagnostic-only.
 `product-copy` uses the benchmark bridge with the production `TrackedStream`
-and the normal buffered bidirectional-copy path, but skips the full App
-dispatcher and does not attach a `TrafficProof`. `product-chunks` keeps that
-tracked relay path and explicitly exercises the HY2 owned-chunk receive path,
-which consumes owned Quinn `Bytes` chunks with vectored writes. The
+and forces the standard buffered bidirectional-copy path, but skips the full
+App dispatcher and does not attach a `TrafficProof`. `product-chunks` uses the
+same tracked relay and normal product selector; HY2 streams that advertise
+owned-chunk reads use batched Quinn `Bytes` with vectored writes, while other
+streams retain buffered copy. The current batch size is 512 chunks. The
 benchmark-only mode selector requires `hysteria` and `transport-bench-api`.
-Normal product relay currently uses buffered copy: loopback API-plus-aggregate
-full-duplex A/B showed a substantial owned-chunk downlink regression, despite
-its earlier single-direction download gain. The explicit `product-chunks`
-mode remains available for profiling and future controlled comparisons.
+Earlier loopback comparisons used an 8-chunk batch and showed a downlink
+regression under aggregate full-duplex load. The later batch-size scan found
+512 improved downlink and total goodput in the tested local Chimera Server
+matrix, with a small API tail-latency cost. These results and their limits are
+documented in [the batch-size report](RESULTS_HY2_OWNED_CHUNK_BATCH_SIZE_2026-12-10.md);
+they do not yet establish a WAN benefit.
 `raw-concrete` returns the concrete HY2 stream before boxing.
 `raw-concrete-no-udp-rx` uses that same TCP stream path while skipping the idle
 HY2 UDP receive task; use it only for

@@ -264,7 +264,7 @@ async fn handle_connection(
             };
             write_reply(&mut client_stream, 0).await?;
             client
-                .copy_tcp_with_product_tracking(
+                .copy_tcp_with_product_tracking_buffered(
                     client_stream,
                     outbound,
                     source,
@@ -284,7 +284,7 @@ async fn handle_connection(
             };
             write_reply(&mut client_stream, 0).await?;
             client
-                .copy_tcp_with_product_tracking_owned_chunks(
+                .copy_tcp_with_product_tracking(
                     client_stream,
                     outbound,
                     source,

@@ -211,7 +211,7 @@ impl CopyBuffer {
     }
 }
 
-const OWNED_CHUNK_BATCH_SIZE: usize = 8;
+const OWNED_CHUNK_BATCH_SIZE: usize = 512;
 
 type PollOwnedChunks<R> = for<'cx> fn(
     &mut R,
@@ -657,13 +657,42 @@ where
     }
 }
 
-/// Relay a tracked stream with the buffered copy path.
-///
-/// The owned-chunk path remains available to the benchmark harness, but is not
-/// selected automatically: loopback A/B measurements show a single-direction
-/// download gain and a substantial downlink regression under concurrent
-/// bidirectional load.
+/// Relay a tracked stream, using owned receive chunks when the stream supports it.
 pub async fn copy_bidirectional_with_report(
+    a: Box<dyn ClientStream>,
+    b: &mut TrackedStream,
+    size: usize,
+    a_to_b_timeout_duration: Duration,
+    b_to_a_timeout_duration: Duration,
+    shutdown_mode: ShutdownMode,
+) -> Result<BidirectionalCopyReport, CopyBidirectionalError> {
+    #[cfg(feature = "hysteria")]
+    if b.supports_owned_chunk_read() {
+        return copy_bidirectional_with_report_owned_chunks(
+            a,
+            b,
+            size,
+            a_to_b_timeout_duration,
+            b_to_a_timeout_duration,
+            shutdown_mode,
+        )
+        .await;
+    }
+
+    copy_bidirectional_with_report_standard(
+        a,
+        b,
+        size,
+        a_to_b_timeout_duration,
+        b_to_a_timeout_duration,
+        shutdown_mode,
+    )
+    .await
+}
+
+/// Force the standard buffered relay for an explicit benchmark baseline.
+#[cfg(feature = "transport-bench-api")]
+pub(crate) async fn copy_bidirectional_with_report_copy(
     a: Box<dyn ClientStream>,
     b: &mut TrackedStream,
     size: usize,
@@ -809,7 +838,7 @@ async fn copy_bidirectional_with_report_standard(
 
 /// Relay variant that uses owned receive chunks when the tracked outbound
 /// stream advertises that capability.
-#[cfg(all(feature = "hysteria", feature = "transport-bench-api"))]
+#[cfg(feature = "hysteria")]
 pub(crate) async fn copy_bidirectional_with_report_owned_chunks(
     mut a: Box<dyn ClientStream>,
     b: &mut TrackedStream,
@@ -1315,7 +1344,7 @@ mod tests {
 
     #[cfg(feature = "hysteria")]
     #[tokio::test]
-    async fn bidirectional_report_uses_buffered_io_for_owned_capable_streams() {
+    async fn bidirectional_report_selects_owned_chunks_for_owned_capable_streams() {
         use crate::app::dispatcher::{
             OwnedChunkChainedStreamWrapper, StatisticsManager, TrackedStream,
         };
@@ -1364,7 +1393,7 @@ mod tests {
             ShutdownMode::HalfClose,
         )
         .await
-        .expect("buffered relay should complete for an owned-capable stream");
+        .expect("owned-chunk relay should complete for an owned-capable stream");
 
         assert_eq!(report.uploaded, 7);
         assert_eq!(report.downloaded, 8);
@@ -1379,7 +1408,7 @@ mod tests {
                 .load(std::sync::atomic::Ordering::Acquire),
             8
         );
-        assert_eq!(owned_reads.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert!(owned_reads.load(std::sync::atomic::Ordering::Relaxed) > 0);
         let summary = manager.summary().await;
         assert_eq!(summary.upload_total, 7);
         assert_eq!(summary.download_total, 8);
