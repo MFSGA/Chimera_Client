@@ -921,7 +921,7 @@ fn recommended_hysteria2_udp_recv_buffer_size(
 ) -> Option<usize> {
     #[cfg(target_os = "linux")]
     {
-        (quic_connections >= 4).then_some(1024 * 1024)
+        (quic_connections >= 2).then_some(1024 * 1024)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -1598,7 +1598,14 @@ mod tests {
         #[cfg(target_os = "linux")]
         {
             assert_eq!(super::recommended_hysteria2_udp_recv_buffer_size(1), None);
-            assert_eq!(super::recommended_hysteria2_udp_recv_buffer_size(3), None);
+            assert_eq!(
+                super::recommended_hysteria2_udp_recv_buffer_size(2),
+                Some(1024 * 1024)
+            );
+            assert_eq!(
+                super::recommended_hysteria2_udp_recv_buffer_size(3),
+                Some(1024 * 1024)
+            );
             assert_eq!(
                 super::recommended_hysteria2_udp_recv_buffer_size(4),
                 Some(1024 * 1024)
@@ -1610,7 +1617,7 @@ mod tests {
         }
 
         #[cfg(not(target_os = "linux"))]
-        assert_eq!(super::recommended_hysteria2_udp_recv_buffer_size(4), None);
+        assert_eq!(super::recommended_hysteria2_udp_recv_buffer_size(2), None);
     }
 
     #[tokio::test]
