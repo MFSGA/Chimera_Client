@@ -657,41 +657,13 @@ where
     }
 }
 
-/// Relay a tracked stream, using its owned-chunk receive path when available.
+/// Relay a tracked stream with the buffered copy path.
+///
+/// The owned-chunk path remains available to the benchmark harness, but is not
+/// selected automatically: loopback A/B measurements show a single-direction
+/// download gain and a substantial downlink regression under concurrent
+/// bidirectional load.
 pub async fn copy_bidirectional_with_report(
-    a: Box<dyn ClientStream>,
-    b: &mut TrackedStream,
-    size: usize,
-    a_to_b_timeout_duration: Duration,
-    b_to_a_timeout_duration: Duration,
-    shutdown_mode: ShutdownMode,
-) -> Result<BidirectionalCopyReport, CopyBidirectionalError> {
-    #[cfg(feature = "hysteria")]
-    if b.supports_owned_chunk_read() {
-        return copy_bidirectional_with_report_owned_chunks(
-            a,
-            b,
-            size,
-            a_to_b_timeout_duration,
-            b_to_a_timeout_duration,
-            shutdown_mode,
-        )
-        .await;
-    }
-
-    copy_bidirectional_with_report_standard(
-        a,
-        b,
-        size,
-        a_to_b_timeout_duration,
-        b_to_a_timeout_duration,
-        shutdown_mode,
-    )
-    .await
-}
-
-#[cfg(feature = "transport-bench-api")]
-pub(crate) async fn copy_bidirectional_with_report_copy(
     a: Box<dyn ClientStream>,
     b: &mut TrackedStream,
     size: usize,
@@ -837,7 +809,7 @@ async fn copy_bidirectional_with_report_standard(
 
 /// Relay variant that uses owned receive chunks when the tracked outbound
 /// stream advertises that capability.
-#[cfg(feature = "hysteria")]
+#[cfg(all(feature = "hysteria", feature = "transport-bench-api"))]
 pub(crate) async fn copy_bidirectional_with_report_owned_chunks(
     mut a: Box<dyn ClientStream>,
     b: &mut TrackedStream,
@@ -1056,6 +1028,7 @@ mod tests {
         future::Future,
         io::{self, IoSlice},
         pin::Pin,
+        sync::{Arc, atomic::AtomicUsize},
         task::{Context, Poll},
         time::Duration,
     };
@@ -1222,6 +1195,8 @@ mod tests {
 
     struct OwnedRelayPeer {
         feed: ChunkFeed,
+        buffered: VecDeque<u8>,
+        owned_reads: Arc<AtomicUsize>,
         uploaded: Vec<u8>,
         shutdown_called: bool,
         stall_chunks: bool,
@@ -1231,9 +1206,13 @@ mod tests {
         fn poll_read(
             self: Pin<&mut Self>,
             _cx: &mut Context<'_>,
-            _buf: &mut ReadBuf<'_>,
+            buf: &mut ReadBuf<'_>,
         ) -> Poll<io::Result<()>> {
-            Poll::Pending
+            let this = self.get_mut();
+            let count = buf.remaining().min(this.buffered.len());
+            let bytes: Vec<_> = this.buffered.drain(..count).collect();
+            buf.put_slice(&bytes);
+            Poll::Ready(Ok(()))
         }
     }
 
@@ -1268,6 +1247,8 @@ mod tests {
         cx: &mut Context<'_>,
         slots: &mut [Bytes],
     ) -> Poll<io::Result<Option<usize>>> {
+        peer.owned_reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if peer.stall_chunks {
             return Poll::Pending;
         }
@@ -1288,6 +1269,8 @@ mod tests {
             feed: ChunkFeed {
                 batches: VecDeque::from([vec![Bytes::from_static(b"response")]]),
             },
+            buffered: VecDeque::new(),
+            owned_reads: Arc::new(AtomicUsize::new(0)),
             uploaded: Vec::new(),
             shutdown_called: false,
             stall_chunks: false,
@@ -1332,7 +1315,7 @@ mod tests {
 
     #[cfg(feature = "hysteria")]
     #[tokio::test]
-    async fn bidirectional_report_selects_owned_chunks_when_supported() {
+    async fn bidirectional_report_uses_buffered_io_for_owned_capable_streams() {
         use crate::app::dispatcher::{
             OwnedChunkChainedStreamWrapper, StatisticsManager, TrackedStream,
         };
@@ -1346,10 +1329,13 @@ mod tests {
             client.read_to_end(&mut response).await?;
             Ok::<_, io::Error>(response)
         });
+        let owned_reads = Arc::new(AtomicUsize::new(0));
         let peer = OwnedRelayPeer {
             feed: ChunkFeed {
                 batches: VecDeque::from([vec![Bytes::from_static(b"response")]]),
             },
+            buffered: VecDeque::from(b"response".to_vec()),
+            owned_reads: owned_reads.clone(),
             uploaded: Vec::new(),
             shutdown_called: false,
             stall_chunks: false,
@@ -1378,7 +1364,7 @@ mod tests {
             ShutdownMode::HalfClose,
         )
         .await
-        .expect("relay should select and complete owned-chunk forwarding");
+        .expect("buffered relay should complete for an owned-capable stream");
 
         assert_eq!(report.uploaded, 7);
         assert_eq!(report.downloaded, 8);
@@ -1393,6 +1379,7 @@ mod tests {
                 .load(std::sync::atomic::Ordering::Acquire),
             8
         );
+        assert_eq!(owned_reads.load(std::sync::atomic::Ordering::Relaxed), 0);
         let summary = manager.summary().await;
         assert_eq!(summary.upload_total, 7);
         assert_eq!(summary.download_total, 8);
@@ -1412,6 +1399,8 @@ mod tests {
             feed: ChunkFeed {
                 batches: VecDeque::from([vec![Bytes::from_static(b"response")]]),
             },
+            buffered: VecDeque::new(),
+            owned_reads: Arc::new(AtomicUsize::new(0)),
             uploaded: Vec::new(),
             shutdown_called: false,
             stall_chunks: false,
@@ -1455,6 +1444,8 @@ mod tests {
             feed: ChunkFeed {
                 batches: VecDeque::new(),
             },
+            buffered: VecDeque::new(),
+            owned_reads: Arc::new(AtomicUsize::new(0)),
             uploaded: Vec::new(),
             shutdown_called: false,
             stall_chunks: true,
