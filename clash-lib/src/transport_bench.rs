@@ -17,8 +17,8 @@ use anyhow::{Context, anyhow, ensure};
 use serde::de::DeserializeOwned;
 use serde_yaml::Value;
 
-#[cfg(all(feature = "hysteria", feature = "transport-bench-api"))]
-use crate::common::io::copy_bidirectional_with_report_owned_chunks;
+#[cfg(feature = "transport-bench-api")]
+use crate::common::io::copy_bidirectional_with_report_copy;
 use crate::{
     app::{
         dispatcher::{BoxedChainedStream, StatisticsManager, TrackedStream},
@@ -213,12 +213,7 @@ impl Client {
         Ok(())
     }
 
-    /// Relay through the production tracked stream and bidirectional copy loop.
-    ///
-    /// The benchmark bridge uses this beside Tokio's copy helper to isolate
-    /// production flow accounting and relay-copy overhead without starting the
-    /// full Clash runtime. `outbound` must already be connected for the same
-    /// source and destination represented by the accepted SOCKS stream.
+    /// Relay through the production tracked stream and its normal path selection.
     pub async fn copy_tcp_with_product_tracking(
         &self,
         inbound: TcpStream,
@@ -227,38 +222,48 @@ impl Client {
         destination: SocketAddr,
         buffer_size: usize,
     ) -> std::io::Result<()> {
-        let session = tcp_session(source, destination);
-        let manager = self
-            .statistics
-            .get_or_init(|| async { StatisticsManager::new() })
-            .await
-            .clone();
-        let mut tracked = TrackedStream::new(outbound, manager, session, None).await;
-        let inbound = Box::new(inbound) as Box<dyn crate::proxy::ClientStream>;
-        copy_bidirectional_with_report(
+        self.copy_tcp_with_product_tracking_inner(
             inbound,
-            &mut tracked,
+            outbound,
+            source,
+            destination,
             buffer_size,
-            std::time::Duration::from_secs(10),
-            std::time::Duration::from_secs(10),
-            ShutdownMode::HalfClose,
+            false,
         )
         .await
-        .map(|_| ())
-        .map_err(std::io::Error::other)
     }
 
-    /// Force the owned-chunk relay for an explicit benchmark comparison.
-    /// Normal product traffic uses `copy_tcp_with_product_tracking`, which
-    /// exercises the buffered relay selected by `copy_bidirectional_with_report`.
-    #[cfg(all(feature = "hysteria", feature = "transport-bench-api"))]
-    pub async fn copy_tcp_with_product_tracking_owned_chunks(
+    /// Force buffered relay through the production tracked stream for an A/B baseline.
+    ///
+    /// `outbound` must already be connected for the same source and destination
+    /// represented by the accepted SOCKS stream.
+    pub async fn copy_tcp_with_product_tracking_buffered(
         &self,
         inbound: TcpStream,
         outbound: BoxedChainedStream,
         source: SocketAddr,
         destination: SocketAddr,
         buffer_size: usize,
+    ) -> std::io::Result<()> {
+        self.copy_tcp_with_product_tracking_inner(
+            inbound,
+            outbound,
+            source,
+            destination,
+            buffer_size,
+            true,
+        )
+        .await
+    }
+
+    async fn copy_tcp_with_product_tracking_inner(
+        &self,
+        inbound: TcpStream,
+        outbound: BoxedChainedStream,
+        source: SocketAddr,
+        destination: SocketAddr,
+        buffer_size: usize,
+        force_buffered: bool,
     ) -> std::io::Result<()> {
         let session = tcp_session(source, destination);
         let manager = self
@@ -268,17 +273,28 @@ impl Client {
             .clone();
         let mut tracked = TrackedStream::new(outbound, manager, session, None).await;
         let inbound = Box::new(inbound) as Box<dyn crate::proxy::ClientStream>;
-        copy_bidirectional_with_report_owned_chunks(
-            inbound,
-            &mut tracked,
-            buffer_size,
-            std::time::Duration::from_secs(10),
-            std::time::Duration::from_secs(10),
-            ShutdownMode::HalfClose,
-        )
-        .await
-        .map(|_| ())
-        .map_err(std::io::Error::other)
+        let relay = if force_buffered {
+            copy_bidirectional_with_report_copy(
+                inbound,
+                &mut tracked,
+                buffer_size,
+                std::time::Duration::from_secs(10),
+                std::time::Duration::from_secs(10),
+                ShutdownMode::HalfClose,
+            )
+            .await
+        } else {
+            copy_bidirectional_with_report(
+                inbound,
+                &mut tracked,
+                buffer_size,
+                std::time::Duration::from_secs(10),
+                std::time::Duration::from_secs(10),
+                ShutdownMode::HalfClose,
+            )
+            .await
+        };
+        relay.map(|_| ()).map_err(std::io::Error::other)
     }
 }
 

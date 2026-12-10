@@ -168,6 +168,6 @@ Server 使用 `codex/hy2-gso-master-recheck-20261125`，HEAD 与本地 `origin/m
 
 同日继续完成 API 40 req/s、后台下载与聚合全双工 Client × Server × Q1/Q2 矩阵。纯下载负载下 Q2 在生产 Handler/core 与两种 Server 的配对里提高 24.5%–64.0%，API 错误为 0；聚合两路上传 + 两路下载时 Q2 总吞吐提高 63.3%–94.3%，API 错误仍为 0。官方 Server 的拥塞参数未与 Chimera BBR 对齐，结果用于同 Server 内的趋势，不用于绝对 Server 排名。
 
-生产 relay 的 buffered/owned-chunk ABBA 进一步暴露出负载差异：owned-chunk 单方向下载曾提升约 5%，但 API+聚合全双工下在四个 Server/Q1/Q2 组合的下行比 buffered 低 23%–57%，合计吞吐也都更低。若按 buffered 为基线，buffered 下载比 owned 高 30%–131%。新的默认 buffered 二进制以相反轮换顺序复测两次，方向一致；所有内容校验通过，API 错误为 0。于是生产 relay 不再自动选择 owned-chunk，保留其显式诊断模式。逐项结果、版本哈希和测试边界见 [API/全双工及 relay 路径结果](RESULTS_HY2_QPOOL_API_FULL_DUPLEX_CROSS_SERVER_2026-12-10.md)。
+生产 relay 的 buffered/owned-chunk ABBA 首轮使用 batch8：owned-chunk 单方向下载曾提升约 5%，但 API+聚合全双工下四个 Server/Q1/Q2 组合的下行比 buffered 低 23%–57%，合计吞吐也都更低。若按 buffered 为基线，buffered 下载比 owned 高 30%–131%。后来将唯一变量改为批次大小，batch512 在本机 Chimera Server 的 4/8/16 条总业务流对照中提高下行 11%–65%、合计 2%–13%，API 错误仍为 0；API p99 增加约 2–8 ms，4 流的上传波动也较大。其中 4 流使用生产自动选路，8/16 流使用同一 owned copy kernel 的显式 benchmark 路径，没有单独复测自动 dispatch。当前工作树候选因此恢复 HY2-capable stream 的 owned-chunk 自动选路，限于本机证据。完整批次数据、哈希和边界见[批次大小结果](RESULTS_HY2_OWNED_CHUNK_BATCH_SIZE_2026-12-10.md)和[API/全双工交叉结果](RESULTS_HY2_QPOOL_API_FULL_DUPLEX_CROSS_SERVER_2026-12-10.md)。
 
-下一项先用 profile 和单变量测试检查 owned-chunk 读取批量、写入预算和 poll 让出行为，再决定是否继续产品化；在机制得到验证之前不加复杂的自适应。连接池仍为固定配置；未来做自适应 Q1→Q2 前要定义 Endpoint/socket 所有权与每条 TCP stream lease，并测试认证失败回退、并发冷启动、取消、切网、非直接 connector 与池成员掉线；全局默认仍保持 Q1。
+下一项先以 512 批次做更长时本机公平性/尾延迟验证，并 profile `read_chunks` 每轮写入预算和 poll 让出行为；确认 API 代价可接受后再做 remote-host/WAN 复核。当前没有足够证据推广为 WAN 的普遍收益，也不因 relay 变化调整连接池默认值。连接池仍为固定配置；未来做自适应 Q1→Q2 前要定义 Endpoint/socket 所有权与每条 TCP stream lease，并测试认证失败回退、并发冷启动、取消、切网、非直接 connector 与池成员掉线；全局默认仍保持 Q1。
