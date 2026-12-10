@@ -52,7 +52,7 @@
 
 256 KiB 预算没有带来可确认的交互公平性改善，64 KiB 短测也显示下载吞吐与 API 尾延迟继续互相牵制。因此本次试验的预算、flush 与主动让出代码不保留；生产 `Owned 512` 路径恢复为无该预算的已提交版本。结论只适用于这组本机 loopback 工作负载，不说明公网链路或不同业务流数量下的表现。
 
-紧接着对 buffered 与 owned512 混合负载采集的 Client/Server CPU profile 记录在[本机 profile 结果](RESULTS_HY2_CPU_PROFILE_2026-12-10.md)。其样本合并了两种 relay，适合列出共同热点，不足以证明 owned512 或某个方向造成了特定函数开销。
+紧接着采集的混合路径 CPU profile 及后续分模式 profile 记录在[本机 profile 结果](RESULTS_HY2_CPU_PROFILE_2026-12-10.md)。分模式结果提示 owned512 与 Client Quinn connection-state 锁竞争样本增加相关；随后又用 90 秒 ABBA 比较 batch128 与512，但吞吐/尾延迟收益不足以替换512，见[128/512 长测报告](RESULTS_HY2_OWNED_CHUNK_BATCH_128_VS_512_2026-12-10.md)。
 
 试验 Client 工作树基线为 `redacted-client-snapshot-0648`，其上仅叠加本次未提交预算实验；两个临时 runner 沿用了旧的 `source_commits.client=redacted-client-snapshot-0144...` 字段，因此该字段不代表这次实际构建，本文按 Git HEAD 与实验差异更正。256 KiB / 64 KiB 候选 Client 二进制 SHA-256 分别为 `ac8ea3580ee83f2b1a504ede5a0257ac60345f82ba3da140a5ad584f76d72ec7` / `44ce22911bf52caffdda5cf22484808925a7877fa51bbc7f92f5a40644630e07`；Server 二进制为 `ea8f379cc9d214cdc8a45236a0bd15726b1da8f7b7ee6a48eb763818fd3df466`；发生器 SHA-256 为 `a873f66b94465c0b61a0a8aa5babdbd047113ded4cff599dccbfb8b63f878b25`；内容目标 SHA-256 为 `60f3248d5502b17a73ac4c686acc83f0b85752b0ab519c8b52dd8554f871c11b`。临时 runner 和连接配置留在本机，未加入仓库。
 
@@ -62,6 +62,6 @@
 
 - 在当前本机 Chimera Server 条件下，512 chunks 是已测大小中更好的下行与合计吞吐候选；1024 没有继续带来收益。当前工作树的 HY2-capable `TrackedStream` 会自动走 512 owned-chunk 路径，其他流继续 buffered。4 流已直接验证生产选路；8/16 流验证的是同一 owned-chunk copy kernel 的显式基准路径。
 - 这是吞吐与交互尾延迟的取舍：4/8/16 流的 API p99 点估计分别增加约 7.6/2.2/6.2 ms。新增的 90 秒公平性结果只覆盖 4 流；更长时、多流公平性、真实网卡、RTT/丢包、remote-host/WAN、Windows/macOS 和浏览器应用仍未验证。
-- 批次 512 的长时对照和混合路径 CPU profile 已完成；每轮写入预算没有压低 API 尾延迟，合并 profile 也未隔离 relay 模式的热点。下一步按模式和方向分层 profile，并在相同本机负载下比较 256/512 owned 批次；再基于证据选择具体热路径，之后用同一 Client×Server×协议组合复测 remote-host/WAN。未完成 WAN 复核前，本文结论只限于本机。
+- 批次512的长时对照、分模式 CPU profile 和128/512长测均已完成。profile 指向 Quinn connection-state 锁竞争，但128批次仅将 API p99 配对中位降低约0.8 ms，合计吞吐反而低约2.4%，所以不保留该变体。下一步固定 batch512，比较 Q2/Q4 的流量分片效果；本机结论完成后再用同一 Client×Server×协议组合复测 remote-host/WAN。未完成 WAN 复核前，本文结论只限于本机。
 
 本轮产品路径 Client 二进制 SHA-256：`6da5f36dec4bf0dc8dd3de011da8efe939bee86ba198dc571c42f34408ebb6aa`。Server SHA-256：`ea8f379cc9d214cdc8a45236a0bd15726b1da8f7b7ee6a48eb763818fd3df466`。发生器 SHA-256：`a873f66b94465c0b61a0a8aa5babdbd047113ded4cff599dccbfb8b63f878b25`。内容目标 SHA-256：`60f3248d5502b17a73ac4c686acc83f0b85752b0ab519c8b52dd8554f871c11b`。Client 基线提交为 `redacted-client-snapshot-0152`；Server 源码提交为 `redacted-server-snapshot-1409`。

@@ -45,8 +45,26 @@
 
 本 profile 混合了 buffered 与 owned512，两种 relay 没有各自的独立采样结果。它不能说明 batch512 是造成 `memmove`、AES 或 API 尾延迟变化的原因。约 29.6% 样本没有解析到目标符号，采样本身也不能代表最终二进制的吞吐表现。故本轮不据此提交热路径代码改动。
 
+## 分模式采样与 connection-state 锁
+
+为了区分两种 relay，另对 buffered 与 owned512 分别采集 4 轮、4 流、40 req/s API 的 10 秒混合负载 profile。每种模式内部重复 4 次；两种模式是先 buffered、后 owned512 顺序运行，不是跨模式 ABBA，因此下表只比较符号占比趋势，不比较绝对样本数或 CPU 总量。
+
+| 进程与符号 | Buffered | Owned512 | 解释 |
+|---|---:|---:|---|
+| Client：`_aesni_ctr32_ghash_6x` | 14.4% | 14.3% | AES-GCM 样本份额近似不变 |
+| Client：`memmove` | 11.8% | 11.5% | 拷贝份额近似不变 |
+| Client：Quinn `populate_packet` / `poll_transmit` | 2.9% / 2.9% | 2.2% / 2.0% | 构包/发送份额没有上升 |
+| Client：`Mutex::lock_contended` | 1.8% | 4.6% | owned512 下锁等待样本增加 |
+| Server：`memmove` | 11.3% | 11.1% | 拷贝份额近似不变 |
+| Server：Ring AES-GCM decrypt / encrypt | 7.5% / 4.6% | 7.2% / 5.2% | AEAD 份额总体接近 |
+| Server：Quinn `populate_packet` / `Mutex::lock_contended` | 2.5% / 1.7% | 3.0% / 2.4% | 轻微上升，需更多测量确认 |
+
+Client/Server 映射的周期样本数分别为 buffered 2,823/2,272、owned512 2,417/2,078；两次 profile 的 `perf record` 均报告 lost samples 为 0。锁竞争调用链包含 `std::sync::poison::mutex::Mutex<quinn::connection::State>::lock`。Cargo.lock 固定 Quinn 0.11.12；该版本 `RecvStream::poll_read_generic` 获取连接状态锁后执行读取闭包，`read_chunks` 的闭包会重复取 chunk，直到填满调用者提供的 `Bytes` 切片或无数据可读。当前 relay 提供的切片容量为512，因此一次读取调用最多在该锁内取512个 chunk。
+
+这给出一个合理机制解释，但不构成因果证明：profile 的 lock 样本是等待而非锁持有时长，且 buffered 路径也会取同一连接锁。进一步以独立 release 二进制比较 batch128/512 的 4 流 × 90 秒 ABBA 后，128 的合计吞吐配对中位低2.4%，API p99 仅低0.8 ms，未显示足以保留128的收益；完整逐轮数据见[批次128/512报告](RESULTS_HY2_OWNED_CHUNK_BATCH_128_VS_512_2026-12-10.md)。
+
 ## 复现与后续
 
 - `perf` 通过临时 Nix shell 提供，版本为 7.3.8；采样事件、频率、调用图和 build ID 设置见上文。临时 runner 与测试配置留在 `/tmp`，未提交；配置含本机测试凭据，不复制到仓库。
-- 下一轮固定同一 Client × Server × Q2 和 4 流/API 负载，分别记录 buffered 与 owned512，并单独做上传、下载方向 profile。每次关联有效吞吐、CPU 秒/GiB、API p95/p99、丢包与调度等待。随后再做 256/512 批次的同条件长时 ABBA；任何热路径改动都先在本机用相同服务端和负载复测。
+- 下一轮固定 batch512 和同一 Server，比较 Q2/Q4 在4与16条业务流下的吞吐、每流公平性、API p95/p99、CPU/内存及 connection-state 锁竞争。此 profile 尚未隔离纯上传与纯下载，二者方向归因仍待补充；任何热路径改动都先在本机用相同服务端和负载复测。
 - 本结果只代表本机 loopback。公网/remote-host、不同 RTT/丢包、其他客户端、非 Linux 平台和真实浏览器流量尚未覆盖。
