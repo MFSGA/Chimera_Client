@@ -208,3 +208,12 @@
 - **结果：** Linux loopback、256 路纯下载、每连接 256 MiB、每格 64 GiB，Q4/Q8 各四格，ABBA+BAAB。Q8 中位 11.310 Gbit/s，Q4 11.023 Gbit/s（+2.60%，配对中位 +2.91%）；Q8 的连接 P10/P50 分别高 2.47%/2.13%。代价是 Client/Server CPU/GiB +6.5%/+15.3%，Client VmHWM 最大值 191.2→538.9 MiB。Q8 是高并发的吞吐档，不支持改默认值；API、全双工和慢速端公平性仍未覆盖。
 - **分端 profile：** Client 高样本集中于 AWS-LC AES-GCM 路径（19.47%）及 libc `memmove`（15.95%）；Server 集中于 libc `memmove`（29.43%）、Ring AES-GCM update（10.10%）及 Quinn `populate_packet`（6.38%）。两端是独立 99 Hz `cycles:u` profile，不用于吞吐对比。Server 的 perf 数据无可用 `memmove` 应用调用者，不能据此把热点归因到本地 relay 或 Quinn；Server 32→64 KiB TCP→H3 缓冲对照曾使吞吐和 API 尾延迟退化，所以暂不调整缓冲或数据路径。具体条件、SHA 和限制见[结果报告](bench/minimal_transport_clients/RESULTS_HY2_OWNED_CHUNK_PARTIAL_CLEAR_2026-12-11.md)及 Server 仓库的 `bench/chimera_perf/results/HY2_SERVER_DOWNLINK_PROFILE_2026-12-11.md`。
 - **下一步：** 继续本机验证：先补齐可以归属 `memmove` 的调用路径，再固定 Q4/Q8 比较 API + 双向业务负载的尾延迟、成功率和 P10/P50。只有本机候选闭环后才进入 remote-host/WAN。
+
+### 2026-12-11 后续：Q1/Q2/Q4/Q8 全双工及服务端交叉验证
+
+- **目标与边界：** 固定 Client/Server/协议与业务负载，完成连接池全双工混合负载矩阵；再固定 Client Q4 对照 Chimera Server 和 Hysteria 官方 v2.14.0。Linux loopback 测试，无代码改动，风险 L0。
+- **负载：** Q1/Q2/Q4/Q8 各五个 90 秒样本；8 上传 + 8 下载流同时运行，每流 64 MiB/轮；API 固定 40 req/s，经 SOCKS5 发出。每格先通过 16 流双向完整内容校验；报告中 API 错误均为零。硬件、二进制哈希和全部表格见[本机混合负载报告](bench/minimal_transport_clients/RESULTS_HY2_LOCAL_MIXED_FULL_DUPLEX_2026-12-11.md)。
+- **连接池结果：** Q1/Q2/Q4/Q8 合计 goodput 中位数分别 6.844/11.126/13.636/13.602 Gbit/s。Q4 比 Q2 高 25.2%；Q8 比 Q4 低 1.8%，因此 Q8 在全双工业务负载下没有继续增益。Q4 得到最高合计吞吐，但 API p99 54.5 ms；Q2 的 p99 35.7 ms，资源占用更低，属于更均衡档位。没有证据改变产品默认池大小。
+- **owned-chunk A/B：** 固定 Q4 的五对样本中候选合计吞吐中位数 13.740、基线 13.558 Gbit/s，组间 +1.34%，配对中位 +1.61%，变化范围 −2.90% 至 +3.08%。API p95/p99 小幅上升，方向吞吐一升一降；保留此前局部优化，但不把该 Q4 结果描述为稳定加速。
+- **Server 交叉：** 固定 Client B/Q4，Chimera Server 合计 13.728、官方 v2.14.0 为 10.736 Gbit/s（+27.9%，五对全正），优势主要来自下载。Chimera Server CPU/GiB 低 28.2%，但 API p99 约 3 倍、Server HWM 高约 238 MiB，且上传 P10/P50 更低。双方默认拥塞控制没有证实完全对齐，这一结果仅代表当前配置的端到端 loopback 表现，不能归因为实现本身。
+- **下一步：** 继续留在本机：记录并尽可能对齐官方与 Chimera Server 的拥塞控制/pacing；检查 API 尾延迟、Server HWM 与上传慢速流差异。随后完成 `memmove` 用户态调用路径归属。仅当这些本机差异得到解释或候选优化经过同负载复测后，再进入 remote-host/WAN。临时 runner 未入库；再次运行前应把安全、可复现的编排固化到 bench 目录。
