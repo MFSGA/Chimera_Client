@@ -130,3 +130,30 @@ Q1 默认池的差距较小，但 4 对中有 3 对候选更快，上传和下�
 - 覆盖 Client 生产 HY2 Handler + Chimera Server、Q1/Q2/Q4、BBR、Linux loopback；没有覆盖其他 Server/Client、真实 NIC、remote-host/WAN、RTT/丢包、Windows/macOS、低内存设备或长期压力。
 - 本机 runner 调用固定 P10 generator，采用 8 个上传与 8 个下载并发、每个方向单独运行 90 秒、`--runs 1 --warmup 0 --buffer-size 65536 --inner-tls --tcp-nodelay --timeout-secs 240 --worker-threads 1`；两方向发生器同时运行。runner 与测试配置不入库，以免保存本机私有路径和认证配置。
 - Q1/Q2/Q4 交叉复核后保留这项局部清理优化：Q1/Q4 合计吞吐小幅上升、Q2 合计近中性；三个池 Client CPU/GiB 点估计都下降，但 Q2/Q4 上传方向有回落。下一步用同一候选在 remote-host/WAN 确认是否复现，完成远端验证前不把 loopback 结果外推到真实网络。
+
+## 2026-12-11 后续：Q4/Q8 本机纯下载与分端 CPU profile
+
+### Q4/Q8 吞吐对照
+
+- **目标与变量：** 判断把 Client 会话池从 Q4 提到当前支持上限 Q8，能否继续提高本机最大 HY2 下行吞吐。两档使用同一 Client 候选、同一 Chimera Server、BBR、QUIC/TLS、负载发生器、目标源站和主机；唯一配置变量是已认证 QUIC 会话池大小。此项是纯下行压力测试，不代表 API 混合负载或 WAN。
+- **环境与版本：** Linux x86_64、x86-64 processor、kernel version omitted；测试进程固定在 CPU 0–7。Client 源码 `redacted-client-snapshot-0403`，binary SHA-256 `b702c22265aa7721ee6b327fa404516156ad9a2854e445dd17a8c49100926f67`；Server 数据路径 `redacted-server-snapshot-1329`，binary SHA-256 `39de18f093be85fbd0df3f21131095594308b178052062340064f3a363d766c0`。发生器 SHA-256 `85aa66b893b4fcebe9bf802772728632bc1211d01a520cfb3eeb2dced141aa97`，目标 SHA-256 `60f3248d5502b17a73ac4c686acc83f0b85752b0ab519c8b52dd8554f871c11b`。
+- **方法：** Q4 与 Q8 各 4 个有效单元，按 ABBA 与 BAAB 顺序交错；每格 256 条并发连接，每条交付 256 MiB，总计 64 GiB。每格前至少一轮 256 并发 `full_verify=true` 内容校验 smoke 通过；正式格使用 `full_verify=false` 避免校验开销，检查 256 条连接完成及预期 64 GiB 交付量，并记录耗时、连接 P10/P50、两端进程 CPU ticks 和 VmHWM。正式负载无 API/上传流量；不把 profile 期间吞吐计入对照。测量格校验连接数和字节数，没有逐字节哈希验证。
+
+| 指标 | Q4 | Q8 | Q8 相对 Q4 |
+|---|---:|---:|---:|
+| 有效下行吞吐中位数 | 11.023 Gbit/s | 11.310 Gbit/s | +2.60%；4 对配对中位 +2.91% |
+| 单连接下行 P10 中位数 | 43.303 Mbit/s | 44.374 Mbit/s | +2.47% |
+| 单连接下行 P50 中位数 | 44.138 Mbit/s | 45.080 Mbit/s | +2.13% |
+| Client CPU 秒 / 交付 GiB | 2.161 | 2.301 | +6.5% |
+| Server CPU 秒 / 交付 GiB | 2.185 | 2.519 | +15.3% |
+| Client VmHWM 最大值 | 191.2 MiB | 538.9 MiB | +347.7 MiB |
+| Server VmHWM 最大值 | 262.0 MiB | 262.0 MiB | 持平 |
+
+Q8 的四个配对吞吐变化全部为正（+1.56% 至 +4.23%），因此它在当前机器、当前 256 路纯下载负载下比 Q4 更快；收益只有约 3%，同时两端每 GiB CPU 都增加，Client 峰值内存接近多 348 MiB。在 Q4/Q8 两档内，Q4 是资源更省的设置，Q8 仅视作高并发吞吐档；既有 Q1 默认保持不变。这组数据不足以说明本机物理网卡峰值，也未覆盖 API 尾延迟、双向公平性和其他服务端。
+
+### 两端 CPU 采样与源码定位边界
+
+- **Client-only profile：** Q4、256 路纯下载；`perf 7.2.8`、`cycles:u`、99 Hz、约 54.7 秒、约 16K samples、0 lost。Release Client profile binary SHA-256 `80741b6292377f77f22849d6f5ac18de471d8b6dcbbf225b9b58884915940739`。主要 self samples：AWS-LC `_aesni_ctr32_ghash_6x` 19.47%、libc `__memmove_avx_unaligned_erms` 15.95%、Quinn `Connection::handle_decode` 4.15%、AWS-LC AES encrypt 3.55%、Quinn assembler `BinaryHeap::sift_up` 3.42%、Quinn `Connection::process_payload` 2.85%。
+- **Server-only profile：** 同为 Q4、256 路纯下载；`perf 7.2.8`、`cycles:u`、99 Hz、52.876 秒、约 16K samples、0 lost。Server profile binary SHA-256 `1fe9889edb237c3d0d58789cd097c8fc89fe065f979ca87c7f9b6ffd78a87e4d`。主要 self samples：libc `__memmove_avx_unaligned_erms` 29.43%、Ring AES-GCM encrypt update 10.10%、Quinn `Connection::populate_packet` 6.38%、`PacketBuilder::finish_and_track` 4.60%、Ring AES-GCM `seal` 3.55%、Quinn `poll_transmit` 3.11%、H3 `RecvStream::poll_data` 闭包 2.08%。服务端逐项采样与分析另记于 Chimera_Server 的 `bench/chimera_perf/results/HY2_SERVER_DOWNLINK_PROFILE_2026-12-11.md`。
+- 这些是各自独立采样的符号 self-share，不是吞吐排名。采样启用 DWARF call graph，但 perf header 标记 `exclude_callchain_user=1`；`memmove` 样本没有可用的 Rust/H3/QUIC 调用者，因此当前只能确认复制成本显著，不能归因到 `copy_owned_chunks`、H3 或 Quinn 中某一处。源码里 Server 仍采用 32 KiB TCP→H3 缓冲；此前 32→64 KiB A/B 使 goodput 中位数 −0.96%、API p95/p99 +15.08%/+21.86%、Server HWM +22.75%，不支持单纯增大该缓冲。
+- **决策：** 目前没有足够证据改 Server 的复制或 QUIC 代码，也不把 Q8 设为默认。下一项仍留在本机：先完成能归属 `memmove` 调用点的采样，再测 Q4/Q8 在 API + 双向流量下的尾延迟、成功率和公平性；本地结果闭环后才安排 remote-host/WAN。
