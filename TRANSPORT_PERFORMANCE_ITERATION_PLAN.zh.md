@@ -178,7 +178,8 @@
 - batch512 产品 relay 以签名提交 `redacted-client-snapshot-0648` 合入并推送；之前的本机 4/8/16 总流结果分别显示总吞吐 +12.9%/+3.6%/+1.7%，API p99 增约 2–8 ms。随后完成 4 流 × 90 秒、4 轮 ABBA 的 API+全双工复核：owned 512 相对 buffered 的配对中位变化为上传 −19.4%、下载 +36.4%、总吞吐 +0.2%，API p95/p99 增 50.9%/40.3%，Server VmHWM 中位数高约 9.4%。结果显示该路径偏向下载，未提升双向总吞吐，也有交互尾延迟代价。
 - 试过 256 KiB 写入预算的长测和 64 KiB 写入预算的 10 秒筛选。256 KiB 没有改善 API 尾延迟；64 KiB 筛选总吞吐 +10.4%、API p95/p99 仍增 43.2%/41.7%，未进入长测。两个预算版本均未保留，生产路径回到无预算的 512 实现。所有请求无 API 错误且内容校验通过；具体数据、二进制哈希及 runner 元数据修正见[批次报告](bench/minimal_transport_clients/RESULTS_HY2_OWNED_CHUNK_BATCH_SIZE_2026-12-10.md)。
 - 已补做按 relay 分开的 profile：Client `Mutex<quinn::connection::State>` 锁竞争样本约从 buffered 的 1.8% 升到 owned512 的 4.6%；AEAD 和 `memmove` 份额基本稳定。源码显示 `RecvStream::poll_read_generic` 在该连接锁内执行 `read_chunks` 读取闭包，而 owned512 每次提供 512 个 chunk 槽。随后 4 流 × 90 秒的 batch128/512 ABBA 发现 batch128 总吞吐配对中位低 2.4%，API p99 仅低约 0.8 ms，方向上上传更高、下载更低，未达到保留门槛。完整 profile、调用链和批次结果见[CPU profile 报告](bench/minimal_transport_clients/RESULTS_HY2_CPU_PROFILE_2026-12-10.md)与[128/512 长测](bench/minimal_transport_clients/RESULTS_HY2_OWNED_CHUNK_BATCH_128_VS_512_2026-12-10.md)。
-- 下一项 L2 仍在本机：保持 batch512 和 Server 不变，比较 Q2/Q4 在 4 与 16 条业务流下的有效吞吐、每流公平性、Client/Server CPU、API p95/p99、内存及 connection-state 锁样本，判断增加 QUIC 会话能否降低单连接锁竞争且不造成明显资源/尾延迟代价。此后再决定是否有值得改的源码路径，并复测 remote-host/WAN。当前数据不支持称任何候选为全场景最优；默认池仍为 Q1。
+- 已完成最新 Client `redacted-client-snapshot-1712` + Server `redacted-server-snapshot-1329` 的 Q2/Q4 本机矩阵：4/16 条业务流均做 4 组配对、每格 90 秒；Q4 合计吞吐分别提高 +24.7%/+25.9%，但 API p99 高约 48%/51%，16 流 Server VmHWM 最大增加至 322.3 MiB。60 秒 P10 补测提示 Q4 在 16 流时的上传慢速端可能更不均（P10/P50 0.873 对 Q2 的 0.957），每池只有两格，尚不构成饥饿证据。保持 Q1 默认、Q2 为常规并发选项、Q4 为高吞吐但资源更贵的选项；未改变转发代码。完整条件、逐格汇总、低速尾部和限制见[最新 Q2/Q4 矩阵](bench/minimal_transport_clients/RESULTS_HY2_QPOOL_Q2_Q4_LATEST_2026-12-10.md)。
+- 下一项 L2：在上述最新二进制上按 Q2/Q4 分开采样 CPU，确认 QUIC connection-state 锁、AEAD、UDP 收发和 relay copy 的成本，结合 P10 复测决定是否值得改 Client/Server 源码。完成本机定位后再复核 remote-host/WAN；当前结果仍不代表物理网卡或公网性能。
 
 **阶段 2e，风险 L0。2026-12-10 HY2 本机 CPU profile**
 
@@ -192,4 +193,4 @@
 
 此前的 Q2/Q4 吞吐与资源矩阵已整理于[Q2/Q4 池数对照](bench/minimal_transport_clients/RESULTS_HY2_QPOOL_Q2_Q4_2026-12-10.md)，但每流公平性和 connection-state 锁样本仍待完成；本轮只隔离并验证 Q2 的接收缓冲阈值，不把它算作池数对照的闭环。Linux `DirectConnector` 的自动 1 MiB 建议由 Q4 降至 Q2，Q1 默认与显式设置优先级保持不变。生产 Handler 的 16 流全双工/API 90 秒 ABBA 中，Q2 合计有效吞吐提高 24.8%，API p99 降低 40.5%；单向 8 流复核显示纯下载提高 19.0%、纯上传变化 −1.5%。全双工中上传份额下降 33.5%，应作为方向公平性限制一并保留；Client 峰值 VmHWM 增约 8 MiB。
 
-**当前结论与下一步：** 本机结果支持 Linux Q2+ 使用自动缓冲，但尚未证明公网收益或低内存设备安全。Q1 仍是缺省值，用户显式 `udp-recv-buffer-size` 优先。下一项用相同 Client/Server/协议配置在 remote-host/WAN 测吞吐、API p95/p99、双向公平性和资源，再决定是否保留自动阈值。完整逐格数据与边界见[Q2 自动接收缓冲结果](bench/minimal_transport_clients/RESULTS_HY2_Q2_AUTO_RCVBUF_2026-12-10.md)。
+**当前结论与下一步：** 本机结果支持 Linux Q2+ 使用自动缓冲，但尚未证明公网收益或低内存设备安全。Q1 仍是缺省值，用户显式 `udp-recv-buffer-size` 优先。已用 Q2/Q4 相同缓冲配置完成 4/16 流对照，接下来先分池采 CPU 并补足 16 流慢速端样本，再决定是否优化转发源码；之后用相同 Client/Server/协议配置在 remote-host/WAN 测吞吐、API p95/p99、双向公平性和资源。完整逐格数据与边界见[Q2 自动接收缓冲结果](bench/minimal_transport_clients/RESULTS_HY2_Q2_AUTO_RCVBUF_2026-12-10.md)和[最新 Q2/Q4 矩阵](bench/minimal_transport_clients/RESULTS_HY2_QPOOL_Q2_Q4_LATEST_2026-12-10.md)。
