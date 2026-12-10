@@ -150,3 +150,24 @@ Server 使用 `codex/hy2-gso-master-recheck-20261125`，HEAD 与本地 `origin/m
 回环下的差异小于可接受的优化阈值，q4 并发版本还有一个 38.669 ms 离群值；这既不是数据面吞吐收益，也没有验证高 RTT 下的收益。并发握手会把认证请求集中成一批，对 WAN 高 RTT 可能减少串行等待，但需要真实链路或隔离的 RTT 注入复核。因此本原型**已从源码撤回**，不作为本轮产品优化；没有通过“有稳定可测收益”的验收。
 
 串行/并发 Client 二进制 SHA-256 分别为 `d5b0b9f9a9d97c268efcef7a56b2184fe067e526f32065dc0727b6cf4e6d3c35` / `2e371c281c92d9d5b8f9d91e2c771a58e4d1e5d688514e87d3786f59b26699da`；官方 Server 固定 SHA-256 `bfa2c7b1d942c2dc5f0f84dbf4e6b2b1c1be291784b127db269858ff1be4da1d`，版本元数据 unknown。测试固定进程 CPU 亲和性；原始单次计时留在本机临时目录，不含真实凭据或远端地址。
+
+## 2026-12-10：Q2 高并发性能 profile 与兼容性决策
+
+此前 q1/q4/q8 测试没有 q2 的直接比较。新一轮只比较 Q1/Q2，在相同 Linux 默认缓冲配置下覆盖 1、8、64、512 条业务流，并加入 64/512 流的固定到达率 API 混合负载；结果和边界见 [Q1/Q2 默认池结果](RESULTS_HY2_QPOOL_DEFAULT_2026-12-10.md)。
+
+- 单向下载的 Q1/Q2 中位数：1 流 5.787/5.417、8 流 6.486/9.613、64 流 5.581/8.318、512 流 1.696/6.317 Gbit/s。Q2 在单流低 6.4%，在 8/64/512 流高 48.2%/49.0%/272.4%；完整校验各格全部通过。
+- 40 req/s 的本地固定到达率 API 与 64/512 流下载混跑时，Q1/Q2 后台吞吐为 5.542/8.073 和 1.663/6.399 Gbit/s；API p99 分别为 61.6/47.4 和 639/256 ms，错误均为 0。
+- 512 流组默认 socket 接收缓冲读回均为 212,992 bytes，进程 UDP drop 增量为 0。64 流组每个池有一个样本读回 8 MiB，其余为 212,992 bytes；两池各出现一次，报告保留这一观测。Q2 在高并发下增加峰值内存。
+- **决策：保持省略字段时默认 1；在已知服务端允许多会话的高并发配置中显式选择 2。** 当前连接池要求所有成员认证成功；第二条被服务端拒绝会使整个池建立失败，因此全局改默认可能破坏旧配置。Q2 的吞吐收益仅由本机 loopback 证据支持，WAN 公平性、长 RTT、丢包、非 Linux 与低内存设备仍待验收。
+
+## 2026-12-10：Q2 跨服务端及生产路径复核
+
+现在已完成相同发生器和负载的 Client × Server 2×2 c2/c4 矩阵：生产 Handler 与 core harness 分别连接 Chimera Server 和官方 Hysteria 2.14.0 Server。八个池数/组合格里 Q2 都更快，增幅为 26.2%–65.9%；具体逐样本、CV、CPU/GiB、HWM、二进制哈希和配置边界见 [Q1/Q2 交叉矩阵结果](RESULTS_HY2_QPOOL_CROSS_SERVER_2026-12-10.md)。所有 80 个全内容 smoke 格通过，UDP drop 均为 0。
+
+同一 Server 和池数下，生产 Handler 与 core 的吞吐中位数差异在 −5.0% 至 +7.5% 之间，没有证据表明生产 Handler 适配层造成大幅、稳定的损失。Q2 的吞吐增益跨两种 Server 复现；但 core harness 有 3/64 个主矩阵样本的 socket 接收缓冲读回 2 或 8 MiB，官方 Server 的拥塞配置也没有与 Chimera 的 BBR 配置强行对齐。整体仍是本机 loopback，暂不以绝对吞吐给两端实现排位。
+
+同日继续完成 API 40 req/s、后台下载与聚合全双工 Client × Server × Q1/Q2 矩阵。纯下载负载下 Q2 在生产 Handler/core 与两种 Server 的配对里提高 24.5%–64.0%，API 错误为 0；聚合两路上传 + 两路下载时 Q2 总吞吐提高 63.3%–94.3%，API 错误仍为 0。官方 Server 的拥塞参数未与 Chimera BBR 对齐，结果用于同 Server 内的趋势，不用于绝对 Server 排名。
+
+生产 relay 的 buffered/owned-chunk ABBA 进一步暴露出负载差异：owned-chunk 单方向下载曾提升约 5%，但 API+聚合全双工下在四个 Server/Q1/Q2 组合的下行比 buffered 低 23%–57%，合计吞吐也都更低。若按 buffered 为基线，buffered 下载比 owned 高 30%–131%。新的默认 buffered 二进制以相反轮换顺序复测两次，方向一致；所有内容校验通过，API 错误为 0。于是生产 relay 不再自动选择 owned-chunk，保留其显式诊断模式。逐项结果、版本哈希和测试边界见 [API/全双工及 relay 路径结果](RESULTS_HY2_QPOOL_API_FULL_DUPLEX_CROSS_SERVER_2026-12-10.md)。
+
+下一项先用 profile 和单变量测试检查 owned-chunk 读取批量、写入预算和 poll 让出行为，再决定是否继续产品化；在机制得到验证之前不加复杂的自适应。连接池仍为固定配置；未来做自适应 Q1→Q2 前要定义 Endpoint/socket 所有权与每条 TCP stream lease，并测试认证失败回退、并发冷启动、取消、切网、非直接 connector 与池成员掉线；全局默认仍保持 Q1。

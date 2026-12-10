@@ -158,14 +158,15 @@ and Tokio copy loop.
 Both paths still use a trait object; this removes the outer metadata/forwarding
 wrapper rather than all dynamic dispatch. The modes are diagnostic-only.
 `product-copy` uses the benchmark bridge with the production `TrackedStream`
-and bidirectional-copy path, but skips the full App dispatcher and does not
-attach a `TrafficProof`. `product-chunks` keeps that tracked relay path and
-exercises the production HY2 owned-chunk receive path, which consumes owned
-Quinn `Bytes` chunks with vectored writes. The benchmark-only mode selector
-requires `hysteria` and `transport-bench-api`; normal product builds select the
-same path automatically when a tracked stream advertises this capability.
-`product-copy` forces the previous buffered-copy path and exists only as an A/B
-baseline.
+and the normal buffered bidirectional-copy path, but skips the full App
+dispatcher and does not attach a `TrafficProof`. `product-chunks` keeps that
+tracked relay path and explicitly exercises the HY2 owned-chunk receive path,
+which consumes owned Quinn `Bytes` chunks with vectored writes. The
+benchmark-only mode selector requires `hysteria` and `transport-bench-api`.
+Normal product relay currently uses buffered copy: loopback API-plus-aggregate
+full-duplex A/B showed a substantial owned-chunk downlink regression, despite
+its earlier single-direction download gain. The explicit `product-chunks`
+mode remains available for profiling and future controlled comparisons.
 `raw-concrete` returns the concrete HY2 stream before boxing.
 `raw-concrete-no-udp-rx` uses that same TCP stream path while skipping the idle
 HY2 UDP receive task; use it only for

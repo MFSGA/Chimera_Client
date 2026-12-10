@@ -912,6 +912,8 @@ pub struct OutboundHysteria2 {
     pub udp_mtu: Option<u32>,
     pub disable_mtu_discovery: Option<bool>,
     pub cwnd: Option<u64>,
+    /// Number of authenticated Hysteria2 QUIC connections. Defaults to 1 for
+    /// compatibility; use 2 for higher throughput with concurrent TCP streams.
     #[serde(default)]
     pub quic_connections: Option<u8>,
     /// Optional OS UDP receive buffer size in bytes for HY2 endpoint sockets.

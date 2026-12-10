@@ -18,9 +18,9 @@
 | 1b | 修正 HY2 上下行速率独立解析及认证协商 | Client converter、HY2 auth/controller | 仅上行、仅下行、双向和 auto 四组行为对齐固定官方实现 | 代码及定向验证完成 |
 | 2 | 普通直连将已按路由/网卡/mark 选出的 UDP socket 原生交给 Quinn | Client connector、HY2 建连 | 对照通用适配器提升吞吐并降低 CPU；覆盖切网、保护、代理链、混淆和平台回退 | Linux 回环 A/B 显著改善上传和 CPU；组合兼容与 remote-host 远端待补 |
 | 2a | Linux 直连 HY2 在未显式设值时，q4+ 自动请求 1 MiB UDP 接收缓冲 | Client connector、HY2 建连 | 与旧二进制 ABBA；校验 socket 实际值和内容；检查 API/全双工及真实线路边界 | 旧 32 KiB Server 回环最高 +32.8%；更新 Server 与官方 Server 下无稳定吞吐增益、socket drops 显著减少；暂作丢包缓解候选，remote-host 复核后再决定默认策略 |
-| 2c | 以 Quinn `read_chunks` + vectored write 降低 HY2 下载接收拷贝成本 | Client HY2 stream、TrackedStream relay | 固定连接池和并发，比较有效吞吐、CPU/GiB、内存、丢包与 API 尾延迟；保持计量、半关闭和超时行为 | Linux loopback 产品 relay 混合负载：C64 7 次/模式 +5.33%，C512 15 次/模式 +5.25%；Client HWM 和 UDP drops 降低，API p95/p99 增幅在 C512 为 +2.0%/+4.1%，零 API 错误。普通 HY2 relay 已接入自动能力选择；完整 App dispatcher、长时公平性、remote-host/WAN 待验，详见[owned-chunks 结果](bench/minimal_transport_clients/RESULTS_HY2_OWNED_CHUNKS_2026-12-09.md) |
+| 2c | 以 Quinn `read_chunks` + vectored write 降低 HY2 下载接收拷贝成本 | Client HY2 stream、TrackedStream relay | 固定连接池和并发，比较有效吞吐、CPU/GiB、内存、丢包与 API 尾延迟；保持计量、半关闭和超时行为 | 单向/下载诊断曾有约 +5% 收益；生产 relay API+聚合全双工 A/B 中 owned-chunks 下行比 buffered 低 23%–57%，四种 Server/池组合总吞吐也下降。正常产品自动选择已撤回，默认回到 buffered；owned-chunks 保留为显式基准路径。loopback 证据与完整边界见[交叉结果](bench/minimal_transport_clients/RESULTS_HY2_QPOOL_API_FULL_DUPLEX_CROSS_SERVER_2026-12-10.md) |
 | 3 | HY2 连接、认证、驱动、取消及路径代际收敛为单个会话所有者 | Client HY2 lifecycle | 并发冷启动只产生必要握手；切网后旧槽不能复用；取消、重连及 UDP 亲和性通过 | 待执行 |
-| 4 | 在现有可配置 K=1–8 固定 QUIC 会话池上验证并发扩池策略 | Client HY2 pool | 保留低并发资源开销；多流接近 q4/q8 吞吐；API p95/p99、RSS、切网和失败恢复达标 | 最新产品 relay 本机阶梯 q1/q2/q4 覆盖 1–512 流、90 格全通过：q2 相对 q1 在 2–256 流下载 +54.7%–103.3%、上传 +80.0%–91.4%，API p95 多数持平或更低；q4 进一步提高吞吐但 4–32 流的 API p95 增 50%–85%。512 流下载偏重组中 q8 比 q4 仅多 1.44% 下载，API p95/p99 增 35.8%/26.1%，Client HWM 约 2.07 倍。默认仍为 q1；先以 remote-host/WAN 复核 q2/q4，详见[并发阶梯与池对照](bench/minimal_transport_clients/RESULTS_HY2_OWNED_CHUNKS_2026-12-09.md) |
+| 4 | 在现有可配置 K=1–8 固定 QUIC 会话池上验证并发扩池策略 | Client HY2 pool | 保留低并发资源开销；多流接近 q4/q8 吞吐；API p95/p99、RSS、切网和失败恢复达标 | **历史 owned-chunk 自动选择路径**的本机阶梯：q1/q2/q4 覆盖 1–512 流、90 格全通过；q2 相对 q1 在 2–256 流下载 +54.7%–103.3%、上传 +80.0%–91.4%，API p95 多数持平或更低；q4 进一步提高吞吐但 4–32 流的 API p95 增 50%–85%。512 流下载偏重组中 q8 比 q4 仅多 1.44% 下载，API p95/p99 增 35.8%/26.1%，Client HWM 约 2.07 倍。当前产品 relay 已改回 buffered；默认仍为 q1。先以 remote-host/WAN 复核 q2/q4，详见[并发阶梯与池对照](bench/minimal_transport_clients/RESULTS_HY2_OWNED_CHUNKS_2026-12-09.md)与[当前路径 A/B](bench/minimal_transport_clients/RESULTS_HY2_QPOOL_API_FULL_DUPLEX_CROSS_SERVER_2026-12-10.md) |
 | 5a | 服务端 HY2 relay copy buffer 按方向设置：QUIC→TCP 128 KiB、TCP→QUIC 32 KiB | Server H3RawStream ↔ TCP relay | 反向顺序 ABBA 比较上传/下载、CPU、API p95/p99、正确性与并发内存 | 64 路 API 混合负载改善尾延迟；256 路上传 +22.4%，内存增量符合估算；512 路吞吐不确定；remote-host/WAN、1000 路与长时内存待测 |
 | 5b | 定位服务端单会话发送驱动的等待来源并优化主要等待阶段 | Quinn 驱动/发送路径 | 等应用、流控、拥塞窗口、加密和 socket 的分项时间；队列/批处理 A/B 达到吞吐目标且尾延迟、丢包和内存不过线 | 待归因 |
 | 5c | 验证 Linux QUIC UDP GSO/GRO 默认路径的吞吐贡献 | Server Quinn/`quinn-udp` socket 路径 | 分别开关 GSO/GRO，核对完整交付、上传/下载、CPU 与内存；本机后在 remote-host/WAN 复核 | 本机 ABBA 显示两者对各自主要方向有显著贡献；源码默认已启用，无需重复加开关；WAN 待测 |
@@ -89,17 +89,17 @@
 
 **验证与剩余范围**
 
-- 通过：cargo fmt --all -- --check；CARGO_TARGET_DIR=/tmp/chimera-client-hy2-native-target cargo test -p clash-lib --features hysteria --lib proxy::utils::proxy_connector::direct_connector::tests:: -- --test-threads=1（34 passed）；CARGO_TARGET_DIR=/tmp/chimera-client-hy2-native-target cargo clippy -p clash-lib --all-targets --features hysteria -- -D warnings；cargo check -p clash-lib --features hysteria --lib；基线/候选客户端 release 构建；Server release 构建；10 对双向校验。
+- 通过：cargo fmt --all -- --check；cargo test -p clash-lib --features hysteria --lib proxy::utils::proxy_connector::direct_connector::tests:: -- --test-threads=1（34 passed）；cargo clippy -p clash-lib --all-targets --features hysteria -- -D warnings；cargo check -p clash-lib --features hysteria --lib；基线/候选客户端 release 构建；Server release 构建；10 对双向校验。
 - 未通过或未执行：all-features native_quinn 测试构建受缺失 clash-dashboard/dist 阻断；no-default-features hysteria 检查触发仓库已有 dead-code warnings。未运行 Windows/macOS、remote-host/WAN、延迟/丢包、TUN 切换、显式网卡/mark、代理链、Salamander、端口跳跃或 HY2 UDP 应用负载。
 - 实际构建与测量命令：
 
-      CARGO_TARGET_DIR=/tmp/chimera-client-hy2-native-target cargo build --release -p clash-rs --no-default-features --features standard,aws-lc-rs
+      cargo build --release -p clash-rs --no-default-features --features standard,aws-lc-rs
       cargo build --release --bin chimera_server_app
       CHIMERA_SERVER_ROOT=/path/to/Chimera_Server
-      python3 /tmp/chimera-hy2-native-bench.py --server "$CHIMERA_SERVER_ROOT/target/release/chimera_server_app" --base /tmp/chimera-hy2-native-bench/base-clash-rs --native /tmp/chimera-hy2-native-bench/native-clash-rs --pairs 10 --bytes 536870912 --out /tmp/chimera-hy2-native-valid/results.jsonl
+      本机 runner 及其 base/native/output 临时目录已省略；runner 使用本机临时配置，未随计划入库。
 - 已尝试但未通过的命令：
 
-      CARGO_TARGET_DIR=/tmp/chimera-client-hy2-native-target cargo test -p clash-lib --all-features --lib native_quinn
+      cargo test -p clash-lib --all-features --lib native_quinn
       cargo check -p clash-lib --no-default-features --features hysteria --lib
 
   第一条缺少内嵌 Dashboard 构建产物；第二条被现有 DNS/TLS dead-code warnings 阻断。本次标准 hysteria feature 下的定向编译、测试和 Clippy 均通过。
@@ -164,3 +164,12 @@
 - 每种模式每个方向均完成 2,560 条连接、API 错误为 0。下载客户端 HWM 中位数 267.3→195.4 MiB，Client UDP drops 61,142→58,461；上传 Server HWM 201.2→200.5 MiB，Server UDP drops 3,168→3,864。所有这些都是 5 轮中位数。
 - 下载各交错分段的中位数提升约 +5.7% 至 +6.5%，支持“隔离下载数据路径存在可复现收益”；但 API p95/p99 点估计分别升高约 3.6%/15.7%，且 CPU/GiB 基本不变。上传差异小于轮间波动，三个分段的差值方向不一致，不能认定为收益。
 - **决策：不把该路径直接并入产品 relay。** 两个诊断模式都在 `ChainedStreamWrapper` / `TrackedStream` 之前分流；它们没有验证产品流量统计、`TrafficProof`、close notification、方向 idle timeout、HTTP CONNECT `FlushOnly` 或完整 relay 取消语义。下一步先为产品 relay 设计能保留这些契约的 HY2 owned-chunk 能力，再用同一混合负载做产品路径 A/B；如成本或 API 尾延迟退化明显则放弃该方案。此结果不代表 remote-host/WAN、其他 Client 或真实应用提升。
+
+**阶段 2d，风险 L2。2026-12-10 HY2 Q2 高并发 profile**
+
+- 目标：用生产 HY2 Handler 比较 Q1/Q2 在低、中、高并发下载及 API 混合负载中的本机吞吐与尾延迟，给出是否改变全局默认的证据。
+- 结果：Linux loopback、Server BBR、相同缓冲配置下，1/8/64/512 流 Q1/Q2 下载中位数分别为 5.787/5.417、6.486/9.613、5.581/8.318、1.696/6.317 Gbit/s。单流 Q2 低 6.4%，8/64/512 流分别高 48.2%/49.0%/272.4%。64/512 流下 API 40 req/s 混合负载的 Q1/Q2 p99 为 61.6/47.4 和 639/256 ms，均无 API 错误。详细逐样本、CPU、VmHWM、socket 与命令见 [Q1/Q2 默认池结果](bench/minimal_transport_clients/RESULTS_HY2_QPOOL_DEFAULT_2026-12-10.md)。
+- 决策：未配置时仍默认 Q1；高并发且服务端允许多会话时显式设置 Q2。连接池要求所有成员认证成功，第二条被拒会使整个池失败；没有服务端兼容证据前不对旧 YAML 全局启用 Q2。该性能差异只由 Linux loopback 证据支持；remote-host/WAN、长 RTT/丢包、公平性、非 Linux 与低内存设备仍待测。
+- 完成交叉验证：生产 Handler/core × Chimera/官方 Server 的 Q1/Q2 下载负载、API 40 req/s、聚合全双工矩阵均完成；Q2 在所有配对的吞吐都提升。官方 Server 的拥塞参数未对齐 Chimera BBR，结果只用于同 Server 内趋势比较；不据绝对吞吐给两端实现排位。详见[Q1/Q2 跨服务端结果](bench/minimal_transport_clients/RESULTS_HY2_QPOOL_CROSS_SERVER_2026-12-10.md)与[API/全双工结果](bench/minimal_transport_clients/RESULTS_HY2_QPOOL_API_FULL_DUPLEX_CROSS_SERVER_2026-12-10.md)。
+- owned-chunk 产品 relay 的 4 次 ABBA 结果加 2 次新二进制复核显示：双向聚合负载下 owned-chunk 下行比 buffered 低 23%–57%，总吞吐四组均较低；故正常 relay 改回 buffered，owned-chunk 不自动启用。代码单测与新发布构建通过；独立评审待完成。
+- 下一项 L2 仍在本机：profile owned-chunk `read_chunks` 批量大小和每次 poll 的写入预算，找出与单向收益相反的聚合下行退化机制；先用同一 Client × Server × Q1/Q2 混合矩阵确认改动，再做长时公平性和真实线路复核。Q1 仍为默认；自适应扩池要等 endpoint/socket 所有权、池 lease、认证失败回退、取消、切网和成员掉线设计完成。

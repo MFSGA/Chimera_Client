@@ -231,7 +231,7 @@ mod tests {
     fn convert_hysteria2_quic_connection_counts() {
         crate::setup_default_crypto_provider();
 
-        for count in [1, 4, 8] {
+        for count in [1, 2, 4, 8] {
             let config = OutboundHysteria2 {
                 quic_connections: Some(count),
                 ..Default::default()
