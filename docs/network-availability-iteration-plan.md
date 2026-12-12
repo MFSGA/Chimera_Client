@@ -1210,3 +1210,12 @@ TCP 临时端口，再尝试绑定同号 UDP 端口；当该端口属于 Windows
 - 基线：本地 `master` `redacted-client-snapshot-0727`；`ref-mihomo` `63bd52ec794b7051569b76ede2f6cdbf4c091fda`。当前实现写入 `[1, 8, 0]`，固定 Mihomo 源码写入 `[1, 8, 2]`。REALITY 服务端支持 `minClientVer` 并以 Session ID 中解密出的客户端版本作比较，因此第三个版本字节的差异会影响设置最低版本为 `1.8.1` 或 `1.8.2` 的服务端；这里仅做 Mihomo metadata parity。
 - 提取 Session ID 生成函数并将版本改为 `[1, 8, 2]`，保留时间戳、Short ID 和长度拒绝行为。它不能满足高于 `1.8.2` 的最低版本门槛（例如 `26.3.27`）；尚未在配置此门槛的 Xray 服务端做互操作验证。
 - `cargo test -p clash-lib --lib --locked reality`：153 passed，包含版本布局、Short ID 上限和既有 ClientHello/REALITY 回归。
+
+### 2026-12-12：TUN TCP 环形缓冲区移除不安全共享（L2）
+
+- 基线：隔离候选分支基于本地 `master` `6204c364`。参考 gitlink 为 `ref/` `d9abebfb1e551a0eab1b988a0c5cdd7c21aee33e`、`ref-meow/` `1d621b7f33b36d07fc29a741b1dbe5e1d18444d0`、`ref-mihomo/` `af0c8cd6fe314e01cad8bb6bfbe3df717262a1a0`。同路径 `ref/` 仍使用旧环形缓冲区实现；保留 Chimera 的 TUN/netstack 架构，不把不同架构的参考实现直接移植进来。
+- 旧 `LockFreeRingBuffer` 通过共享 `UnsafeCell<Box<[u8]>>` 创建覆盖整段存储的引用，并手写 `Send`/`Sync`。即使生产者和消费者按索引访问不同区域，这种整段引用的别名安全仍难以由类型系统保证；本修复处理的是实现的安全边界，并未声称动态复现过旧代码的未定义行为。
+- 改为 `Mutex` 保护字节区和读写索引，删除本模块中的 `unsafe` 与手写线程安全实现。保留一个空槽的满/空区分、固定容量、FIFO、部分读写和调用方既有背压/waker 流程；单次锁内复制限制为最多 64 KiB，所有现有唤醒仍发生在缓冲区方法返回、锁释放之后，锁不跨越 `.await`。
+- 新增回绕与满/空、容量上限、单次复制上限和 1 MiB 并发生产/消费顺序测试。`cargo test -p watfaq-netstack --locked`：17 个单测与 28 个集成测试通过；`cargo clippy -p watfaq-netstack --all-targets --locked -- -D warnings`、`cargo check -p clash-lib --locked` 及格式/diff 检查通过。构建输出另有既存 vendor manifest 与 `clash-lib` 未使用依赖警告。
+- 16 MiB 模拟 TCP bulk 用例在修改前为 20.2 MB/s；修改后连续三次为 20.3、20.0、19.7 MB/s，未见明显变化。该用例在进程内 mock TUN 和模拟 TCP 对端上运行，样本少且有抖动，只能作为局部回归信号，不能代表真实 Linux TUN、WAN 吞吐、CPU 或尾延迟。
+- 尚未运行 Miri（当前 toolchain 未安装 `cargo-miri` 组件）、特权系统 TUN、跨平台目标运行或真实网络互操作；这些结果不证明旧版实际触发过未定义行为，也不构成生产主机性能验收。候选分支保持未推送，待独立 L2 审查后再决定是否集成。
