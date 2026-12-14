@@ -40,6 +40,8 @@ pub fn use_ci_host_network() -> bool {
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ThroughputResult {
     pub label: String,
+    pub profile: String,
+    pub destination_kind: String,
     pub upload_mbps: f64,
     pub download_mbps: f64,
     pub upload_stdev_mbps: f64,
@@ -70,50 +72,93 @@ pub fn write_throughput_result(result: &ThroughputResult) {
 }
 
 #[cfg(throughput_test)]
-pub fn find_clash_rs_binary() -> std::path::PathBuf {
+fn throughput_profile_dir(test_exe: &std::path::Path) -> Option<&std::path::Path> {
+    let parent = test_exe.parent()?;
+    if parent.file_name().and_then(|name| name.to_str()) == Some("deps") {
+        return parent.parent();
+    }
+
+    test_exe
+        .ancestors()
+        .find(|ancestor| {
+            ancestor.file_name().and_then(|name| name.to_str()) == Some("build")
+        })?
+        .parent()
+}
+
+#[cfg(throughput_test)]
+fn throughput_profile_name(test_exe: &std::path::Path) -> Option<&str> {
+    throughput_profile_dir(test_exe)?.file_name()?.to_str()
+}
+
+#[cfg(throughput_test)]
+fn clash_rs_binary_path(test_exe: &std::path::Path) -> Option<std::path::PathBuf> {
     let binary_name = if cfg!(windows) {
         "clash-rs.exe"
     } else {
         "clash-rs"
     };
-    if let Ok(current_exe) = std::env::current_exe()
-        && let Some(profile_dir) =
-            current_exe.parent().and_then(|deps| deps.parent())
-    {
-        let sibling = profile_dir.join(binary_name);
-        if sibling.exists() {
-            return sibling;
-        }
+    Some(throughput_profile_dir(test_exe)?.join(binary_name))
+}
+
+#[cfg(throughput_test)]
+fn current_throughput_profile_name() -> String {
+    std::env::current_exe()
+        .ok()
+        .and_then(|test_exe| throughput_profile_name(&test_exe).map(str::to_owned))
+        .unwrap_or_else(|| {
+            if cfg!(debug_assertions) {
+                "debug".to_owned()
+            } else {
+                "release".to_owned()
+            }
+        })
+}
+
+#[cfg(throughput_test)]
+pub fn find_clash_rs_binary() -> std::path::PathBuf {
+    let test_exe = std::env::current_exe().unwrap_or_else(|error| {
+        panic!("cannot locate the current test executable: {error}")
+    });
+    let profile = throughput_profile_name(&test_exe).unwrap_or("unknown");
+    let binary = clash_rs_binary_path(&test_exe).unwrap_or_else(|| {
+        panic!(
+            "cannot determine Cargo profile directory from {}",
+            test_exe.display()
+        )
+    });
+    if binary.is_file() {
+        return binary;
     }
 
-    let root = config_helper::root_dir();
-    let debug = root.join("target").join("debug").join(binary_name);
-    let release = root.join("target").join("release").join(binary_name);
-
-    if debug.exists() {
-        debug
-    } else if release.exists() {
-        release
-    } else {
-        panic!("clash-rs binary not found; run `cargo build -p clash-rs` first")
-    }
+    let build_command = match profile {
+        "debug" => "cargo build -p clash-rs".to_owned(),
+        "release" => "cargo build --release -p clash-rs".to_owned(),
+        profile => format!("cargo build --profile {profile} -p clash-rs"),
+    };
+    panic!(
+        "clash-rs {profile} binary not found at {}; run `{build_command}` with the same Cargo target directory first",
+        binary.display()
+    )
 }
 
 #[cfg(all(docker_test, throughput_test))]
-fn median_mbps(samples: &[std::time::Duration], mb: f64) -> f64 {
+fn median_mbps(samples: &[std::time::Duration], payload_bytes: usize) -> f64 {
+    let megabits = payload_bytes as f64 * 8.0 / 1_000_000.0;
     let mut mbps: Vec<f64> =
-        samples.iter().map(|d| mb * 8.0 / d.as_secs_f64()).collect();
+        samples.iter().map(|d| megabits / d.as_secs_f64()).collect();
     mbps.sort_by(|a, b| a.partial_cmp(b).unwrap());
     mbps[mbps.len() / 2]
 }
 
 #[cfg(all(docker_test, throughput_test))]
-fn stdev_mbps(samples: &[std::time::Duration], mb: f64) -> f64 {
+fn stdev_mbps(samples: &[std::time::Duration], payload_bytes: usize) -> f64 {
     if samples.len() < 2 {
         return 0.0;
     }
+    let megabits = payload_bytes as f64 * 8.0 / 1_000_000.0;
     let mbps: Vec<f64> =
-        samples.iter().map(|d| mb * 8.0 / d.as_secs_f64()).collect();
+        samples.iter().map(|d| megabits / d.as_secs_f64()).collect();
     let mean = mbps.iter().sum::<f64>() / mbps.len() as f64;
     let var = mbps.iter().map(|x| (x - mean).powi(2)).sum::<f64>()
         / (mbps.len() - 1) as f64;
@@ -224,6 +269,15 @@ pub async fn clash_process_e2e_throughput(
     let echo_listener = std::sync::Arc::new(
         tokio::net::TcpListener::bind(format!("0.0.0.0:{echo_port}")).await?,
     );
+    let mut payload = vec![0; payload_bytes];
+    let mut state = 0x9e37_79b9_u32;
+    for byte in &mut payload {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        *byte = (state >> 24) as u8;
+    }
+    let payload = std::sync::Arc::new(payload);
 
     wait_for_port(socks_port, 90).await.inspect_err(|_| {
         match child.try_wait() {
@@ -246,7 +300,8 @@ pub async fn clash_process_e2e_throughput(
         child.start_kill().ok();
     })?;
 
-    let destinations = destination_list(gateway_ip);
+    let client_ip = std::env::var("CLIENT_IP").ok();
+    let destinations = destination_list(gateway_ip.clone());
     let mut last_err = anyhow::anyhow!("no destinations");
     const RUNS: usize = 3;
 
@@ -258,15 +313,21 @@ pub async fn clash_process_e2e_throughput(
         for _run in 0..RUNS {
             let listener_clone = echo_listener.clone();
             let pbe = payload_bytes;
+            let expected_payload = payload.clone();
             let echo_task = tokio::spawn(async move {
                 let chunk_size = 64 * 1024_usize;
                 let mut buf = vec![0u8; chunk_size];
                 let (mut stream, _) = listener_clone.accept().await?;
                 let mut received = 0usize;
+                let mut upload_matches = true;
                 while received < pbe {
-                    let n = stream.read(&mut buf).await?;
+                    let read_len = chunk_size.min(pbe - received);
+                    let n = stream.read(&mut buf[..read_len]).await?;
                     if n == 0 {
                         anyhow::bail!("echo: premature EOF on receive");
+                    }
+                    if buf[..n] != expected_payload[received..received + n] {
+                        upload_matches = false;
                     }
                     received += n;
                 }
@@ -279,14 +340,16 @@ pub async fn clash_process_e2e_throughput(
                     anyhow::bail!("echo server: invalid barrier ACK {ack:?}");
                 }
 
-                let data = vec![0x42u8; chunk_size];
                 let mut sent = 0usize;
                 while sent < pbe {
                     let to_send = chunk_size.min(pbe - sent);
-                    stream.write_all(&data[..to_send]).await?;
+                    stream
+                        .write_all(&expected_payload[sent..sent + to_send])
+                        .await?;
                     sent += to_send;
                 }
                 stream.flush().await?;
+                anyhow::ensure!(upload_matches, "echo: upload payload mismatch");
                 anyhow::Ok(())
             });
 
@@ -315,11 +378,12 @@ pub async fn clash_process_e2e_throughput(
 
             let upload_start = std::time::Instant::now();
             let chunk_size = 64 * 1024_usize;
-            let upload_data = vec![0x42u8; chunk_size];
             let mut sent = 0usize;
             while sent < payload_bytes {
                 let to_send = chunk_size.min(payload_bytes - sent);
-                if let Err(err) = conn.write_all(&upload_data[..to_send]).await {
+                if let Err(err) =
+                    conn.write_all(&payload[sent..sent + to_send]).await
+                {
                     last_err = err.into();
                     echo_task.abort();
                     dest_ok = false;
@@ -365,11 +429,15 @@ pub async fn clash_process_e2e_throughput(
                 break;
             }
 
-            let mut read_buf = vec![0u8; chunk_size];
+            let mut downloaded = vec![0u8; payload_bytes];
             let download_start = std::time::Instant::now();
             let mut received = 0usize;
-            loop {
-                match conn.read(&mut read_buf).await {
+            while received < payload_bytes {
+                let read_len = chunk_size.min(payload_bytes - received);
+                match conn
+                    .read(&mut downloaded[received..received + read_len])
+                    .await
+                {
                     Ok(0) => {
                         last_err = anyhow::anyhow!("premature EOF on download");
                         echo_task.abort();
@@ -378,9 +446,6 @@ pub async fn clash_process_e2e_throughput(
                     }
                     Ok(n) => {
                         received += n;
-                        if received >= payload_bytes {
-                            break;
-                        }
                     }
                     Err(err) => {
                         last_err = err.into();
@@ -396,26 +461,38 @@ pub async fn clash_process_e2e_throughput(
             let download_elapsed = download_start.elapsed();
 
             echo_task.await??;
+            anyhow::ensure!(
+                downloaded == *payload,
+                "throughput download payload mismatch for {label}"
+            );
             upload_samples.push(upload_elapsed);
             download_samples.push(download_elapsed);
         }
 
         if dest_ok {
-            let mb = payload_bytes as f64 / 1024.0 / 1024.0;
             let result = ThroughputResult {
                 label: label.to_owned(),
-                upload_mbps: median_mbps(&upload_samples, mb),
-                download_mbps: median_mbps(&download_samples, mb),
-                upload_stdev_mbps: stdev_mbps(&upload_samples, mb),
-                download_stdev_mbps: stdev_mbps(&download_samples, mb),
+                profile: current_throughput_profile_name(),
+                destination_kind: destination_kind(
+                    dest,
+                    client_ip.as_deref(),
+                    gateway_ip.as_deref(),
+                )
+                .to_owned(),
+                upload_mbps: median_mbps(&upload_samples, payload_bytes),
+                download_mbps: median_mbps(&download_samples, payload_bytes),
+                upload_stdev_mbps: stdev_mbps(&upload_samples, payload_bytes),
+                download_stdev_mbps: stdev_mbps(&download_samples, payload_bytes),
                 runs: RUNS,
                 total_bytes: payload_bytes,
                 netem: None,
             };
             tracing::info!(
-                "e2e throughput [{}] ({} MB, {} runs): upload={:.1}+/-{:.1} Mbps \
+                "e2e throughput [{} via {}, profile={}] ({} MiB, {} runs): upload={:.1}+/-{:.1} Mbps \
                  download={:.1}+/-{:.1} Mbps",
                 label,
+                result.destination_kind,
+                result.profile,
                 payload_bytes / 1024 / 1024,
                 RUNS,
                 result.upload_mbps,
@@ -431,6 +508,80 @@ pub async fn clash_process_e2e_throughput(
 
     child.start_kill().ok();
     Err(last_err)
+}
+
+#[cfg(all(test, docker_test, throughput_test))]
+mod throughput_metrics_tests {
+    use super::{
+        clash_rs_binary_path, destination_kind, median_mbps, stdev_mbps,
+        throughput_profile_name,
+    };
+
+    #[test]
+    fn throughput_cli_binary_uses_test_target_dir_and_profile() {
+        let target_dir = tempfile::tempdir().expect("temporary Cargo target dir");
+        let deps_test_exe = target_dir
+            .path()
+            .join("custom-target")
+            .join("ci-fast")
+            .join("deps")
+            .join("clash_lib-test");
+        let build_test_exe = target_dir
+            .path()
+            .join("custom-target")
+            .join("ci-fast")
+            .join("build")
+            .join("clash-lib")
+            .join("hash")
+            .join("out")
+            .join("clash_lib-test");
+        let binary_name = if cfg!(windows) {
+            "clash-rs.exe"
+        } else {
+            "clash-rs"
+        };
+        let expected_binary = target_dir
+            .path()
+            .join("custom-target")
+            .join("ci-fast")
+            .join(binary_name);
+
+        assert_eq!(throughput_profile_name(&deps_test_exe), Some("ci-fast"));
+        assert_eq!(
+            clash_rs_binary_path(&deps_test_exe),
+            Some(expected_binary.clone())
+        );
+        assert_eq!(throughput_profile_name(&build_test_exe), Some("ci-fast"));
+        assert_eq!(clash_rs_binary_path(&build_test_exe), Some(expected_binary));
+    }
+
+    #[test]
+    fn throughput_metrics_use_decimal_megabits_per_second() {
+        let samples = [std::time::Duration::from_secs(1)];
+
+        assert_eq!(median_mbps(&samples, 1_000_000), 8.0);
+        assert_eq!(stdev_mbps(&samples, 1_000_000), 0.0);
+    }
+
+    #[test]
+    fn throughput_destination_kind_records_fallback_without_ip_addresses() {
+        assert_eq!(
+            destination_kind("host.docker.internal", None, Some("172.18.0.1")),
+            "host_docker_internal"
+        );
+        assert_eq!(
+            destination_kind("172.18.0.1", None, Some("172.18.0.1")),
+            "docker_gateway"
+        );
+        assert_eq!(
+            destination_kind("10.1.2.3", Some("10.1.2.3"), Some("172.18.0.1")),
+            "client_ip"
+        );
+        assert_eq!(
+            destination_kind("192.0.2.5", None, Some("172.18.0.1")),
+            "host_interface"
+        );
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -483,6 +634,23 @@ pub async fn run_test_suites_and_cleanup(
             Ok(())
         })
         .await
+}
+
+#[cfg(all(docker_test, throughput_test))]
+fn destination_kind(
+    destination: &str,
+    client_ip: Option<&str>,
+    gateway_ip: Option<&str>,
+) -> &'static str {
+    if client_ip == Some(destination) {
+        "client_ip"
+    } else if destination == "host.docker.internal" {
+        "host_docker_internal"
+    } else if gateway_ip == Some(destination) {
+        "docker_gateway"
+    } else {
+        "host_interface"
+    }
 }
 
 fn destination_list(gateway_ip: Option<String>) -> Vec<String> {

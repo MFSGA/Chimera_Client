@@ -217,3 +217,21 @@
 - **owned-chunk A/B：** 固定 Q4 的五对样本中候选合计吞吐中位数 13.740、基线 13.558 Gbit/s，组间 +1.34%，配对中位 +1.61%，变化范围 −2.90% 至 +3.08%。API p95/p99 小幅上升，方向吞吐一升一降；保留此前局部优化，但不把该 Q4 结果描述为稳定加速。
 - **Server 交叉：** 固定 Client B/Q4，Chimera Server 合计 13.728、官方 v2.14.0 为 10.736 Gbit/s（+27.9%，五对全正），优势主要来自下载。Chimera Server CPU/GiB 低 28.2%，但 API p99 约 3 倍、Server HWM 高约 238 MiB，且上传 P10/P50 更低。双方默认拥塞控制没有证实完全对齐，这一结果仅代表当前配置的端到端 loopback 表现，不能归因为实现本身。
 - **下一步：** 继续留在本机：记录并尽可能对齐官方与 Chimera Server 的拥塞控制/pacing；检查 API 尾延迟、Server HWM 与上传慢速流差异。随后完成 `memmove` 用户态调用路径归属。仅当这些本机差异得到解释或候选优化经过同负载复测后，再进入 remote-host/WAN。临时 runner 未入库；再次运行前应把安全、可复现的编排固化到 bench 目录。
+
+### 2026-12-14 后续：VLESS XHTTP H2/H3 Docker 吞吐基线
+
+- **基线与范围：** 基于远端 `master` `f861986a`；`ref`、`ref-meow`、`ref-mihomo` gitlink 分别为 `2f624526`、`78eda596`、`100ff73a`。本轮只增加 VLESS XHTTP H2/H3 release 吞吐 E2E、结果元数据与 Docker 测试辅助；没有改代理数据面。测试目标使用 `clash-lib` 的 `aws-lc-rs,ws,tun,xhttp-h3` 组合，子进程使用 `clash-rs` `standard,aws-lc-rs` release 构建和 Xray `teddysun/xray:26.3.27`。
+- **条件与验证：** Linux 6.18.35、AMD Ryzen 7 5800、Rust 1.100.1、Docker 29.5.3。每个用例传输 32 MiB、每方向 3 轮，逐轮校验上传和下载内容。`cargo fmt --all -- --check`、`git diff --check`、严格 Clippy、镜像缺失错误分类单测通过；`e2e_throughput_` release 库测试 6/6 通过，包含 SOCKS5、VLESS TCP/WS 和新增 XHTTP H2/H3。初次运行的 H3 容器启动因 Docker Hub EOF 失败；发现 runner 每次建容器都会请求拉取镜像后，改为先检查本地镜像、仅在 404 时拉取。后续 H3 单测及完整 6 项复跑通过；之后将 CLI 路径检查前移到容器启动前，H2/H3 针对性 release E2E 再次通过（2/2）。全功能 `--all-features --no-run` 因本机缺少 `clash-dashboard/dist` 未完成；实际通过的是上述无 Dashboard feature 组合。
+- **本机 Docker gateway 结果：** 速率单位为十进制 Mbps，表中为 3 轮中位数 ± 样本标准差。每轮都通过内容完整性检查。
+
+| 传输 | 上传 Mbps | 下载 Mbps |
+|---|---:|---:|
+| SOCKS5 auth | 83.2 ± 0.4 | 9741.9 ± 209.1 |
+| SOCKS5 no-auth | 83.3 ± 0.5 | 9583.5 ± 1365.9 |
+| VLESS TCP | 83.2 ± 0.4 | 9070.3 ± 160.1 |
+| VLESS WS | 83.0 ± 0.1 | 10719.9 ± 1399.0 |
+| VLESS XHTTP H2 | 83.1 ± 0.5 | 9844.0 ± 984.4 |
+| VLESS XHTTP H3 | 83.1 ± 0.5 | 9353.4 ± 63.9 |
+
+- **判读与限制：** 结果仅代表单机 Docker gateway 路径，不是 WAN 或协议性能排名；没有测 CPU、RSS、API 尾延迟、慢速流公平性或长时间稳定性。所有协议上传都集中在 83.0–83.3 Mbps，提示这组 fixture 或本机路径存在共同瓶颈；在排查前不应据此比较协议上传能力。`host.docker.internal` 在本机被解析到不可达的 `198.19.0.32`，测试记录的成功路径是 `docker_gateway` 回退路径。随后尝试从同一 Docker bridge 向宿主机 echo listener 发送原始数据，但 listener 在 90 秒内没有收到连接，未能取得可比较的直连基线；共同上传平台的原因仍未定位。
+- **下一步：** 先找出本地 Docker bridge 到宿主机 echo listener 不通的原因，再用不经过代理的同一 gateway echo 测量作基线；之后在双向网络已验证的受控 Linux 测试机上复测 XHTTP H2/H3 与 TCP/WS，并增加 CPU、RSS、API 尾延迟和长流完整性数据。远端互测和 GitHub release workflow 尚未运行。

@@ -54,20 +54,24 @@ def render_throughput(results_path: str) -> str:
             [
                 f"### {display_name}",
                 "",
-                "| Transport | Payload | Runs | Upload Mbps | Download Mbps |",
-                "|-----------|---------|:----:|:-----------:|:-------------:|",
+                "| Transport | Profile | Path | Payload | Runs | Upload Mbps | Download Mbps |",
+                "|-----------|---------|------|---------|:----:|:-----------:|:-------------:|",
             ]
         )
         for row in groups[proto]:
             _, transport = split_label(row.get("label", "?"))
-            payload_mb = row.get("total_bytes", 0) // (1024 * 1024)
+            payload_mib = row.get("total_bytes", 0) / (1024 * 1024)
+            payload = f"{payload_mib:g} MiB"
+            profile = row.get("profile", "unknown")
+            destination_kind = row.get("destination_kind", "unknown")
             upload = fmt_mbps(row.get("upload_mbps", 0.0), row.get("upload_stdev_mbps", 0.0))
             download = fmt_mbps(
                 row.get("download_mbps", 0.0),
                 row.get("download_stdev_mbps", 0.0),
             )
             lines.append(
-                f"| `{transport}` | {payload_mb} MB | {row.get('runs', 1)} | {upload} | {download} |"
+                f"| `{transport}` | `{profile}` | `{destination_kind}` | {payload} | "
+                f"{row.get('runs', 1)} | {upload} | {download} |"
             )
         lines.append("")
 
