@@ -37,14 +37,7 @@ impl DockerTestRunner {
         let docker = connect_docker()?;
 
         if let Some(image) = body.image.as_deref() {
-            docker
-                .create_image(
-                    Some(CreateImageOptionsBuilder::new().from_image(image).build()),
-                    None,
-                    None,
-                )
-                .try_collect::<Vec<_>>()
-                .await?;
+            ensure_image_available(&docker, image).await?;
         }
 
         let container = docker
@@ -108,26 +101,7 @@ impl DockerTestRunner {
         timeout: std::time::Duration,
     ) -> anyhow::Result<()> {
         let addr: SocketAddr = format!("{host}:{port}").parse()?;
-        let deadline = tokio::time::Instant::now() + timeout;
-        loop {
-            match TcpStream::connect(addr).await {
-                Ok(stream) => {
-                    drop(stream);
-                    return Ok(());
-                }
-                Err(err) => {
-                    if tokio::time::Instant::now() >= deadline {
-                        anyhow::bail!(
-                            "host service {} was not ready in {:?}: {}",
-                            addr,
-                            timeout,
-                            err
-                        );
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                }
-            }
-        }
+        wait_tcp_ready(addr, timeout, TcpStream::connect).await
     }
 
     #[cfg(all(docker_test, throughput_test))]
@@ -550,5 +524,108 @@ fn connect_docker() -> anyhow::Result<Docker> {
         }
         Some(url) => anyhow::bail!("invalid DOCKER_HOST url: {}", url),
         None => Ok(Docker::connect_with_socket_defaults()?),
+    }
+}
+
+async fn ensure_image_available(docker: &Docker, image: &str) -> anyhow::Result<()> {
+    match docker.inspect_image(image).await {
+        Ok(_) => Ok(()),
+        Err(error) if is_image_not_found(&error) => {
+            docker
+                .create_image(
+                    Some(CreateImageOptionsBuilder::new().from_image(image).build()),
+                    None,
+                    None,
+                )
+                .try_collect::<Vec<_>>()
+                .await?;
+            Ok(())
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn is_image_not_found(error: &bollard::errors::Error) -> bool {
+    matches!(
+        error,
+        bollard::errors::Error::DockerResponseServerError {
+            status_code: 404,
+            ..
+        }
+    )
+}
+
+async fn wait_tcp_ready<F, Fut, T>(
+    addr: SocketAddr,
+    timeout: std::time::Duration,
+    mut connect: F,
+) -> anyhow::Result<()>
+where
+    F: FnMut(SocketAddr) -> Fut,
+    Fut: Future<Output = std::io::Result<T>>,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        match tokio::time::timeout_at(deadline, connect(addr)).await {
+            Ok(Ok(_stream)) => return Ok(()),
+            Ok(Err(err)) => {
+                if tokio::time::Instant::now() >= deadline {
+                    anyhow::bail!(
+                        "host service {} was not ready in {:?}: {}",
+                        addr,
+                        timeout,
+                        err
+                    );
+                }
+                tokio::time::sleep_until(
+                    (tokio::time::Instant::now()
+                        + std::time::Duration::from_millis(100))
+                    .min(deadline),
+                )
+                .await;
+            }
+            Err(_) => anyhow::bail!(
+                "host service {} was not ready in {:?}: connect attempt timed out",
+                addr,
+                timeout
+            ),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{net::SocketAddr, time::Duration};
+
+    use super::{is_image_not_found, wait_tcp_ready};
+
+    #[test]
+    fn only_missing_images_trigger_registry_pulls() {
+        let not_found = bollard::errors::Error::DockerResponseServerError {
+            status_code: 404,
+            message: "No such image".to_owned(),
+        };
+        let server_error = bollard::errors::Error::DockerResponseServerError {
+            status_code: 500,
+            message: "daemon unavailable".to_owned(),
+        };
+
+        assert!(is_image_not_found(&not_found));
+        assert!(!is_image_not_found(&server_error));
+    }
+
+    #[tokio::test]
+    async fn tcp_readiness_deadline_cancels_a_pending_connect() {
+        let result = tokio::time::timeout(
+            Duration::from_millis(200),
+            wait_tcp_ready(
+                "127.0.0.1:10002".parse::<SocketAddr>().unwrap(),
+                Duration::from_millis(10),
+                |_| std::future::pending::<std::io::Result<()>>(),
+            ),
+        )
+        .await;
+
+        assert!(matches!(result, Ok(Err(_))));
     }
 }
