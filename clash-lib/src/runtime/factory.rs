@@ -609,6 +609,7 @@ async fn build_auxiliary_dns_resolver(
             .parse()
             .expect("static fake-ip-range must parse"),
         fake_ip_range6: None,
+        tun_reserved_ips: Vec::new(),
         fake_ip_filter: Vec::new(),
         fake_ip_ttl: 1,
         fake_ip_filter_mode: def::FakeIpFilterMode::Blacklist,

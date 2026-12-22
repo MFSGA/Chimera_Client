@@ -63,11 +63,11 @@ pub(super) fn convert(mut c: def::Config) -> Result<config::Config, crate::Error
             _ => {}
         }
     }
-    let dns: crate::app::dns::Config = (&c).try_into()?;
+    let mut dns: crate::app::dns::Config = (&c).try_into()?;
     validate_global_ipv6(&c, &dns)?;
     let mut tun = tun::convert(c.tun.take())?;
     validate_dns_tun_ipv6(c.ipv6, &dns, &tun)?;
-    configure_fake_ip_route(&dns, &mut tun)?;
+    configure_fake_ip_route(&mut dns, &mut tun)?;
 
     config::Config {
         proxies: c.proxy.take().unwrap_or_default().into_iter().try_fold(
@@ -321,7 +321,7 @@ fn validate_dns_tun_ipv6(
 }
 
 fn configure_fake_ip_route(
-    dns: &crate::app::dns::Config,
+    dns: &mut crate::app::dns::Config,
     tun: &mut config::TunConfig,
 ) -> Result<(), Error> {
     if !tun.enable || !dns.enable || dns.enhance_mode != def::DNSMode::FakeIp {
@@ -337,15 +337,24 @@ fn configure_fake_ip_route(
         }
     };
 
-    let tun_network = tun.gateway.trunc();
-    if tun_network.contains(&fake_ip_range.network())
-        || fake_ip_range.contains(&tun_network.network())
-    {
-        return Err(Error::InvalidConfig(format!(
-            "tun gateway subnet `{tun_network}` overlaps fake-ip-range \
-             `{fake_ip_range}`; use separate subnets"
-        )));
+    let mut reserved_ips = vec![std::net::IpAddr::V4(tun.gateway.addr())];
+    if tun.gateway.prefix_len() < 31 {
+        reserved_ips.push(std::net::IpAddr::V4(tun.gateway.broadcast()));
     }
+    reserved_ips.extend(tun.dns_hijack_rules.iter().filter_map(|rule| {
+        match rule.address {
+            config::DnsHijackAddress::Any => None,
+            config::DnsHijackAddress::Ip(address) => Some(address),
+        }
+    }));
+    reserved_ips.sort_unstable();
+    reserved_ips.dedup();
+    crate::app::dns::fakeip::FakeDns::validate_reserved_ips(
+        ipnet::IpNet::V4(fake_ip_range),
+        crate::app::dns::fakeip::IpFamily::V4,
+        &reserved_ips,
+    )?;
+    dns.tun_reserved_ips = reserved_ips;
 
     let fake_ip_route = ipnet::IpNet::V4(fake_ip_range.trunc());
     if !tun.route_all && !tun.routes.contains(&fake_ip_route) {
@@ -1281,12 +1290,13 @@ tun:
     }
 
     #[test]
-    fn reject_overlapping_tun_and_fake_ip_subnets() {
+    fn fake_ip_mode_allows_overlapping_tun_and_fake_ip_subnets() {
         let mut cfg = parse_config(
             r#"
 tun:
   enable: true
-  gateway: 198.18.0.1/30
+  gateway: 198.18.0.2/30
+  dns-hijack: ["198.18.0.4:53"]
 "#,
         );
         cfg.dns.enable = true;
@@ -1294,13 +1304,44 @@ tun:
         cfg.dns.fake_ip_range = "198.18.0.0/16".to_string();
         cfg.dns.nameserver = vec!["1.1.1.1".to_string()];
 
-        match convert(cfg) {
-            Err(Error::InvalidConfig(message)) => {
-                assert!(message.contains("overlaps fake-ip-range"));
-            }
-            Err(other) => panic!("unexpected error: {other}"),
-            Ok(_) => panic!("overlapping subnets must be rejected"),
-        }
+        let converted =
+            convert(cfg).expect("compatible overlapping ranges should work");
+        assert!(
+            converted
+                .tun
+                .routes
+                .contains(&"198.18.0.0/16".parse().unwrap())
+        );
+        assert_eq!(
+            converted.dns.tun_reserved_ips,
+            ["198.18.0.2", "198.18.0.3", "198.18.0.4"]
+                .map(|ip| ip.parse::<std::net::IpAddr>().unwrap())
+        );
+    }
+
+    #[test]
+    fn fake_ip_tun_rejects_reservations_that_consume_the_entire_pool() {
+        let mut cfg = parse_config(
+            r#"
+tun:
+  enable: true
+  gateway: 198.18.0.1/30
+  dns-hijack: ["198.18.0.2:53"]
+"#,
+        );
+        cfg.dns.enable = true;
+        cfg.dns.enhanced_mode = def::DNSMode::FakeIp;
+        cfg.dns.fake_ip_range = "198.18.0.0/30".to_string();
+        cfg.dns.nameserver = vec!["1.1.1.1".to_string()];
+
+        let error = match convert(cfg) {
+            Err(error) => error,
+            Ok(_) => panic!("no Fake-IP lease must remain"),
+        };
+        assert!(
+            matches!(error, Error::InvalidConfig(ref message) if message.contains("no allocatable addresses")),
+            "{error}"
+        );
     }
 
     #[test]

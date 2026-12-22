@@ -29,9 +29,10 @@ impl Store for FileStore {
         family: IpFamily,
     ) -> Option<std::net::IpAddr> {
         self.0
-            .get_fake_ip(&Self::host_key(host, family))
+            .get_fake_ip_by_host_key(&Self::host_key(host, family))
             .await
             .and_then(|ip| ip.parse().ok())
+            .filter(|ip| IpFamily::of(*ip) == family)
     }
 
     async fn pub_by_host(
@@ -46,11 +47,20 @@ impl Store for FileStore {
     }
 
     async fn get_by_ip(&mut self, ip: std::net::IpAddr) -> Option<String> {
-        self.0.get_fake_ip(&ip.to_string()).await
+        let host = self.0.get_fake_host_by_ip(&ip.to_string()).await?;
+        (self.get_by_host(&host, IpFamily::of(ip)).await == Some(ip)).then_some(host)
     }
 
     async fn put_by_ip(&mut self, ip: std::net::IpAddr, host: &str) {
-        self.0.set_ip_to_host(&ip.to_string(), host).await;
+        let family = IpFamily::of(ip);
+        self.0
+            .set_fake_ip_mapping(
+                &ip.to_string(),
+                &Self::host_key(host, family),
+                host,
+                family == IpFamily::V6,
+            )
+            .await;
     }
 
     async fn del_by_host(&mut self, host: &str, family: IpFamily) {
@@ -60,7 +70,7 @@ impl Store for FileStore {
     }
 
     async fn exist(&mut self, ip: std::net::IpAddr) -> bool {
-        self.0.get_fake_ip(&ip.to_string()).await.is_some()
+        self.get_by_ip(ip).await.is_some()
     }
 
     async fn copy_to(&self, #[allow(unused)] store: &mut Box<dyn Store>) {
