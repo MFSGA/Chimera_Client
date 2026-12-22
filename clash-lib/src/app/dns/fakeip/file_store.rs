@@ -4,7 +4,7 @@ use async_trait::async_trait;
 
 use crate::app::profile::ThreadSafeCacheFile;
 
-use super::{IpFamily, Store};
+use super::{AssignmentResult, IpFamily, Store};
 
 pub struct FileStore {
     cache: ThreadSafeCacheFile,
@@ -119,11 +119,25 @@ impl Store for FileStore {
         family: IpFamily,
         lease_duration: Duration,
     ) -> bool {
+        matches!(
+            self.try_assign_with_retry_at(ip, host, family, lease_duration)
+                .await,
+            AssignmentResult::Assigned
+        )
+    }
+
+    async fn try_assign_with_retry_at(
+        &mut self,
+        ip: std::net::IpAddr,
+        host: &str,
+        family: IpFamily,
+        lease_duration: Duration,
+    ) -> AssignmentResult {
         if IpFamily::of(ip) != family {
-            return false;
+            return AssignmentResult::Occupied { retry_at: None };
         }
         self.cache
-            .try_assign_fake_ip(
+            .try_assign_fake_ip_with_retry_at(
                 &ip.to_string(),
                 &Self::host_key(host, family),
                 host,
@@ -132,6 +146,10 @@ impl Store for FileStore {
                 lease_duration,
             )
             .await
+    }
+
+    async fn availability_generation(&mut self) -> Option<u64> {
+        Some(self.cache.fake_ip_availability_generation())
     }
 
     async fn del_by_host(&mut self, host: &str, family: IpFamily) {

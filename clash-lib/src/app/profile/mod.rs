@@ -1,10 +1,11 @@
+use crate::app::dns::fakeip::AssignmentResult;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     net::IpAddr,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -41,6 +42,7 @@ pub struct ThreadSafeCacheFile {
     flush_started: Arc<AtomicBool>,
     fake_ip_persistence_enabled: Arc<AtomicBool>,
     persisted_fake_ip_state_loaded: Arc<AtomicBool>,
+    fake_ip_availability_generation: Arc<AtomicU64>,
     runtime_active: Arc<AtomicBool>,
     path: Arc<String>,
 }
@@ -70,6 +72,7 @@ impl ThreadSafeCacheFile {
             persisted_fake_ip_state_loaded: Arc::new(AtomicBool::new(
                 load_persisted_fake_ips,
             )),
+            fake_ip_availability_generation: Arc::new(AtomicU64::new(0)),
             runtime_active: Arc::new(AtomicBool::new(true)),
             path: Arc::new(path.to_string()),
         };
@@ -89,6 +92,9 @@ impl ThreadSafeCacheFile {
             persisted_fake_ip_state_loaded: self
                 .persisted_fake_ip_state_loaded
                 .clone(),
+            fake_ip_availability_generation: self
+                .fake_ip_availability_generation
+                .clone(),
             runtime_active: Arc::new(AtomicBool::new(false)),
             path: self.path.clone(),
         }
@@ -100,6 +106,10 @@ impl ThreadSafeCacheFile {
         if self.store_selected {
             self.start_background_flush();
         }
+    }
+
+    pub(crate) fn fake_ip_availability_generation(&self) -> u64 {
+        self.fake_ip_availability_generation.load(Ordering::Acquire)
     }
 
     pub(crate) async fn activate_fake_ip_persistence(&self, enabled: bool) {
@@ -199,10 +209,10 @@ impl ThreadSafeCacheFile {
         host: &str,
         ipv6: bool,
     ) {
-        self.store
-            .write()
-            .await
-            .set_fake_ip_mapping(ip, host_key, host, ipv6);
+        let mut store = self.store.write().await;
+        store.set_fake_ip_mapping(ip, host_key, host, ipv6);
+        self.fake_ip_availability_generation
+            .fetch_add(1, Ordering::AcqRel);
     }
 
     #[cfg(test)]
@@ -215,14 +225,10 @@ impl ThreadSafeCacheFile {
         persistent: bool,
     ) {
         let (persist, clear_stale) = self.fake_ip_write_mode(persistent);
-        self.store.write().await.set_fake_ip_mapping_in(
-            ip,
-            host_key,
-            host,
-            ipv6,
-            persist,
-            clear_stale,
-        );
+        let mut store = self.store.write().await;
+        store.set_fake_ip_mapping_in(ip, host_key, host, ipv6, persist, clear_stale);
+        self.fake_ip_availability_generation
+            .fetch_add(1, Ordering::AcqRel);
     }
 
     pub async fn set_host_to_ip(&self, host: &str, ip: &str) {
@@ -276,6 +282,7 @@ impl ThreadSafeCacheFile {
             .map(|ip| ip.to_string())
     }
 
+    #[cfg(test)]
     pub(crate) async fn try_assign_fake_ip(
         &self,
         ip: &str,
@@ -285,8 +292,32 @@ impl ThreadSafeCacheFile {
         persistent: bool,
         lease_duration: Duration,
     ) -> bool {
+        matches!(
+            self.try_assign_fake_ip_with_retry_at(
+                ip,
+                host_key,
+                host,
+                ipv6,
+                persistent,
+                lease_duration,
+            )
+            .await,
+            AssignmentResult::Assigned
+        )
+    }
+
+    pub(crate) async fn try_assign_fake_ip_with_retry_at(
+        &self,
+        ip: &str,
+        host_key: &str,
+        host: &str,
+        ipv6: bool,
+        persistent: bool,
+        lease_duration: Duration,
+    ) -> AssignmentResult {
         let (persist, clear_stale) = self.fake_ip_write_mode(persistent);
-        self.store.write().await.try_assign_fake_ip(
+        let mut store = self.store.write().await;
+        let result = store.try_assign_fake_ip_with_retry_at(
             ip,
             host_key,
             host,
@@ -296,7 +327,12 @@ impl ThreadSafeCacheFile {
                 clear_stale,
             },
             lease_duration,
-        )
+        );
+        if matches!(result, AssignmentResult::Assigned) {
+            self.fake_ip_availability_generation
+                .fetch_add(1, Ordering::AcqRel);
+        }
+        result
     }
 
     pub(crate) async fn get_fake_host_by_ip(
@@ -308,7 +344,10 @@ impl ThreadSafeCacheFile {
     }
 
     pub async fn delete_fake_ip_by_host(&self, host: &str) {
-        self.store.write().await.delete_fake_ip_by_host(host);
+        let mut store = self.store.write().await;
+        store.delete_fake_ip_by_host(host);
+        self.fake_ip_availability_generation
+            .fetch_add(1, Ordering::AcqRel);
     }
 
     pub async fn delete_fake_ip_by_host_family(
@@ -318,12 +357,15 @@ impl ThreadSafeCacheFile {
         persistent: bool,
     ) {
         let active = self.runtime_active.load(Ordering::Acquire);
-        self.store.write().await.delete_fake_ip_by_host_family(
+        let mut store = self.store.write().await;
+        store.delete_fake_ip_by_host_family(
             host,
             ipv6,
             active && persistent && self.fake_ip_persistence_enabled(),
             active,
         );
+        self.fake_ip_availability_generation
+            .fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -677,7 +719,7 @@ impl CacheFile {
         Some(ip)
     }
 
-    fn try_assign_fake_ip(
+    fn try_assign_fake_ip_with_retry_at(
         &mut self,
         ip: &str,
         host_key: &str,
@@ -685,10 +727,10 @@ impl CacheFile {
         ipv6: bool,
         write_mode: FakeIpWriteMode,
         lease_duration: Duration,
-    ) -> bool {
+    ) -> AssignmentResult {
         let parsed_ip = match ip.parse::<IpAddr>() {
             Ok(parsed_ip) if parsed_ip.is_ipv6() == ipv6 => parsed_ip,
-            _ => return false,
+            _ => return AssignmentResult::Occupied { retry_at: None },
         };
         let ip_key = parsed_ip.to_string();
         let (ip_to_host, host_to_ip) = self.fake_ip_maps();
@@ -699,22 +741,28 @@ impl CacheFile {
 
         if current_host.as_deref() == Some(host) && current_ip == Some(parsed_ip) {
             self.renew_fake_ip_lease(&ip_key, lease_duration, write_mode.persistent);
-            return true;
+            return AssignmentResult::Assigned;
         }
 
         let ip_is_referenced =
             current_host.is_some() || current_ip == Some(parsed_ip);
         let now = Instant::now();
         match self.fake_ip_leases.get(&ip_key).copied() {
-            Some(None) => return false,
-            Some(Some(expires_at)) if expires_at > now => return false,
+            Some(None) => {
+                return AssignmentResult::Occupied { retry_at: None };
+            }
+            Some(Some(expires_at)) if expires_at > now => {
+                return AssignmentResult::Occupied {
+                    retry_at: Some(expires_at),
+                };
+            }
             None if ip_is_referenced => {
-                self.renew_fake_ip_lease(
+                let retry_at = self.renew_fake_ip_lease(
                     &ip_key,
                     lease_duration,
                     write_mode.persistent,
                 );
-                return false;
+                return AssignmentResult::Occupied { retry_at };
             }
             _ => {}
         }
@@ -728,7 +776,7 @@ impl CacheFile {
             write_mode.clear_stale,
         );
         self.renew_fake_ip_lease(&ip_key, lease_duration, write_mode.persistent);
-        true
+        AssignmentResult::Assigned
     }
 
     fn renew_fake_ip_lease(
@@ -736,7 +784,7 @@ impl CacheFile {
         ip: &str,
         lease_duration: Duration,
         persistent: bool,
-    ) {
+    ) -> Option<Instant> {
         let now = Instant::now();
         let requested_monotonic_deadline = now.checked_add(lease_duration);
         let monotonic_deadline = match self.fake_ip_leases.get(ip).copied() {
@@ -764,6 +812,7 @@ impl CacheFile {
                 .fake_ip_lease_until_ms
                 .insert(ip.to_owned(), wall_deadline);
         }
+        monotonic_deadline
     }
 
     pub fn delete_fake_ip_by_host(&mut self, host: &str) {

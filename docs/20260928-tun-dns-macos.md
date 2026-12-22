@@ -185,20 +185,22 @@ System DNS 指向一个与 fake-IP 池、TUN 网关子网及 route exclusions �
 - 影响：原来允许的 TUN + Fake-IP + XHTTP split-downlink 域名或 HTTP/1.1 节点域名现在会被拒绝。可暂时使用受控 IP literal secondary endpoint（保留 TLS SNI / 证书校验设置），或者在**未启用上述隐私敏感组合**时保留旧行为。此拒绝不等于端到端 DNS 隔离认证。
 - 实际验证边界：这只是静态/热重载和离线单测的 fail-closed 防线；代理 provider 动态下发的节点和其它仍调用系统 `lookup_host` 的模块（包括 AnyTLS inbound fallback）不一定受此特定校验保护；Network Extension DNS Proxy、浏览器 DoH/DoT、自定义系统 service-scoped resolver、跨网卡 IPv4/IPv6、睡眠/断线/切网及真实抓包仍未完成，不能声称全系统零泄漏。
 
-### macOS 系统级 DNS 受控验收矩阵（尚未执行）
+### macOS 系统级 DNS 受控验收矩阵（部分验证）
 
-> 以下是**授权的独立 macOS 测试机**验收计划，不是本轮运行日志。不得在用户日常网络或与其它代理实例共用的宿主机自动执行网络设置或特权抓包。
+> 以下矩阵仍有未完成项。不得在用户日常网络或与其它代理实例共用的宿主机自动执行网络设置或特权抓包。
 
 | 场景 | 必须核实的事实 | 当前可用证据 / 缺口 |
 | --- | --- | --- |
-| 系统 resolver 正常请求 | `scutil --dns` 中活动 service-scoped resolver 的顺序、接口与 DNS 服务器；向专用测试域名 A/AAAA/TXT 发请求，证明是否进入 Chimera DNS listener 或 utun | 目前只有 listener/TUN 内部单测；service-scoped ownership 无证据 |
+| 系统 resolver 正常请求 | `scutil --dns` 中活动 service-scoped resolver 的顺序、接口与 DNS 服务器；向专用测试域名 A/AAAA/TXT 发请求，证明是否进入 Chimera DNS listener 或 utun | 受控 apply/restore 中，合成 `chimera-dns` key 未进入 resolver 列表；未发 DNS 请求或抓包，实际 service-scoped ownership/查询路径仍未验证 |
 | UDP/TCP 53 与 IPv4/IPv6 | 在物理 NIC 和 utun 同时抓包，只比较专用 canary QNAME 的出现位置；包括 UDP 截断转 TCP、TCP 多问题拒绝和 IPv6 | 目前无受权 NIC 抓包；不应将局部 TUN 劫持称为物理 NIC 禁止出站 |
-| XHTTP H2 split / H1 reconnect | 有意配置域名 secondary endpoint，TUN+Fake-IP 加载应在启动前拒绝；IP literal 保留行为。模拟动态 Provider / 非 TUN 时单独检查 | 配置校验与离线测试覆盖静态/热重载；Provider 仍有缺口 |
+| XHTTP H2 split / H1 reconnect | 有意配置域名 secondary endpoint，TUN+Fake-IP 加载应在启动前拒绝；IP literal 保留行为。模拟动态 Provider / 非 TUN 时单独检查 | 静态配置、热重载和 Proxy Provider 更新均有校验与离线回归；真实 DNS、NIC/utun 包路径仍未验证 |
 | 网络切换 / Wi-Fi → 其它物理 NIC / 睡眠恢复 | 触发系统 DNS resolver 变化、上游断线、DNS 超时并记录是否重新建立受控 ownership；验证失败时没有退回 service DNS | 现有 network epoch/重置只验证内部 DNS 连接，不是 OS 级 ownership |
 | TUN 关闭 / DNS Proxy Extension 丢失授权 | 用专用 canary QNAME 验证系统入口是否依旧受控；如果严格防泄漏能力不可用，受保护请求必须拒绝，不可静默调用系统 resolver | 没有安装/启用 DNS Proxy Extension，也没有可证明的 fail-closed OS 接管事务 |
 | 真实及受限出站 | 区分业务明确允许的 DIRECT、代理节点 bootstrap、显式 `fake-ip-filter` 和非受保护流量；只断言指定 canary 的未授权明文泄漏 | 需要维护者明确保护域集合及合法例外，不能泛称物理 NIC 不能有任何 DNS |
 
 - 执行策略：先取得测试机所有者的明确许可，记录活动服务的原始配置以便回滚；用测试专用、不包含真实订阅或用户域名的 canary；通过系统**只读**检查与有权限的专用抓包并行关联，记录不含私有 QNAME 的摘要。没有 DNS Proxy Extension 或等效受管控制面时，验证结论只能是“覆盖不完整”，不能写“零泄漏”。
+- **2026-12-19 受控 apply/restore**：按测试机所有者授权，在专用 Mac `apple` 上确认测试 key 原先不存在、TCP/UDP 53 无监听；启动只绑定 `127.0.0.1:53` 的临时 UDP/TCP listener，将 `State:/Network/Service/chimera-dns/DNS` 的 `ServerAddresses` 临时设为 `127.0.0.1`。应用后 `scutil --dns` 仍是 8 个 resolver / 4 个 nameserver，且没有 loopback nameserver 条目，说明这个合成 service key 在本次主机状态下没有进入 resolver 列表。未发 DNS 请求或 canary。删除 key 并停止 listener 后，key 确认为不存在、53 端口监听数为 0，`scutil --dns` 快照哈希与测试前一致。自动脚本在最后的 `lsof` 空结果检查处因 `lsof` 的无匹配退出码返回 1；随后独立只读复核确认系统状态已完整恢复。没有调用 `networksetup`、改动持久 DNS、路由或 TUN。
+- **结论边界**：本测试只证明临时写入的合成 key 未出现在当时的 `scutil --dns` resolver 列表；没有实际查询、客户端控制器执行或物理 NIC/utun 抓包，不能判定真实 DNS 包的去向，也不能宣称无泄漏。严格 fail-closed 约束继续保留，Network Extension DNS Proxy 迁移仍未获授权。
 - 本地验收（macOS arm64，`--no-default-features --features tun,ring --locked`）：`cargo test -p clash-lib --lib -j 6` 843 passed / 0 failed / 11 ignored；`cargo test -p clash-lib --test dns_config_tests -j 6` 30 passed / 0 failed；`cargo clippy -p clash-lib --all-targets -j 6 -- -D warnings`、`cargo check -p clash-rs --no-default-features --features standard,aws-lc-rs --locked`、`cargo fmt --all -- --check`、`git diff --check` 通过。无 TUN 组合编译通过，但过滤特定 TUN 测试实际运行 0 项，不计作行为验收。离线测试先证实旧实现错误接受需系统 DNS 的 XHTTP secondary hostname，再验证配置转换、`extra.download-settings` 优先级、内部热重载的拒绝和 IP-literal/普通主节点的保留。
 
 ## 2026-11-06 AnyTLS 入站 fallback 系统 DNS 隔离（L2 待审）
