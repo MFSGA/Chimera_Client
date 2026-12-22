@@ -104,6 +104,52 @@ impl RuleExpression {
                 .map(|matched| !matched),
         }
     }
+
+    fn evaluate_for_route_with_process(
+        &self,
+        session: &mut Session,
+        allow_ip_resolution: bool,
+        find_process: &mut dyn FnMut(&mut Session),
+    ) -> Option<bool> {
+        match self {
+            Self::Rule(rule) => rule.evaluate_for_route_with_process(
+                session,
+                allow_ip_resolution,
+                find_process,
+            ),
+            Self::And(expressions) => {
+                for expression in expressions {
+                    if !expression.evaluate_for_route_with_process(
+                        session,
+                        allow_ip_resolution,
+                        find_process,
+                    )? {
+                        return Some(false);
+                    }
+                }
+                Some(true)
+            }
+            Self::Or(expressions) => {
+                for expression in expressions {
+                    if expression.evaluate_for_route_with_process(
+                        session,
+                        allow_ip_resolution,
+                        find_process,
+                    )? {
+                        return Some(true);
+                    }
+                }
+                Some(false)
+            }
+            Self::Not(expression) => expression
+                .evaluate_for_route_with_process(
+                    session,
+                    allow_ip_resolution,
+                    find_process,
+                )
+                .map(|matched| !matched),
+        }
+    }
 }
 
 pub struct CompositeRule {
@@ -304,6 +350,19 @@ impl RuleMatcher for CompositeRule {
         self.expression
             .evaluate_for_route(session, allow_ip_resolution)
     }
+
+    fn evaluate_for_route_with_process(
+        &self,
+        session: &mut Session,
+        allow_ip_resolution: bool,
+        find_process: &mut dyn FnMut(&mut Session),
+    ) -> Option<bool> {
+        self.expression.evaluate_for_route_with_process(
+            session,
+            allow_ip_resolution,
+            find_process,
+        )
+    }
 }
 
 #[cfg(test)]
@@ -425,6 +484,38 @@ mod tests {
             Some("C:\\Games\\Steam\\steam.exe".to_string());
         let path = rule("AND", "((PROCESS-PATH,Games\\Steam),(NETWORK,TCP))");
         assert!(path.apply(&process_session));
+    }
+
+    #[test]
+    fn composite_process_lookup_respects_short_circuiting() {
+        let process = rule("OR", "((DOMAIN,example.com),(PROCESS-NAME,browser))");
+        let mut session = session("example.com", 443, Network::Tcp);
+        let lookups = std::sync::atomic::AtomicUsize::new(0);
+        let mut find_process = |_sess: &mut Session| {
+            lookups.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        };
+
+        assert_eq!(
+            process.evaluate_for_route_with_process(
+                &mut session,
+                false,
+                &mut find_process,
+            ),
+            Some(true)
+        );
+        assert_eq!(lookups.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        let process_first =
+            rule("OR", "((PROCESS-NAME,browser),(DOMAIN,example.com))");
+        assert_eq!(
+            process_first.evaluate_for_route_with_process(
+                &mut session,
+                false,
+                &mut find_process,
+            ),
+            Some(true)
+        );
+        assert_eq!(lookups.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[test]

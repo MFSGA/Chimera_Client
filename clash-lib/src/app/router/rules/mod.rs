@@ -57,6 +57,18 @@ pub trait RuleMatcher: Send + Sync + Unpin + Display {
         }
     }
 
+    /// Evaluate this rule while allowing process rules to request attribution
+    /// only when the matcher is reached. Matchers that do not use process
+    /// metadata keep the normal routing behavior.
+    fn evaluate_for_route_with_process(
+        &self,
+        sess: &mut Session,
+        allow_ip_resolution: bool,
+        _find_process: &mut dyn FnMut(&mut Session),
+    ) -> Option<bool> {
+        self.evaluate_for_route(sess, allow_ip_resolution)
+    }
+
     /// Explicit egress-interface constraint carried by the selected rule.
     fn interface(&self) -> Option<&str> {
         None

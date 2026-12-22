@@ -73,6 +73,19 @@ impl RuleMatcher for InterfaceRule {
         self.inner.evaluate_for_route(sess, allow_ip_resolution)
     }
 
+    fn evaluate_for_route_with_process(
+        &self,
+        sess: &mut Session,
+        allow_ip_resolution: bool,
+        find_process: &mut dyn FnMut(&mut Session),
+    ) -> Option<bool> {
+        self.inner.evaluate_for_route_with_process(
+            sess,
+            allow_ip_resolution,
+            find_process,
+        )
+    }
+
     fn interface(&self) -> Option<&str> {
         Some(&self.interface)
     }
@@ -329,6 +342,16 @@ impl Router {
         sess: &mut Session,
     ) -> (&str, Option<&Box<dyn RuleMatcher>>) {
         self.execution.match_route(sess).await
+    }
+
+    pub(crate) async fn match_route_with_process(
+        &self,
+        sess: &mut Session,
+        find_process: &mut (dyn FnMut(&mut Session) + Send),
+    ) -> (&str, Option<&Box<dyn RuleMatcher>>) {
+        self.execution
+            .match_route_with_process(sess, find_process)
+            .await
     }
 
     #[allow(clippy::too_many_arguments)]

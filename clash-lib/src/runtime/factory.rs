@@ -515,11 +515,12 @@ pub(super) async fn create_components_with_cache_store(
     let statistics_manager = StatisticsManager::new();
 
     debug!("initializing dispatcher");
-    let dispatcher = Arc::new(Dispatcher::new(
+    let dispatcher = Arc::new(Dispatcher::new_with_process_mode(
         outbound_manager.clone(),
         router.clone(),
         dns_resolver.clone(),
         config.general.mode,
+        config.general.find_process_mode,
         statistics_manager.clone(),
         tcp_buffer_size,
         proxy_resolve_local,

@@ -50,11 +50,24 @@ impl RuleExecution {
         &self,
         sess: &mut Session,
     ) -> (&str, Option<&Box<dyn RuleMatcher>>) {
+        let mut no_process_lookup = |_sess: &mut Session| {};
+        self.match_route_with_process(sess, &mut no_process_lookup)
+            .await
+    }
+
+    pub(super) async fn match_route_with_process(
+        &self,
+        sess: &mut Session,
+        find_process: &mut (dyn FnMut(&mut Session) + Send),
+    ) -> (&str, Option<&Box<dyn RuleMatcher>>) {
         let mut ip_resolution_attempted = sess.resolved_ip.is_some();
 
         for rule in &self.rules {
-            let mut matched =
-                rule.evaluate_for_route(sess, !ip_resolution_attempted);
+            let mut matched = rule.evaluate_for_route_with_process(
+                sess,
+                !ip_resolution_attempted,
+                find_process,
+            );
             if matched.is_none() {
                 if sess.destination.is_domain() && !ip_resolution_attempted {
                     ip_resolution_attempted = true;
@@ -66,7 +79,8 @@ impl RuleExecution {
                         sess.resolved_ip = Some(ip);
                     }
                 }
-                matched = rule.evaluate_for_route(sess, false);
+                matched =
+                    rule.evaluate_for_route_with_process(sess, false, find_process);
             }
 
             if let Some(ip) = sess.resolved_ip.or(sess.destination.ip()) {
@@ -176,12 +190,54 @@ mod tests {
                 },
             },
             router::rules::{
-                composite::CompositeRule, ipcidr::IpCidr, ruleset::RuleSet,
+                composite::CompositeRule, domain::Domain, ipcidr::IpCidr,
+                process::ProcessRule, ruleset::RuleSet,
             },
         },
         session::{Network, SocksAddr},
     };
     use std::sync::Arc;
+
+    #[tokio::test]
+    async fn earlier_matching_rule_skips_process_lookup() {
+        let mut resolver = MockClashResolver::new();
+        resolver
+            .expect_fake_ip_enabled()
+            .times(1)
+            .return_const(false);
+        let execution = RuleExecution::new(
+            vec![
+                Box::new(Domain {
+                    domain: "example.com".to_string(),
+                    target: "DIRECT".to_string(),
+                }),
+                Box::new(ProcessRule {
+                    value: "browser".to_string(),
+                    target: "PROXY".to_string(),
+                    name_only: true,
+                }),
+            ],
+            Arc::new(resolver),
+            None,
+            None,
+        );
+        let mut session = Session {
+            destination: SocksAddr::Domain("example.com".to_string(), 443),
+            ..Default::default()
+        };
+        let lookups = std::sync::atomic::AtomicUsize::new(0);
+        let mut find_process = |_sess: &mut Session| {
+            lookups.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        };
+
+        let (target, matched_rule) = execution
+            .match_route_with_process(&mut session, &mut find_process)
+            .await;
+
+        assert_eq!(target, "DIRECT");
+        assert_eq!(matched_rule.unwrap().type_name(), "Domain");
+        assert_eq!(lookups.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
 
     #[tokio::test]
     async fn composite_match_resolves_only_when_ip_child_is_reached() {

@@ -105,8 +105,35 @@ impl RuleContent {
                 }
             }
             Self::Classical(rules) => {
-                for rule in rules {
+                for rule in rules.iter() {
                     match rule.evaluate_for_route(sess, allow_ip_resolution) {
+                        Some(true) => return Some(true),
+                        Some(false) => {}
+                        None => return None,
+                    }
+                }
+                Some(false)
+            }
+        }
+    }
+
+    fn evaluate_for_session_with_process(
+        &self,
+        sess: &mut Session,
+        allow_ip_resolution: bool,
+        find_process: &mut dyn FnMut(&mut Session),
+    ) -> Option<bool> {
+        match self {
+            Self::Domain(_) | Self::Ipcidr(_) => {
+                self.evaluate_for_session(sess, allow_ip_resolution)
+            }
+            Self::Classical(rules) => {
+                for rule in rules {
+                    match rule.evaluate_for_route_with_process(
+                        sess,
+                        allow_ip_resolution,
+                        find_process,
+                    ) {
                         Some(true) => return Some(true),
                         Some(false) => {}
                         None => return None,
@@ -138,6 +165,15 @@ async fn publish_content(
 #[async_trait]
 pub trait RuleProvider: Provider {
     fn search(&self, sess: &Session) -> bool;
+
+    fn evaluate_for_session_with_process(
+        &self,
+        sess: &mut Session,
+        allow_ip_resolution: bool,
+        _find_process: &mut dyn FnMut(&mut Session),
+    ) -> Option<bool> {
+        self.evaluate_for_session(sess, allow_ip_resolution)
+    }
 
     fn should_resolve_ip(&self) -> bool {
         self.behavior() != RuleSetBehavior::Domain
@@ -436,6 +472,20 @@ impl RuleProvider for RuleProviderImpl {
         content.evaluate_for_session(sess, allow_ip_resolution)
     }
 
+    fn evaluate_for_session_with_process(
+        &self,
+        sess: &mut Session,
+        allow_ip_resolution: bool,
+        find_process: &mut dyn FnMut(&mut Session),
+    ) -> Option<bool> {
+        let content = self.routing_snapshot.load();
+        content.evaluate_for_session_with_process(
+            sess,
+            allow_ip_resolution,
+            find_process,
+        )
+    }
+
     fn should_resolve_ip(&self) -> bool {
         match &**self.routing_snapshot.load() {
             RuleContent::Domain(_) => false,
@@ -454,7 +504,7 @@ impl RuleProvider for RuleProviderImpl {
             RuleContent::Domain(_) => false,
             RuleContent::Ipcidr(_) => true,
             RuleContent::Classical(rules) => {
-                for rule in rules {
+                for rule in rules.iter() {
                     if rule.should_resolve_ip_for_session(sess) {
                         return true;
                     }
@@ -772,6 +822,91 @@ mod tests {
             destination: SocksAddr::Domain("app.private.example".to_owned(), 443),
             ..Default::default()
         }));
+    }
+
+    #[tokio::test]
+    async fn process_lookup_tracks_classical_rule_refreshes_and_short_circuits() {
+        let provider = RuleProviderImpl::new(
+            "classical".to_owned(),
+            RuleSetBehavior::Classical,
+            RuleSetFormat::Text,
+            None,
+            None,
+            None,
+            None,
+            Some(vec![
+                "DOMAIN,example.com".to_owned(),
+                "PROCESS-NAME,browser".to_owned(),
+            ]),
+        );
+        provider.initialize().await.unwrap();
+
+        let mut session = Session {
+            destination: SocksAddr::Domain("example.com".to_owned(), 443),
+            ..Default::default()
+        };
+        let lookups = std::sync::atomic::AtomicUsize::new(0);
+        let mut find_process = |sess: &mut Session| {
+            lookups.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            sess.process_name = Some("browser".to_owned());
+        };
+        assert_eq!(
+            provider.evaluate_for_session_with_process(
+                &mut session,
+                false,
+                &mut find_process,
+            ),
+            Some(true)
+        );
+        assert_eq!(lookups.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        let process_rules = super::make_rules(
+            RuleSetBehavior::Classical,
+            vec!["PROCESS-NAME,browser".to_owned()],
+            None,
+            None,
+        )
+        .unwrap();
+        super::publish_content(
+            provider.inner.as_ref(),
+            provider.routing_snapshot.as_ref(),
+            process_rules,
+        )
+        .await;
+        session.process_name = None;
+        assert_eq!(
+            provider.evaluate_for_session_with_process(
+                &mut session,
+                false,
+                &mut find_process,
+            ),
+            Some(true)
+        );
+        assert_eq!(lookups.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let domain_rules = super::make_rules(
+            RuleSetBehavior::Classical,
+            vec!["DOMAIN,example.com".to_owned()],
+            None,
+            None,
+        )
+        .unwrap();
+        super::publish_content(
+            provider.inner.as_ref(),
+            provider.routing_snapshot.as_ref(),
+            domain_rules,
+        )
+        .await;
+        session.process_name = None;
+        assert_eq!(
+            provider.evaluate_for_session_with_process(
+                &mut session,
+                false,
+                &mut find_process,
+            ),
+            Some(true)
+        );
+        assert_eq!(lookups.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

@@ -236,6 +236,9 @@ pub struct Config {
     /// Either `rule`, `global` or `direct`
     #[serde(default)]
     pub mode: RunMode,
+    /// Process attribution policy. `strict` avoids process lookups unless a
+    /// configured route rule needs process information.
+    pub find_process_mode: FindProcessMode,
 }
 
 impl TryFrom<PathBuf> for Config {
@@ -1129,6 +1132,19 @@ pub enum RunMode {
     Direct,
 }
 
+/// Controls when the router resolves a flow's originating process.
+#[derive(Serialize, Deserialize, Default, Copy, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum FindProcessMode {
+    /// Resolve processes only when route rules (including RuleSets) need them.
+    #[default]
+    Strict,
+    /// Resolve process metadata for every flow.
+    Always,
+    /// Disable process attribution.
+    Off,
+}
+
 impl Display for RunMode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -1141,9 +1157,25 @@ impl Display for RunMode {
 
 #[cfg(test)]
 mod tests {
-    use super::Config;
+    use super::{Config, FindProcessMode};
     #[cfg(feature = "wireguard")]
     use crate::config::internal::proxy::OutboundProxyProtocol;
+
+    #[test]
+    fn find_process_mode_defaults_to_strict_and_accepts_supported_values() {
+        let default: Config = "mode: rule".parse().unwrap();
+        assert_eq!(default.find_process_mode, FindProcessMode::Strict);
+
+        for (value, expected) in [
+            ("strict", FindProcessMode::Strict),
+            ("always", FindProcessMode::Always),
+            ("off", FindProcessMode::Off),
+        ] {
+            let config: Config =
+                format!("find-process-mode: {value}\n").parse().unwrap();
+            assert_eq!(config.find_process_mode, expected);
+        }
+    }
 
     #[test]
     fn dns_listener_typo_must_not_silently_disable_listener() {

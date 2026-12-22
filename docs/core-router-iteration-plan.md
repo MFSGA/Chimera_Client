@@ -299,3 +299,26 @@ meow 对照要点：meow `RuleSet` 暴露 `should_resolve_ip()`，Classical set 
 - 在 `bsy` 的 Linux `6.12.93` 上用同一基线/候选二进制复测 0 与 512 socket：主机 1 CPU、100 个 `/proc` PID、`RLIMIT_NOFILE=1024`，测试时约 643 MB 可用内存且 load average 接近 0。候选 connected UDP 为 **36.5 / 43.1 µs**，基线为 **4,649 / 7,488 µs**；候选 TCP 为 **29.1 / 28.4 µs**，基线为 **4,907 / 7,722 µs**。候选 unconnected UDP 均命中；基线仍为 0 命中。两端二进制共享临时 glibc 运行库，未安装系统包；socket 均限于 loopback。`ame99` 因根盘仅约 77 MB 可用且使用率 100% 未执行。
 - 结果定位出剩余成本：候选的 UDP 歧义检测仍需要 `NLM_F_DUMP`；Linux UDP diag 的 dump 路径会遍历 UDP table 后过滤并返回匹配项。非 dump 请求被定义为查询单个 socket，内核 `udp_diag_dump_one` 用 tuple lookup 并只返回一个对象；直接改用它可能掩盖共享 tuple 的另一个进程，违背当前 fail-closed 保证。[Linux `udp_diag.c`](https://github.com/torvalds/linux/blob/master/net/ipv4/udp_diag.c) · [`sock_diag(7)`](https://manpages.ubuntu.com/manpages/noble/man7/sock_diag.7.html)。后续应先证明存在可靠的歧义检测/失效通知，再评估减少逐包 dump；不能仅凭单 socket 微基准切换查询方式。
 - 本轮没有测 TUN/NIC 端到端吞吐、CPU/RSS 或真实并发数据流。远端 `git fetch` 失败、`ame99` 空间不足以及 bsy 的文件句柄上限均已记录；没有调整这些主机配置。
+
+## 14. 2026-12-20：按需进程归因与 TUN UDP 对照
+
+- 本轮在隔离候选 worktree `codex/sock2proc-linux-udp-20261219` 实施，起点 `d0953076ff28e8f1ba7e80f1082fc6141d9af778`，同步基线仍是本地 `origin/master` `d0ac1d910fda74c94ad6e817e5e625fbbb709de2`；包含第 11–13 节已记录的 Linux `sock2proc` 修复与缓存。参考 gitlink 仍以第 11 节记录为准，本轮没有修改参考仓库。
+- 新增 `find-process-mode: strict | always | off`，省略时为 `strict`，对应 Mihomo 配置中的进程匹配模式；固定参考 `ref-mihomo` `100ff73a` 的 `tunnel/tunnel.go` 将 lookup callback 延迟到 `PROCESS` matcher，`AND` / `OR` 按实际短路路径决定是否触发。[Mihomo general configuration](https://wiki.metacubex.one/en/config/general/)。Chimera 同样只在实际执行到 `PROCESS-NAME` / `PROCESS-PATH`（包括 Classical RuleSet 内的 matcher）时查找；先前规则命中会跳过查询。`always` 在路由选择前为每条流量补充进程元数据，已有 `process_name` 时复用；`off` 不查找。默认 `strict` 会使不含 PROCESS 命中的连接不再自动填充流量中的 `process_name`；需要旧的全流量元数据时显式使用 `always`。使用 `off` 时缺少进程名的流量不会命中 PROCESS 规则。
+- Process lookup callback 沿顶层规则、复合表达式和 RuleSet 的实际评估路径传递；RuleSet 每次从当前 ArcSwap 快照读规则，因此刷新后新的 PROCESS matcher 会触发查找，移除后不会触发。TUN TCP 进程归因移到 Dispatcher，与普通 TCP 共用模式判断；`Dispatcher::new` 保留原有公开签名，运行时通过内部构造入口传入配置。
+- 增加 TUN ignored 测试的可选 UDP 对照开关：`CHIMERA_TUN_UDP_BENCH_ONLY=1`、`CHIMERA_TUN_FIND_PROCESS_MODE=strict|always|off`、`CHIMERA_TUN_UDP_BENCH_PACKETS=N`。benchmark-only 不运行完整 HTTP/reset 场景；每个 64-byte UDP 包发出后等候并校验本地 echo，再发下一个。Linux benchmark-only 示例在隔离 network namespace 中运行：
+
+  ```sh
+  sudo unshare --net --fork sh -euxc '
+    ip link set lo up
+    CHIMERA_TUN_UDP_BENCH_ONLY=1 CHIMERA_TUN_FIND_PROCESS_MODE=strict \
+      cargo test -p clash-lib --features tun --test tun_fake_ip_real_tests \
+      -- --ignored --exact tun_fake_ip_answers_without_upstream_and_routes_direct_and_proxy \
+      --test-threads=1 --show-output
+  '
+  ```
+
+  该测试会安装 fake-IP 路由，不能在宿主 network namespace 中直接运行。benchmark-only 只需启用 namespace 内的 loopback；完整 fake-IP / direct-proxy / reset 场景还需在同一 namespace 内创建 `dummy0` 并设默认路由（`ip link add dummy0 type dummy`、`ip link set dummy0 up`、`ip route add default dev dummy0`）。本轮实际测试均在隔离 namespace 中执行，没有触碰宿主机路由。
+- 在 `bsy`（Linux `6.12.93`，1 个逻辑 CPU）以同一 Release 测试二进制、同一 fake-IP TUN + loopback UDP echo 路径交错运行 strict/always/off，各 5 轮、每轮 512 个包，所有单包 echo 及 payload 校验通过。strict 中位数 **118.8 µs / 8,415 往返包每秒**；always **201.0 µs / 4,976 往返包每秒**；off **119.8 µs / 8,349 往返包每秒**。同一负载下 always 的单包往返时延比 strict 高约 69%，strict 中位时延低约 41%。这是单流、单包往返的 loopback TUN 指标，不是多流饱和吞吐、NIC、WAN 或服务端容量结论。另一次 32 包突发对照里 strict 回显完整，always 在 5 秒等待窗口中未收齐回显；这是单次队列压力观察，尚未隔离根因，不能据此给出批量丢包率。
+- 完整 ignored TUN fake-IP / direct-proxy / API network-reset 测试在 namespace 中使用稳定 dummy 默认路由，最新 Release 二进制 **1/1 通过**。测试现在等待 `/runtime` 报告非零 `networkVersion` 和 `lastObservedAtMs` 后才发出业务流量；否则首个 Direct DNS 查询可能与启动中的首次网络采样竞争并 fail-closed。这个等待只稳定测试前置条件，没有验证或修复真实运行时首样本前的可用性窗口。仅有 loopback 时，稳定样本不可建立；benchmark-only loopback 测试不需要 network snapshot。dummy 路由场景不适合本地 UDP echo 性能对照，因为 Direct 出站按所选接口发包，不能用 loopback echo 模拟该出口。
+- 验证：懒查实现的 `process_lookup` 定向单测 **3 passed**；router 单测 **42 passed**；RuleProvider provider 单测 **10 passed**；`direct_udp_integration_tests` **4 passed**；`connection_chain_tests` **10 passed**；TUN ignored 测试 Release 编译成功，隔离 benchmark strict/always/off **15/15 通过**，完整隔离 TUN 集成 **1 passed**；`cargo check -p clash-lib --no-default-features --features tun,ring --locked` 与 `cargo fmt --all -- --check` 通过。默认 Clippy 命令 `cargo clippy -p clash-lib --all-targets --locked -- -D warnings` 通过；显式启用未依赖 Dashboard 的受支持 feature 组合后，`cargo clippy -p clash-lib --all-targets --no-default-features --features zero_copy,tls,extended-health-check,transport-bench-api,splice-diagnostics,aws-lc-rs,ring,dns-doh3-aws-lc-rs,dns-doh3-ring,ws,anytls,shadowsocks,wireguard,trojan,hysteria,xhttp-h3,tun,tproxy,redir,http_port,mixed_port,tracing,port,reality,vless-encryption --locked -- -D warnings` 通过。全 feature Clippy 因隔离 worktree 没有 `clash-dashboard/dist` 未能运行；不能声称 Dashboard feature 已验证。`git diff --check` 通过；输出保留既有 vendor manifest 与 unused-dependency 警告。
+- 尚未验证多流批量吞吐、CPU/RSS 的稳定基线、其它 Linux 内核、物理 NIC/WAN、macOS/Windows。性能收益适用于 strict 且没有实际执行到 PROCESS 规则的流量；进入 PROCESS matcher 后仍按规则需要做进程归因。启动首次网络观察前，首个需要严格 DNS 出站的真实流量仍存在可用性验证缺口。集成前应由独立 L2 Reviewer 审查最终 SHA；本轮没有推送、合并或发布。

@@ -26,7 +26,7 @@ use crate::{
     },
     common::io::ShutdownMode,
     config::{
-        def::RunMode,
+        def::{FindProcessMode, RunMode},
         internal::proxy::{PROXY_DIRECT, PROXY_GLOBAL},
     },
     proxy::{
@@ -313,6 +313,7 @@ pub struct Dispatcher {
     proxy_resolve_local: bool,
     mode: Arc<RwLock<RuntimeModeState>>,
     configured_mode: RunMode,
+    find_process_mode: FindProcessMode,
     router: ThreadSafeRouter,
     network_generation: Arc<AtomicU64>,
     traffic_reporter: OnceLock<crate::app::runtime_state::TrafficReporter>,
@@ -363,6 +364,29 @@ impl Dispatcher {
         tcp_buffer_size: Option<usize>,
         proxy_resolve_local: bool,
     ) -> Self {
+        Self::new_with_process_mode(
+            outbound_manager,
+            router,
+            resolver,
+            mode,
+            FindProcessMode::Strict,
+            statistics_manager,
+            tcp_buffer_size,
+            proxy_resolve_local,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_with_process_mode(
+        outbound_manager: ThreadSafeOutboundManager,
+        router: ThreadSafeRouter,
+        resolver: ThreadSafeDNSResolver,
+        mode: RunMode,
+        find_process_mode: FindProcessMode,
+        statistics_manager: Arc<StatisticsManager>,
+        tcp_buffer_size: Option<usize>,
+        proxy_resolve_local: bool,
+    ) -> Self {
         Self {
             outbound_manager,
             resolver,
@@ -374,6 +398,7 @@ impl Dispatcher {
                 override_mode: None,
             })),
             configured_mode: mode,
+            find_process_mode,
             router,
             network_generation: Arc::new(AtomicU64::new(0)),
             traffic_reporter: OnceLock::new(),
@@ -730,6 +755,7 @@ impl Dispatcher {
         mut lhs: Box<dyn ClientStream>,
     ) {
         let inbound_destination = sess.destination.clone();
+        let process_destination = process_lookup_destination(&inbound_destination);
         if !self.resolver.ipv6()
             && sess.destination.ip().is_some_and(|ip| {
                 SocketAddr::new(ip, 0).to_canonical().ip().is_ipv6()
@@ -771,18 +797,34 @@ impl Dispatcher {
         };
 
         sess.destination = dest.clone();
-        if sess.process_name.is_none() {
-            sess.process_name = find_process_name(
-                sess.source,
-                dest.clone().try_into_socket_addr(),
-                sess.network,
-            );
-        }
-
         let mode = self.mode.read().await.effective;
+        let find_process_mode = self.find_process_mode;
+        let mut process_lookup_attempted = false;
+        let mut find_process = |sess: &mut Session| {
+            if process_lookup_attempted {
+                return;
+            }
+            process_lookup_attempted = true;
+            if sess.process_name.is_none()
+                && find_process_mode != FindProcessMode::Off
+            {
+                sess.process_name = find_process_name(
+                    sess.source,
+                    process_destination,
+                    sess.network,
+                );
+            }
+        };
+        if find_process_mode == FindProcessMode::Always {
+            find_process(&mut sess);
+        }
         let (outbound_name, rule) = match mode {
             RunMode::Global => (PROXY_GLOBAL, None),
-            RunMode::Rule => self.router.match_route(&mut sess).await,
+            RunMode::Rule => {
+                self.router
+                    .match_route_with_process(&mut sess, &mut find_process)
+                    .await
+            }
             RunMode::Direct => (PROXY_DIRECT, None),
         };
 
@@ -1400,6 +1442,7 @@ impl Dispatcher {
         let router = self.router.clone();
         let outbound_manager = self.outbound_manager.clone();
         let resolver = self.resolver.clone();
+        let find_process_mode = self.find_process_mode;
         let mode = self.mode.clone();
         let manager = self.manager.clone();
         let proxy_resolve_local = self.proxy_resolve_local;
@@ -1509,17 +1552,35 @@ impl Dispatcher {
                 sess.source = packet.src_addr.clone().must_into_socket_addr();
                 sess.destination = dest.clone();
                 sess.inbound_user = packet.inbound_user.clone();
-                sess.process_name = find_process_name(
-                    sess.source,
-                    orig_dest.clone().try_into_socket_addr(),
-                    sess.network,
-                );
-
                 let mode = mode.read().await.effective;
+                let process_destination = orig_dest.clone().try_into_socket_addr();
+                let mut process_lookup_attempted = false;
+                let mut find_process = |sess: &mut Session| {
+                    if process_lookup_attempted {
+                        return;
+                    }
+                    process_lookup_attempted = true;
+                    if sess.process_name.is_none()
+                        && find_process_mode != FindProcessMode::Off
+                    {
+                        sess.process_name = find_process_name(
+                            sess.source,
+                            process_destination,
+                            sess.network,
+                        );
+                    }
+                };
+                if find_process_mode == FindProcessMode::Always {
+                    find_process(&mut sess);
+                }
 
                 let (outbound_name, rule) = match mode {
                     RunMode::Global => (PROXY_GLOBAL, None),
-                    RunMode::Rule => router.match_route(&mut sess).await,
+                    RunMode::Rule => {
+                        router
+                            .match_route_with_process(&mut sess, &mut find_process)
+                            .await
+                    }
                     RunMode::Direct => (PROXY_DIRECT, None),
                 };
 
@@ -2623,6 +2684,10 @@ fn direct_udp_health_destination(destination: &SocksAddr) -> Option<SocksAddr> {
     matches!(destination, SocksAddr::Ip(_)).then(|| destination.clone())
 }
 
+fn process_lookup_destination(destination: &SocksAddr) -> Option<SocketAddr> {
+    destination.clone().try_into_socket_addr()
+}
+
 // helper function to resolve the destination address
 // if the destination is an IP address, check if it's a fake IP
 // or look for cached IP
@@ -3124,10 +3189,10 @@ mod tests {
         UdpFlowDecisionKey, capture_udp_health_proof, classify_flow_end_reason,
         classify_path_planning_failure, confirmed_udp_path,
         direct_udp_health_destination, dispatch_failure_record,
-        preferred_udp_path_address, queue_udp_packet_retry, reverse_lookup,
-        select_outbound_for_flow, should_track_global_selector,
-        try_queue_outbound_packet, udp_health_path, udp_path_cache_versions,
-        udp_path_selection_is_current,
+        preferred_udp_path_address, process_lookup_destination,
+        queue_udp_packet_retry, reverse_lookup, select_outbound_for_flow,
+        should_track_global_selector, try_queue_outbound_packet, udp_health_path,
+        udp_path_cache_versions, udp_path_selection_is_current,
     };
     use crate::{
         app::{
@@ -4864,6 +4929,7 @@ mod tests {
     async fn reverse_lookup_restores_domain_for_fake_ip() {
         let fake_ip: IpAddr = "198.18.0.11".parse().unwrap();
         let destination = SocksAddr::from_str("198.18.0.11:8443").unwrap();
+        let process_destination = process_lookup_destination(&destination);
 
         let mut resolver = MockClashResolver::new();
         resolver.expect_fake_ip_enabled().return_const(true);
@@ -4884,6 +4950,7 @@ mod tests {
             resolved,
             Some(SocksAddr::Domain("mapped.example.test".to_owned(), 8443))
         );
+        assert_eq!(process_destination, Some(SocketAddr::new(fake_ip, 8443)));
     }
 }
 
