@@ -1,13 +1,8 @@
 use tokio::io::AsyncWriteExt;
 
 #[inline]
-#[allow(clippy::uninit_vec)]
-pub fn allocate_vec<T>(len: usize) -> Vec<T> {
-    let mut ret = Vec::with_capacity(len);
-    unsafe {
-        ret.set_len(len);
-    }
-    ret
+pub fn allocate_vec(len: usize) -> Vec<u8> {
+    vec![0; len]
 }
 
 // a cancellable alternative to AsyncWriteExt::write_all
@@ -23,4 +18,15 @@ pub async fn write_all<T: AsyncWriteExt + Unpin>(
         i += n;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_buffers_are_initialized() {
+        assert!(allocate_vec(0).is_empty());
+        assert_eq!(allocate_vec(16), [0; 16]);
+    }
 }
