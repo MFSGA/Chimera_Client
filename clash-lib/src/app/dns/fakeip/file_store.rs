@@ -1,3 +1,5 @@
+use std::{net::IpAddr, time::Duration};
+
 use async_trait::async_trait;
 
 use crate::app::profile::ThreadSafeCacheFile;
@@ -35,6 +37,24 @@ impl Store for FileStore {
             .filter(|ip| IpFamily::of(*ip) == family)
     }
 
+    async fn get_by_host_and_renew_lease(
+        &mut self,
+        host: &str,
+        family: IpFamily,
+        lease_duration: Duration,
+    ) -> Option<IpAddr> {
+        self.0
+            .get_fake_ip_by_host_and_renew_lease(
+                &Self::host_key(host, family),
+                host,
+                family == IpFamily::V6,
+                lease_duration,
+            )
+            .await
+            .and_then(|ip| ip.parse().ok())
+    }
+
+    #[cfg(test)]
     async fn pub_by_host(
         &mut self,
         host: &str,
@@ -51,6 +71,7 @@ impl Store for FileStore {
         (self.get_by_host(&host, IpFamily::of(ip)).await == Some(ip)).then_some(host)
     }
 
+    #[cfg(test)]
     async fn put_by_ip(&mut self, ip: std::net::IpAddr, host: &str) {
         let family = IpFamily::of(ip);
         self.0
@@ -61,6 +82,27 @@ impl Store for FileStore {
                 family == IpFamily::V6,
             )
             .await;
+    }
+
+    async fn try_assign(
+        &mut self,
+        ip: std::net::IpAddr,
+        host: &str,
+        family: IpFamily,
+        lease_duration: Duration,
+    ) -> bool {
+        if IpFamily::of(ip) != family {
+            return false;
+        }
+        self.0
+            .try_assign_fake_ip(
+                &ip.to_string(),
+                &Self::host_key(host, family),
+                host,
+                family == IpFamily::V6,
+                lease_duration,
+            )
+            .await
     }
 
     async fn del_by_host(&mut self, host: &str, family: IpFamily) {

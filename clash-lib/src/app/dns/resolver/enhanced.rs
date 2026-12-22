@@ -965,6 +965,7 @@ impl EnhancedResolver {
                         },
                     })?
                     .with_reserved_ips(cfg.tun_reserved_ips.clone())?
+                    .with_fake_ip_ttl(cfg.fake_ip_ttl)
                     .with_filter_mode(cfg.fake_ip_filter_mode),
                 ))),
                 DNSMode::RedirHost => {
@@ -1932,6 +1933,15 @@ mod tests {
             None
         }
 
+        async fn get_by_host_and_renew_lease(
+            &mut self,
+            _host: &str,
+            _family: crate::app::dns::fakeip::IpFamily,
+            _lease_duration: std::time::Duration,
+        ) -> Option<std::net::IpAddr> {
+            None
+        }
+
         async fn pub_by_host(
             &mut self,
             _host: &str,
@@ -1946,6 +1956,16 @@ mod tests {
         }
 
         async fn put_by_ip(&mut self, _ip: std::net::IpAddr, _host: &str) {}
+
+        async fn try_assign(
+            &mut self,
+            _ip: std::net::IpAddr,
+            _host: &str,
+            _family: crate::app::dns::fakeip::IpFamily,
+            _lease_duration: std::time::Duration,
+        ) -> bool {
+            true
+        }
 
         async fn del_by_host(
             &mut self,
@@ -2214,7 +2234,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fake_ipv4_single_address_pool_recycles_without_panicking() {
+    async fn fake_ipv4_single_address_pool_fails_closed_while_ttl_is_active() {
         let mut resolver = EnhancedResolver::from_clients(vec![], false);
         resolver.fake_dns = Some(Arc::new(RwLock::new(
             crate::app::dns::fakeip::FakeDns::new(crate::app::dns::fakeip::Opts {
@@ -2222,20 +2242,19 @@ mod tests {
                 skipped_hostnames: None,
                 store: Box::new(crate::app::dns::fakeip::InMemStore::new(2)),
             })
-            .unwrap(),
+            .unwrap()
+            .with_reuse_after(std::time::Duration::from_millis(50)),
         )));
+        let first: Ipv4Addr = "198.18.0.2".parse().unwrap();
         assert_eq!(
             resolver.resolve_v4("first.example", true).await.unwrap(),
-            Some("198.18.0.2".parse().unwrap()),
+            Some(first),
         );
+        assert!(resolver.resolve_v4("second.example", true).await.is_err());
         assert_eq!(
-            resolver.resolve_v4("second.example", true).await.unwrap(),
-            Some("198.18.0.2".parse().unwrap()),
-        );
-        assert_eq!(
-            resolver.resolve_v4("first.example", true).await.unwrap(),
-            Some("198.18.0.2".parse().unwrap()),
-            "a one-address pool must remain usable after recycling",
+            resolver.reverse_lookup(first.into()).await.as_deref(),
+            Some("first.example"),
+            "a live DNS answer must keep its original reverse mapping",
         );
     }
 

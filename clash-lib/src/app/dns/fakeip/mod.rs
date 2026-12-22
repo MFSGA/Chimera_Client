@@ -1,4 +1,4 @@
-use std::{collections::HashSet, net, sync::Arc};
+use std::{collections::HashSet, net, sync::Arc, time::Duration};
 
 use crate::{Error, common::trie, config::def::FakeIpFilterMode};
 
@@ -41,9 +41,24 @@ pub trait Store: Sync + Send {
         host: &str,
         family: IpFamily,
     ) -> Option<net::IpAddr>;
+    async fn get_by_host_and_renew_lease(
+        &mut self,
+        host: &str,
+        family: IpFamily,
+        lease_duration: Duration,
+    ) -> Option<net::IpAddr>;
+    #[cfg(test)]
     async fn pub_by_host(&mut self, host: &str, family: IpFamily, ip: net::IpAddr);
     async fn get_by_ip(&mut self, ip: net::IpAddr) -> Option<String>;
+    #[cfg(test)]
     async fn put_by_ip(&mut self, ip: net::IpAddr, host: &str);
+    async fn try_assign(
+        &mut self,
+        ip: net::IpAddr,
+        host: &str,
+        family: IpFamily,
+        lease_duration: Duration,
+    ) -> bool;
     async fn del_by_host(&mut self, host: &str, family: IpFamily);
     async fn exist(&mut self, ip: net::IpAddr) -> bool;
     async fn copy_to(&self, store: &mut Box<dyn Store>);
@@ -58,6 +73,7 @@ pub struct FakeDns {
     cursor: u32,
     pool_full: bool,
     reserved_ips: Vec<net::IpAddr>,
+    lease_duration: Duration,
     skipped_hostnames: Option<trie::StringTrie<bool>>,
     filter_mode: FakeIpFilterMode,
     ipnet: ipnet::IpNet,
@@ -185,6 +201,7 @@ impl FakeDns {
             cursor: 0,
             pool_full: false,
             reserved_ips: Vec::new(),
+            lease_duration: Duration::from_secs(2),
             skipped_hostnames: opt.skipped_hostnames,
             filter_mode: FakeIpFilterMode::Blacklist,
             ipnet: opt.ipnet,
@@ -224,23 +241,44 @@ impl FakeDns {
         Ok(self)
     }
 
+    pub fn with_fake_ip_ttl(mut self, ttl_secs: u32) -> Self {
+        self.lease_duration = Duration::from_secs(u64::from(ttl_secs.max(1)))
+            .saturating_add(Duration::from_secs(1));
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_reuse_after(mut self, duration: Duration) -> Self {
+        self.lease_duration = duration;
+        self
+    }
+
     pub async fn lookup(&mut self, host: &str) -> Result<net::IpAddr, Error> {
         // DNS names are case-insensitive. Use one stable key even when a
         // resolver sends different casing on separate queries.
         let host = host.to_ascii_lowercase();
-        if let Some(ip) = self.lookup_existing(&host).await {
-            info!(
-                host = %host,
-                fake_ip = %ip,
-                range = %self.ipnet,
-                reused = true,
-                "fake-ip mapping reused"
-            );
-            return Ok(ip);
+        let family = self.family();
+        if let Some(ip) = self
+            .store
+            .get_by_host_and_renew_lease(&host, family, self.lease_duration)
+            .await
+        {
+            if !self.is_allocatable(ip) {
+                self.store.del_by_host(&host, family).await;
+                self.pool_full = false;
+            } else {
+                info!(
+                    host = %host,
+                    fake_ip = %ip,
+                    range = %self.ipnet,
+                    reused = true,
+                    "fake-ip mapping reused"
+                );
+                return Ok(ip);
+            }
         }
 
         let ip = self.get(&host).await?;
-        self.store.pub_by_host(&host, IpFamily::of(ip), ip).await;
         info!(
             host = %host,
             fake_ip = %ip,
@@ -371,8 +409,12 @@ impl FakeDns {
         if !self.pool_full {
             for _ in 0..capacity {
                 let ip = self.next_ip(capacity);
-                if self.is_allocatable(ip) && !self.store.exist(ip).await {
-                    self.store.put_by_ip(ip, host).await;
+                if self.is_allocatable(ip)
+                    && self
+                        .store
+                        .try_assign(ip, host, self.family(), self.lease_duration)
+                        .await
+                {
                     self.pool_full = false;
                     return Ok(ip);
                 }
@@ -385,8 +427,11 @@ impl FakeDns {
             if !self.is_allocatable(ip) {
                 continue;
             }
-            if self.store.get_by_ip(ip).await.is_some() {
-                self.store.put_by_ip(ip, host).await;
+            if self
+                .store
+                .try_assign(ip, host, self.family(), self.lease_duration)
+                .await
+            {
                 return Ok(ip);
             }
         }
@@ -422,7 +467,7 @@ impl FakeDns {
 
 #[cfg(test)]
 mod tests {
-    use std::{net, sync::Arc};
+    use std::{net, sync::Arc, time::Duration};
 
     use crate::{
         app::dns::fakeip::{FileStore, mem_store::InMemStore},
@@ -460,6 +505,21 @@ mod tests {
         assert!(pool.exist(net::IpAddr::from([192, 168, 0, 3])).await);
         assert!(!pool.exist(net::IpAddr::from([192, 168, 0, 4])).await);
         assert!(!pool.exist("::1".parse().unwrap()).await);
+    }
+
+    #[test]
+    fn fake_ip_ttl_adds_a_reuse_safety_margin() {
+        let opts = || Opts {
+            ipnet: "198.18.0.0/30".parse().unwrap(),
+            skipped_hostnames: None,
+            store: Box::new(InMemStore::new(1)),
+        };
+
+        let configured = FakeDns::new(opts()).unwrap().with_fake_ip_ttl(29);
+        assert_eq!(configured.lease_duration, Duration::from_secs(30));
+
+        let minimum = FakeDns::new(opts()).unwrap().with_fake_ip_ttl(0);
+        assert_eq!(minimum.lease_duration, Duration::from_secs(2));
     }
 
     #[tokio::test]
@@ -687,7 +747,8 @@ mod tests {
             skipped_hostnames: None,
             store,
         })
-        .unwrap();
+        .unwrap()
+        .with_reuse_after(Duration::from_millis(30));
 
         let foo = pool.lookup("foo.com").await.unwrap();
         let bar = pool.lookup("bar.com").await.unwrap();
@@ -696,6 +757,8 @@ mod tests {
             pool.lookup(&format!("{}.com", i)).await.unwrap();
         }
 
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
         let baz = pool.lookup("baz.com").await.unwrap();
 
         assert_eq!(baz, foo);
@@ -703,9 +766,128 @@ mod tests {
         assert_eq!(pool.reverse_lookup(foo).await.as_deref(), Some("baz.com"));
         assert_eq!(pool.lookup("bar.com").await.unwrap(), bar);
 
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
         let qux = pool.lookup("qux.com").await.unwrap();
         assert_eq!(qux, bar);
         assert_eq!(pool.lookup_existing("bar.com").await, None);
+    }
+
+    #[tokio::test]
+    async fn single_address_pool_fails_closed_until_fake_ip_ttl_expires() {
+        let mut pool = FakeDns::new(Opts {
+            ipnet: "198.18.0.0/30".parse().unwrap(),
+            skipped_hostnames: None,
+            store: Box::new(InMemStore::new(1)),
+        })
+        .unwrap()
+        .with_reuse_after(Duration::from_millis(40));
+
+        let ip = pool.lookup("first.example").await.unwrap();
+        assert!(pool.lookup("second.example").await.is_err());
+        assert_eq!(
+            pool.reverse_lookup(ip).await.as_deref(),
+            Some("first.example"),
+            "an active answer must keep its original reverse mapping"
+        );
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(pool.lookup("second.example").await.unwrap(), ip);
+        assert_eq!(pool.lookup_existing("first.example").await, None);
+        assert_eq!(
+            pool.reverse_lookup(ip).await.as_deref(),
+            Some("second.example")
+        );
+    }
+
+    #[tokio::test]
+    async fn repeated_fake_ip_answer_renews_the_reuse_lease() {
+        let mut pool = FakeDns::new(Opts {
+            ipnet: "198.18.0.0/30".parse().unwrap(),
+            skipped_hostnames: None,
+            store: Box::new(InMemStore::new(1)),
+        })
+        .unwrap()
+        .with_reuse_after(Duration::from_millis(70));
+
+        let ip = pool.lookup("first.example").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(45)).await;
+        assert_eq!(pool.lookup("first.example").await.unwrap(), ip);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(pool.lookup("second.example").await.is_err());
+
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(pool.lookup("second.example").await.unwrap(), ip);
+    }
+
+    #[tokio::test]
+    async fn file_store_lease_survives_resolver_recreation() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("cache.yaml");
+        let cache = crate::app::profile::ThreadSafeCacheFile::new(
+            path.to_str().unwrap(),
+            false,
+        );
+        let mut first = FakeDns::new(Opts {
+            ipnet: "198.18.0.0/30".parse().unwrap(),
+            skipped_hostnames: None,
+            store: Box::new(FileStore::new(cache.clone())),
+        })
+        .unwrap()
+        .with_reuse_after(Duration::from_millis(50));
+        let ip = first.lookup("first.example").await.unwrap();
+        drop(first);
+
+        let mut reloaded = FakeDns::new(Opts {
+            ipnet: "198.18.0.0/30".parse().unwrap(),
+            skipped_hostnames: None,
+            store: Box::new(FileStore::new(cache)),
+        })
+        .unwrap()
+        .with_reuse_after(Duration::from_millis(50));
+        assert!(reloaded.lookup("second.example").await.is_err());
+        assert_eq!(
+            reloaded.reverse_lookup(ip).await.as_deref(),
+            Some("first.example")
+        );
+
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(reloaded.lookup("second.example").await.unwrap(), ip);
+    }
+
+    #[tokio::test]
+    async fn persisted_mapping_without_runtime_lease_gets_a_ttl_grace_period() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("cache.yaml");
+        std::fs::write(
+            &path,
+            "ip_to_host:\n  198.18.0.2: first.example\nhost_to_ip:\n  first.example: 198.18.0.2\n",
+        )
+        .unwrap();
+        let cache = crate::app::profile::ThreadSafeCacheFile::new(
+            path.to_str().unwrap(),
+            false,
+        );
+        let mut pool = FakeDns::new(Opts {
+            ipnet: "198.18.0.0/30".parse().unwrap(),
+            skipped_hostnames: None,
+            store: Box::new(FileStore::new(cache)),
+        })
+        .unwrap()
+        .with_reuse_after(Duration::from_millis(40));
+
+        assert!(pool.lookup("second.example").await.is_err());
+        assert_eq!(
+            pool.reverse_lookup("198.18.0.2".parse().unwrap())
+                .await
+                .as_deref(),
+            Some("first.example")
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            pool.lookup("second.example").await.unwrap(),
+            "198.18.0.2".parse::<net::IpAddr>().unwrap()
+        );
     }
 
     #[tokio::test]

@@ -1,5 +1,10 @@
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    net::IpAddr,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tracing::{error, trace, warn};
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -10,6 +15,8 @@ struct Db {
     ip_to_host: HashMap<String, String>,
     #[serde(default)]
     host_to_ip: HashMap<String, String>,
+    #[serde(default)]
+    fake_ip_lease_until_ms: HashMap<String, u64>,
     // todo: implement smart stats persistence in the future
     // #[serde(default)]
     // smart_stats: HashMap<String, crate::proxy::group::smart::state::SmartStateData>,
@@ -112,6 +119,42 @@ impl ThreadSafeCacheFile {
         self.0.read().await.db.host_to_ip.get(host_key).cloned()
     }
 
+    pub(crate) async fn get_fake_ip_by_host_and_renew_lease(
+        &self,
+        host_key: &str,
+        host: &str,
+        ipv6: bool,
+        lease_duration: Duration,
+    ) -> Option<String> {
+        self.0
+            .write()
+            .await
+            .get_fake_ip_by_host_and_renew_lease(
+                host_key,
+                host,
+                ipv6,
+                lease_duration,
+            )
+            .map(|ip| ip.to_string())
+    }
+
+    pub(crate) async fn try_assign_fake_ip(
+        &self,
+        ip: &str,
+        host_key: &str,
+        host: &str,
+        ipv6: bool,
+        lease_duration: Duration,
+    ) -> bool {
+        self.0.write().await.try_assign_fake_ip(
+            ip,
+            host_key,
+            host,
+            ipv6,
+            lease_duration,
+        )
+    }
+
     pub(crate) async fn get_fake_host_by_ip(&self, ip: &str) -> Option<String> {
         self.0.read().await.db.ip_to_host.get(ip).cloned()
     }
@@ -130,6 +173,9 @@ impl ThreadSafeCacheFile {
 
 struct CacheFile {
     db: Db,
+    // Monotonic in-process deadlines mirror the serialized wall-clock leases.
+    // Legacy mappings without a lease receive one full TTL of quarantine.
+    fake_ip_leases: HashMap<String, Option<Instant>>,
 
     store_selected: bool,
 }
@@ -148,6 +194,7 @@ impl CacheFile {
                         selected: HashMap::new(),
                         ip_to_host: HashMap::new(),
                         host_to_ip: HashMap::new(),
+                        fake_ip_lease_until_ms: HashMap::new(),
                         // smart_stats: HashMap::new(),
                         smart_policy_priority: HashMap::new(),
                     }
@@ -159,13 +206,32 @@ impl CacheFile {
                     selected: HashMap::new(),
                     ip_to_host: HashMap::new(),
                     host_to_ip: HashMap::new(),
+                    fake_ip_lease_until_ms: HashMap::new(),
                     // smart_stats: HashMap::new(),
                     smart_policy_priority: HashMap::new(),
                 }
             }
         };
 
-        Self { db, store_selected }
+        let wall_now = wall_clock_millis();
+        let monotonic_now = Instant::now();
+        let fake_ip_leases = db
+            .fake_ip_lease_until_ms
+            .iter()
+            .map(|(ip, expires_at_ms)| {
+                let remaining_ms = expires_at_ms.saturating_sub(wall_now);
+                (
+                    ip.clone(),
+                    monotonic_now.checked_add(Duration::from_millis(remaining_ms)),
+                )
+            })
+            .collect();
+
+        Self {
+            db,
+            fake_ip_leases,
+            store_selected,
+        }
     }
 
     pub fn store_selected(&self) -> bool {
@@ -237,6 +303,78 @@ impl CacheFile {
             .cloned()
     }
 
+    fn get_fake_ip_by_host_and_renew_lease(
+        &mut self,
+        host_key: &str,
+        host: &str,
+        ipv6: bool,
+        lease_duration: Duration,
+    ) -> Option<IpAddr> {
+        let ip = self.db.host_to_ip.get(host_key)?.parse::<IpAddr>().ok()?;
+        if ip.is_ipv6() != ipv6
+            || self.db.ip_to_host.get(&ip.to_string()).map(String::as_str)
+                != Some(host)
+        {
+            return None;
+        }
+        self.renew_fake_ip_lease(&ip.to_string(), lease_duration);
+        Some(ip)
+    }
+
+    fn try_assign_fake_ip(
+        &mut self,
+        ip: &str,
+        host_key: &str,
+        host: &str,
+        ipv6: bool,
+        lease_duration: Duration,
+    ) -> bool {
+        let parsed_ip = match ip.parse::<IpAddr>() {
+            Ok(parsed_ip) if parsed_ip.is_ipv6() == ipv6 => parsed_ip,
+            _ => return false,
+        };
+        let ip_key = parsed_ip.to_string();
+        let current_host = self.db.ip_to_host.get(&ip_key).map(String::as_str);
+        let current_ip = self
+            .db
+            .host_to_ip
+            .get(host_key)
+            .and_then(|value| value.parse::<IpAddr>().ok());
+
+        if current_host == Some(host) && current_ip == Some(parsed_ip) {
+            self.renew_fake_ip_lease(&ip_key, lease_duration);
+            return true;
+        }
+
+        let ip_is_referenced =
+            current_host.is_some() || current_ip == Some(parsed_ip);
+        let now = Instant::now();
+        match self.fake_ip_leases.get(&ip_key).copied() {
+            Some(None) => return false,
+            Some(Some(expires_at)) if expires_at > now => return false,
+            None if ip_is_referenced => {
+                self.renew_fake_ip_lease(&ip_key, lease_duration);
+                return false;
+            }
+            _ => {}
+        }
+
+        self.set_fake_ip_mapping(&ip_key, host_key, host, ipv6);
+        self.renew_fake_ip_lease(&ip_key, lease_duration);
+        true
+    }
+
+    fn renew_fake_ip_lease(&mut self, ip: &str, lease_duration: Duration) {
+        let monotonic_deadline = Instant::now().checked_add(lease_duration);
+        let lease_ms = u64::try_from(lease_duration.as_millis()).unwrap_or(u64::MAX);
+        let wall_deadline = wall_clock_millis().saturating_add(lease_ms);
+        self.fake_ip_leases
+            .insert(ip.to_owned(), monotonic_deadline);
+        self.db
+            .fake_ip_lease_until_ms
+            .insert(ip.to_owned(), wall_deadline);
+    }
+
     pub fn delete_fake_ip_by_host(&mut self, host: &str) {
         self.db.host_to_ip.remove(host);
         self.db
@@ -262,6 +400,13 @@ impl CacheFile {
     }
 }
 
+fn wall_clock_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -281,6 +426,57 @@ mod tests {
         assert!(
             weak.upgrade().is_none(),
             "background cache flush task must not pin obsolete runtime state"
+        );
+    }
+
+    #[tokio::test]
+    async fn fake_ip_lease_deadline_survives_cache_reload() {
+        let temp = tempfile::tempdir().expect("failed to create temp dir");
+        let original_path = temp.path().join("original-cache.yaml");
+        let restored_path = temp.path().join("restored-cache.yaml");
+        let original = ThreadSafeCacheFile::new(
+            original_path.to_str().expect("cache path must be utf-8"),
+            false,
+        );
+        let ip = "198.18.0.2";
+        assert!(
+            original
+                .try_assign_fake_ip(
+                    ip,
+                    "first.example",
+                    "first.example",
+                    false,
+                    Duration::from_secs(30),
+                )
+                .await
+        );
+
+        let serialized = {
+            let cache = original.0.read().await;
+            serde_yaml::to_string(&cache.db).expect("cache should serialize")
+        };
+        std::fs::write(&restored_path, serialized)
+            .expect("persisted cache fixture should be writable");
+        let restored = ThreadSafeCacheFile::new(
+            restored_path.to_str().expect("cache path must be utf-8"),
+            false,
+        );
+
+        assert!(
+            !restored
+                .try_assign_fake_ip(
+                    ip,
+                    "second.example",
+                    "second.example",
+                    false,
+                    Duration::from_secs(30),
+                )
+                .await,
+            "restart must preserve an unexpired fake-IP lease"
+        );
+        assert_eq!(
+            restored.get_fake_host_by_ip(ip).await.as_deref(),
+            Some("first.example")
         );
     }
 }
