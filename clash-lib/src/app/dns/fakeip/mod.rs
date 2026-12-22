@@ -1,4 +1,4 @@
-use std::{net, sync::Arc};
+use std::{collections::HashSet, net, sync::Arc};
 
 use crate::{Error, common::trie, config::def::FakeIpFilterMode};
 
@@ -56,6 +56,8 @@ pub struct FakeDns {
     #[allow(dead_code)]
     gateway: u32,
     cursor: u32,
+    pool_full: bool,
+    reserved_ips: Vec<net::IpAddr>,
     skipped_hostnames: Option<trie::StringTrie<bool>>,
     filter_mode: FakeIpFilterMode,
     ipnet: ipnet::IpNet,
@@ -181,11 +183,45 @@ impl FakeDns {
             range,
             gateway,
             cursor: 0,
+            pool_full: false,
+            reserved_ips: Vec::new(),
             skipped_hostnames: opt.skipped_hostnames,
             filter_mode: FakeIpFilterMode::Blacklist,
             ipnet: opt.ipnet,
             store: opt.store,
         })
+    }
+
+    pub(crate) fn validate_reserved_ips(
+        ipnet: ipnet::IpNet,
+        expected_family: IpFamily,
+        reserved_ips: &[net::IpAddr],
+    ) -> Result<(), Error> {
+        let (range, _) = Self::validated_range(&ipnet, expected_family)?;
+        let capacity = match range {
+            PoolRange::V4 { capacity, .. } | PoolRange::V6 { capacity, .. } => {
+                capacity
+            }
+        };
+        let reserved = reserved_ips.iter().copied().collect::<HashSet<_>>();
+        if !(0..capacity).any(|offset| {
+            let ip = Self::ip_at(range, offset);
+            Self::in_range(range, ip) && !reserved.contains(&ip)
+        }) {
+            return Err(Error::InvalidConfig(format!(
+                "fake-ip range {ipnet} has no allocatable addresses after TUN reservations"
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn with_reserved_ips(
+        mut self,
+        reserved_ips: Vec<net::IpAddr>,
+    ) -> Result<Self, Error> {
+        Self::validate_reserved_ips(self.ipnet, self.family(), &reserved_ips)?;
+        self.reserved_ips = reserved_ips;
+        Ok(self)
     }
 
     pub async fn lookup(&mut self, host: &str) -> Result<net::IpAddr, Error> {
@@ -225,6 +261,7 @@ impl FakeDns {
             return Some(ip);
         }
         self.store.del_by_host(&host, family).await;
+        self.pool_full = false;
         None
     }
 
@@ -276,7 +313,11 @@ impl FakeDns {
     }
 
     fn is_allocatable(&self, ip: net::IpAddr) -> bool {
-        match (self.range, ip) {
+        !self.reserved_ips.contains(&ip) && Self::in_range(self.range, ip)
+    }
+
+    fn in_range(range: PoolRange, ip: net::IpAddr) -> bool {
+        match (range, ip) {
             (PoolRange::V4 { first, capacity }, net::IpAddr::V4(ip)) => {
                 if ip.is_broadcast() || ip.is_multicast() {
                     return false;
@@ -327,26 +368,51 @@ impl FakeDns {
                 capacity
             }
         };
+        if !self.pool_full {
+            for _ in 0..capacity {
+                let ip = self.next_ip(capacity);
+                if self.is_allocatable(ip) && !self.store.exist(ip).await {
+                    self.store.put_by_ip(ip, host).await;
+                    self.pool_full = false;
+                    return Ok(ip);
+                }
+            }
+            self.pool_full = true;
+        }
+
         for _ in 0..capacity {
-            let ip = match self.range {
-                PoolRange::V4 { first, .. } => {
-                    net::IpAddr::V4(net::Ipv4Addr::from(first + self.cursor))
-                }
-                PoolRange::V6 { first, .. } => {
-                    net::IpAddr::V6(net::Ipv6Addr::from(first + self.cursor as u128))
-                }
-            };
-            self.cursor = (self.cursor + 1) % capacity;
-            if self.is_allocatable(ip) && !self.store.exist(ip).await {
+            let ip = self.next_ip(capacity);
+            if !self.is_allocatable(ip) {
+                continue;
+            }
+            if self.store.get_by_ip(ip).await.is_some() {
                 self.store.put_by_ip(ip, host).await;
                 return Ok(ip);
             }
         }
 
+        self.pool_full = false;
         Err(Error::DNSError(format!(
-            "fake-ip pool exhausted for range {}",
+            "fake-ip pool has no reusable addresses for range {}",
             self.ipnet
         )))
+    }
+
+    fn next_ip(&mut self, capacity: u32) -> net::IpAddr {
+        let ip = Self::ip_at(self.range, self.cursor);
+        self.cursor = (self.cursor + 1) % capacity;
+        ip
+    }
+
+    fn ip_at(range: PoolRange, cursor: u32) -> net::IpAddr {
+        match range {
+            PoolRange::V4 { first, .. } => {
+                net::IpAddr::V4(net::Ipv4Addr::from(first + cursor))
+            }
+            PoolRange::V6 { first, .. } => {
+                net::IpAddr::V6(net::Ipv6Addr::from(first + cursor as u128))
+            }
+        }
     }
 
     fn ip_to_uint(ip: &net::Ipv4Addr) -> u32 {
@@ -363,7 +429,7 @@ mod tests {
         common::trie,
     };
 
-    use super::{FakeDns, Opts};
+    use super::{FakeDns, IpFamily, Opts, Store};
 
     #[tokio::test]
     async fn test_inmem_basic() {
@@ -457,6 +523,29 @@ mod tests {
             pool.lookup("example.com").await.unwrap(),
             "192.168.0.2".parse::<net::IpAddr>().unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn reserved_tun_addresses_are_never_allocated_as_fake_ips() {
+        let mut pool = FakeDns::new(Opts {
+            ipnet: "192.168.0.0/29".parse().unwrap(),
+            skipped_hostnames: None,
+            store: Box::new(InMemStore::new(10)),
+        })
+        .unwrap()
+        .with_reserved_ips(
+            ["192.168.0.2", "192.168.0.3"]
+                .map(|ip| ip.parse::<net::IpAddr>().unwrap())
+                .to_vec(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            pool.lookup("example.com").await.unwrap(),
+            "192.168.0.4".parse::<net::IpAddr>().unwrap()
+        );
+        assert!(!pool.is_fake_ip("192.168.0.2".parse().unwrap()).await);
+        assert!(!pool.is_fake_ip("192.168.0.3".parse().unwrap()).await);
     }
 
     #[test]
@@ -589,7 +678,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn exhausted_pool_keeps_existing_host_mappings_stable() {
+    async fn full_pool_recycles_the_oldest_mapping_and_keeps_newer_mappings() {
         let store = Box::new(InMemStore::new(2));
 
         let ipnet = "192.168.0.0/29".parse::<ipnet::IpNet>().unwrap();
@@ -607,9 +696,118 @@ mod tests {
             pool.lookup(&format!("{}.com", i)).await.unwrap();
         }
 
-        assert!(pool.lookup("baz.com").await.is_err());
-        assert_eq!(pool.lookup("foo.com").await.unwrap(), foo);
+        let baz = pool.lookup("baz.com").await.unwrap();
+
+        assert_eq!(baz, foo);
+        assert_eq!(pool.lookup_existing("foo.com").await, None);
+        assert_eq!(pool.reverse_lookup(foo).await.as_deref(), Some("baz.com"));
         assert_eq!(pool.lookup("bar.com").await.unwrap(), bar);
+
+        let qux = pool.lookup("qux.com").await.unwrap();
+        assert_eq!(qux, bar);
+        assert_eq!(pool.lookup_existing("bar.com").await, None);
+    }
+
+    #[tokio::test]
+    async fn file_store_reassignment_removes_stale_host_to_ip_entry() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("cache.yaml");
+        let cache = crate::app::profile::ThreadSafeCacheFile::new(
+            path.to_str().unwrap(),
+            false,
+        );
+        let ip: net::IpAddr = "198.18.0.2".parse().unwrap();
+        let mut store = FileStore::new(cache.clone());
+
+        store.put_by_ip(ip, "old.example").await;
+        store.pub_by_host("old.example", IpFamily::V4, ip).await;
+        store.put_by_ip(ip, "new.example").await;
+        store.pub_by_host("new.example", IpFamily::V4, ip).await;
+
+        assert_eq!(cache.get_fake_ip("old.example").await, None);
+        assert_eq!(
+            cache.get_fake_ip(&ip.to_string()).await.as_deref(),
+            Some("new.example")
+        );
+    }
+
+    #[tokio::test]
+    async fn file_store_host_reassignment_removes_old_ip_to_host_entry() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("cache.yaml");
+        let cache = crate::app::profile::ThreadSafeCacheFile::new(
+            path.to_str().unwrap(),
+            false,
+        );
+        let old_ip: net::IpAddr = "198.18.0.2".parse().unwrap();
+        let new_ip: net::IpAddr = "198.18.0.3".parse().unwrap();
+        let mut store = FileStore::new(cache.clone());
+
+        store.put_by_ip(old_ip, "example.com").await;
+        store.pub_by_host("example.com", IpFamily::V4, old_ip).await;
+        store.put_by_ip(new_ip, "example.com").await;
+        store.pub_by_host("example.com", IpFamily::V4, new_ip).await;
+
+        assert_eq!(cache.get_fake_ip(&old_ip.to_string()).await, None);
+        assert_eq!(
+            cache.get_fake_ip(&new_ip.to_string()).await.as_deref(),
+            Some("example.com")
+        );
+        assert_eq!(
+            cache.get_fake_ip("example.com").await.as_deref(),
+            Some("198.18.0.3")
+        );
+    }
+
+    #[tokio::test]
+    async fn file_store_reverse_lookup_rejects_one_sided_persisted_mapping() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("cache.yaml");
+        let cache = crate::app::profile::ThreadSafeCacheFile::new(
+            path.to_str().unwrap(),
+            false,
+        );
+        let ip: net::IpAddr = "198.18.0.2".parse().unwrap();
+        cache.set_ip_to_host(&ip.to_string(), "stale.example").await;
+        let mut pool = FakeDns::new(Opts {
+            ipnet: "198.18.0.0/16".parse().unwrap(),
+            skipped_hostnames: None,
+            store: Box::new(FileStore::new(cache)),
+        })
+        .unwrap();
+
+        assert_eq!(pool.reverse_lookup(ip).await, None);
+    }
+
+    #[tokio::test]
+    async fn file_store_reverse_lookup_handles_numeric_hostname_key_collisions() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("cache.yaml");
+        let cache = crate::app::profile::ThreadSafeCacheFile::new(
+            path.to_str().unwrap(),
+            false,
+        );
+        let numeric_host_ip: net::IpAddr = "198.18.0.2".parse().unwrap();
+        let colliding_cache_key: net::IpAddr = "198.18.0.3".parse().unwrap();
+        let mut store = FileStore::new(cache);
+
+        store.put_by_ip(numeric_host_ip, "198.18.0.3").await;
+        store
+            .pub_by_host("198.18.0.3", IpFamily::V4, numeric_host_ip)
+            .await;
+        store.put_by_ip(colliding_cache_key, "other.example").await;
+        store
+            .pub_by_host("other.example", IpFamily::V4, colliding_cache_key)
+            .await;
+
+        assert_eq!(
+            store.get_by_host("198.18.0.3", IpFamily::V4).await,
+            Some(numeric_host_ip)
+        );
+        assert_eq!(
+            store.get_by_ip(numeric_host_ip).await.as_deref(),
+            Some("198.18.0.3")
+        );
     }
 
     #[test]

@@ -1421,6 +1421,7 @@ impl EnhancedResolver {
                             Box::new(InMemStore::new(1000))
                         },
                     })?
+                    .with_reserved_ips(cfg.tun_reserved_ips.clone())?
                     .with_filter_mode(cfg.fake_ip_filter_mode),
                 ))),
                 DNSMode::RedirHost => {
@@ -3905,7 +3906,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fake_ipv4_pool_exhaustion_returns_error_without_panicking() {
+    async fn fake_ipv4_single_address_pool_recycles_without_panicking() {
         let mut resolver = EnhancedResolver::from_clients(vec![], false);
         resolver.fake_dns = Some(Arc::new(RwLock::new(
             crate::app::dns::fakeip::FakeDns::new(crate::app::dns::fakeip::Opts {
@@ -3919,15 +3920,14 @@ mod tests {
             resolver.resolve_v4("first.example", true).await.unwrap(),
             Some("198.18.0.2".parse().unwrap()),
         );
-        let error = resolver
-            .resolve_v4("second.example", true)
-            .await
-            .expect_err("a full pool must return a recoverable DNS error");
-        assert!(error.to_string().contains("pool exhausted"), "{error}");
+        assert_eq!(
+            resolver.resolve_v4("second.example", true).await.unwrap(),
+            Some("198.18.0.2".parse().unwrap()),
+        );
         assert_eq!(
             resolver.resolve_v4("first.example", true).await.unwrap(),
             Some("198.18.0.2".parse().unwrap()),
-            "existing mappings must remain stable",
+            "a one-address pool must remain usable after recycling",
         );
     }
 

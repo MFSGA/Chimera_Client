@@ -84,12 +84,36 @@ impl ThreadSafeCacheFile {
         self.0.write().await.set_ip_to_host(ip, host);
     }
 
+    pub async fn set_fake_ip_mapping(
+        &self,
+        ip: &str,
+        host_key: &str,
+        host: &str,
+        ipv6: bool,
+    ) {
+        self.0
+            .write()
+            .await
+            .set_fake_ip_mapping(ip, host_key, host, ipv6);
+    }
+
     pub async fn set_host_to_ip(&self, host: &str, ip: &str) {
         self.0.write().await.set_host_to_ip(host, ip);
     }
 
     pub async fn get_fake_ip(&self, ip_or_host: &str) -> Option<String> {
         self.0.read().await.get_fake_ip(ip_or_host)
+    }
+
+    pub(crate) async fn get_fake_ip_by_host_key(
+        &self,
+        host_key: &str,
+    ) -> Option<String> {
+        self.0.read().await.db.host_to_ip.get(host_key).cloned()
+    }
+
+    pub(crate) async fn get_fake_host_by_ip(&self, ip: &str) -> Option<String> {
+        self.0.read().await.db.ip_to_host.get(ip).cloned()
     }
 
     pub async fn delete_fake_ip_by_host(&self, host: &str) {
@@ -156,6 +180,49 @@ impl CacheFile {
 
     pub fn set_ip_to_host(&mut self, ip: &str, host: &str) {
         self.db.ip_to_host.insert(ip.to_string(), host.to_string());
+    }
+
+    pub fn set_fake_ip_mapping(
+        &mut self,
+        ip: &str,
+        host_key: &str,
+        host: &str,
+        ipv6: bool,
+    ) {
+        if let Some(previous_host) = self.db.ip_to_host.remove(ip)
+            && previous_host != host
+        {
+            let previous_host_key = if ipv6 {
+                format!("::chimera-fake-ip-v6::{previous_host}")
+            } else {
+                previous_host
+            };
+            if self
+                .db
+                .host_to_ip
+                .get(&previous_host_key)
+                .is_some_and(|previous_ip| previous_ip == ip)
+            {
+                self.db.host_to_ip.remove(&previous_host_key);
+            }
+        }
+        if let Some(previous_ip) = self.db.host_to_ip.remove(host_key)
+            && previous_ip != ip
+            && previous_ip
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|address| address.is_ipv6() == ipv6)
+            && self
+                .db
+                .ip_to_host
+                .get(&previous_ip)
+                .is_some_and(|previous_host| previous_host == host)
+        {
+            self.db.ip_to_host.remove(&previous_ip);
+        }
+        self.db.ip_to_host.insert(ip.to_string(), host.to_string());
+        self.db
+            .host_to_ip
+            .insert(host_key.to_string(), ip.to_string());
     }
 
     pub fn set_host_to_ip(&mut self, host: &str, ip: &str) {

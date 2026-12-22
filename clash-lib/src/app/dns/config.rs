@@ -76,6 +76,8 @@ pub struct Config {
     pub direct_nameserver_follow_policy: bool,
     pub fake_ip_range: ipnet::IpNet,
     pub fake_ip_range6: Option<ipnet::IpNet>,
+    /// Addresses inside the Fake-IP pool that are owned by the active TUN.
+    pub tun_reserved_ips: Vec<IpAddr>,
     pub fake_ip_filter: Vec<String>,
     pub fake_ip_ttl: u32,
     pub fake_ip_filter_mode: FakeIpFilterMode,
@@ -993,6 +995,7 @@ impl TryFrom<&crate::config::def::Config> for Config {
                     Ok(parsed)
                 })
                 .transpose()?,
+            tun_reserved_ips: Vec::new(),
             fake_ip_filter: dc.fake_ip_filter.clone(),
             fake_ip_ttl: u32::try_from(dc.fake_ip_ttl.max(1)).map_err(|_| {
                 Error::InvalidConfig(

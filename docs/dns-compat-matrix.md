@@ -138,7 +138,7 @@
 | `dns.fallback` | `Vec<String>`；现有主/后备竞争、筛选及失败行为不是“所有错误必定回退”；已具备特定场景双失败诊断 | implemented | B（保留待评审） | 删除会破坏；保持 `fallback: [9.9.9.9]` | `dns/config.rs:374`、`resolver/enhanced.rs::ip_exchange`；S00 `fallback_filter_keeps_*`、`main_and_fallback_errors_are_both_reported` |
 | `dns.fallback-filter` | 保留 `geoip`、`geoip-code`（规范化大写）、`ipcidr` 和 `domain`；依赖现有域名/IP 条件 | implemented | B（保留待评审） | 如迁移至 profile 需单独 Decision；旧 `fallback-filter: {geoip: true}` 继续 | `dns/config.rs:444–460`；S00 `fallback_filter_keeps_*`、`dns_config_tests.rs::invalid_fallback_cidr_is_rejected` |
 | `dns.enhanced-mode: fake-ip` | IPv4 Fake-IP A 合成、PTR 反向映射、非 A 保守空答，已建立离线劫持测试 | implemented (IPv4) | A | 不改变默认合成规则；新增复杂记录能力必须 opt-in | `dns/server/handler.rs`、`dns/fakeip/`、`proxy/tun/`；S00 `fake_ip_filter_and_range_*`，已有 Fake-IP/TUN 回归 |
-| `dns.fake-ip-range` | IPv4 CIDR，地址池错误（过小/耗尽）明确报错；映射当前没有安全 LRU 回收策略 | implemented (IPv4) | A | 保留 `fake-ip-range: 198.18.0.0/16`；不可随意复用活跃 IP | `dns/fakeip/mod.rs`；S00 `fake_ip_filter_and_range_*`、`invalid_fake_ip_ranges_fail_runtime_startup` |
+| `dns.fake-ip-range` | IPv4 CIDR；池未满时稳定分配，满后按地址游标循环复用；Fake-IP 与 TUN 网段可重叠，TUN 网关、广播地址及显式 DNS 劫持目标从池中保留 | implemented (IPv4) | A（行为变化，L2 待审） | 重用地址会让旧域名映射失效；客户端若缓存超过 DNS TTL 的答案，可能按新域名路由。TUN 保留地址占满小池时配置拒绝 | `dns/fakeip/mod.rs`、`config/internal/convert/mod.rs`；Fake-IP 池、持久缓存及 TUN 重叠回归 |
 | `dns.fake-ip-filter` | `Vec<String>`；匹配的域名不使用 Fake-IP，非 A 类型按现有策略转上游；其他非 A 仍保守空答 | implemented subset | A | `fake-ip-filter: ['*.lan']` 保留语义 | `dns/resolver/enhanced.rs::should_fake_ip`、`dns/server/handler.rs`；S00 `fake_ip_filter_and_range_*`、`fake_ip_filter_lets_excluded_domains_use_real_ipv4_dns` |
 | `dns.fake-ip-range6` | 可解析 IPv6 子网；**没有证明实际 Fake-IPv6 分配/应答全链路可用** | partial | B（待评审） | 不得因 YAML 能读就宣称可用；暂保留旧输入形式 | `dns/config.rs:522`、`dns/resolver/enhanced.rs::resolve_v6`；`full_dns_fixture`、`fake_ip_range6_rejects_ipv4_prefix` |
 | `dns.enhanced-mode: redir-host` | enum 可反序列化；**DNS 启用时明确以未实现拒绝** | unsupported at runtime | B（待评审） | 如弃用需决定 KEEP/REJECT，并给迁移：改用 `normal`（非语义等价）或 `fake-ip`（行为不同） | `config/def.rs:348`、`dns/config.rs:401`；S00 `legacy_invalid_values`、`enabled_redir_host_mode_is_rejected_as_unimplemented` |
@@ -162,6 +162,18 @@
 | `dns.fallback-lazy-query` | 固定 Mihomo 源码声明并传入 resolver；Chimera 尚未实现对应语义，当前配置解析会明确拒绝 | C（先实现语义再接受） | 不把字段缺失扩大解释成所有 fallback 功能缺失 | 固定 `ref-mihomo` `config/config.go`、`dns/resolver.go`；Chimera `config/def.rs::reject_unsupported_mihomo_privacy_fields` |
 
 **尚未审定的事实**：Mihomo 字段和行为依据固定 `ref-mihomo` 源码或上传的 v2.0 设计稿进行静态核对，尚未通过 Mihomo 二进制对照运行；本矩阵**不是运行时兼容认证**。`#RULES`、跨 Host/Gateway、多网卡真实 DNS 出口、IPv6 Fake-IP 仍需要专门实验，不能以配置解析成功代替运行时验证。
+
+## 2026-12-19：Fake-IP 地址池与 TUN 重叠兼容
+
+- 基线为远端 `origin/master` `d0ac1d910fda74c94ad6e817e5e625fbbb709de2`。在这个精确基线上分别运行新增回归，旧行为都按预期失败：Fake-IP/TUN 重叠配置被拒绝；池满后新域名返回 `fake-ip pool exhausted`；只有 IP→host 的旧缓存仍被反查为域名；数字样式域名与另一个 Fake-IP 键碰撞时，按域名查找返回空。
+- 转换现在允许 IPv4 Fake-IP 与 TUN 网段重叠，同时把 TUN 网关地址、其定向广播地址（前缀短于 `/31` 时）及明确的 `dns-hijack` IP 目标交给 Fake-IP 池保留。配置会在启动时检查至少还有一个可用租约；IPv6 Fake-IP 与 TUN 的重叠仍拒绝，因为 IPv6 Fake-IP 运行时链路尚未完整验证。
+- 地址池首次填充仍按游标稳定分配；池满后按游标循环回收地址，并让新域名接管双向索引。持久缓存按单次写锁更新 IP→host 与 host→IP，清除该地址旧域名以及新域名旧地址对应的同族映射。此策略消除长时间运行后地址池永久耗尽，但不会追踪客户端缓存期限；过期较慢的客户端仍可能把旧 Fake-IP 用于新域名，因此小池或高域名变化负载要谨慎配置。
+- 独立审查发现旧缓存可能只有 IP→host、缺少匹配的 host→IP 索引；修复前新增回归 **0/1 失败**，表明反向查询会返回旧域名。现 `FileStore::get_by_ip` 校验两侧索引相等及地址族，`exist` 复用同一校验；查找按明确方向读取索引，因此数字样式域名与 Fake-IP 字符串相同也不会混淆。历史单向缓存和数字域名碰撞回归均通过。TUN 配置回归也将网关放在 Fake-IP 可租范围内，验证它确实被排除。
+- 固定 Rust 参考 `origin/master` 的 `ref` gitlink `2f62452678211746348b97e72fee0e78b8dc1b40` 中，`Pool::get` 按游标遍历地址，并在池满时删除旧映射再复用。检查到的该版本 Fake-IP/TUN 路径没有对应的保留地址入口；本地新增的保留语义依据 Chimera TUN 配置，保留网关、定向广播及显式 `dns-hijack` IP。此隔离 worktree 的 `ref/` 子模块目录未初始化；从已有子模块对象库读取了精确 gitlink 源码，没有把它称为子模块远端最新 HEAD，也未运行 Mihomo 二进制。
+- 定向验证：Fake-IP 单测 **18 通过、0 失败、1 忽略**；配置转换单测 **35/35**；DNS 配置集成 **52/52**；默认 feature 核心库全量单测 **1237 通过、0 失败、11 忽略**。`--no-default-features --features tun,ring` 下 Fake-IP 单测 **18 通过、0 失败、1 忽略**，严格 all-targets Clippy 通过；不带 TUN 的 `--no-default-features --features ring` 检查通过。
+- `cargo fmt --all -- --check` 与 `git diff --check` 通过。Cargo 输出了既有 vendor manifest 和无 TUN 构建下两个未使用依赖警告；本轮没有更改这些依赖。
+- 2026-12-19 在候选 HEAD `805026e2999d9ecfb676026f12a89909e04c5415` 补充验证：Fake-IP/FileStore 测试在默认 feature 与 `--no-default-features --features tun,ring` 下各 **20 通过、1 忽略**；Fake-IP DNS handler 两种 feature 组合各 **28/28**；TUN/Fake-IP 配置转换两种组合各 **7/7**；resolver 单地址池复用及退休路径 **3/3**。TUN+Ring strict all-targets Clippy、fmt 与 diff 检查通过。测试均使用离线 fixture，没有创建系统 TUN 或发送 DNS 网络流量；构建仍有既存 vendor manifest 及两项未使用依赖警告。
+- 池满后的映射回收仍有客户端缓存风险：客户端若缓存 DNS 答案超过 TTL，旧地址可能已指向新域名。本轮不声称系统级 Fake-IP 安全或零 DNS 泄漏；其他 TLS 后端、跨平台和实机 TUN/NIC 抓包仍待验证。独立 L2 审查对代码提交 `5eaf4a44f2fcfd9b2b70658cf543f2ee6058ba53` 结论为 PASS、无阻断项；维护者批准仍待处理。
 
 ## 2026-11-06 macOS DNS 配置拒绝与节点引导失效关闭（L2 待审）
 
