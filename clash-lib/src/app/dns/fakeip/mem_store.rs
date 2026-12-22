@@ -85,6 +85,24 @@ impl Store for InMemStore {
         Some(ip)
     }
 
+    async fn unexpired_mappings(&mut self) -> Vec<IpAddr> {
+        let now = Instant::now();
+        self.itoh
+            .iter()
+            .filter_map(|(ip, host)| {
+                let is_consistent = self
+                    .htoi
+                    .get(&(host.clone(), IpFamily::of(*ip)))
+                    .is_some_and(|mapped_ip| mapped_ip == ip);
+                let lease_is_active = match self.leases.get(ip).copied() {
+                    Some(Some(expires_at)) => expires_at > now,
+                    Some(None) | None => true,
+                };
+                (is_consistent && lease_is_active).then_some(*ip)
+            })
+            .collect()
+    }
+
     #[cfg(test)]
     async fn pub_by_host(&mut self, host: &str, family: IpFamily, ip: IpAddr) {
         self.insert_pair(host, family, ip);

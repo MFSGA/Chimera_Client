@@ -51,6 +51,22 @@ where
         .await
 }
 
+async fn reload_config_file(api_port: u16, path: &str) -> http::StatusCode {
+    let url = format!("http://127.0.0.1:{api_port}/configs");
+    let request = hyper::Request::builder()
+        .uri(&url)
+        .method(http::Method::PUT)
+        .header(hyper::header::CONTENT_TYPE, "application/json")
+        .body(Full::new(Bytes::from(
+            serde_json::json!({ "path": path }).to_string(),
+        )))
+        .expect("failed to build reload request");
+    send_http_request(url.parse().unwrap(), request)
+        .await
+        .expect("failed to send reload request")
+        .status()
+}
+
 fn write_config(path: &PathBuf, api_port: u16, socks_port: u16, mode: &str) {
     write_config_with_extra(path, api_port, socks_port, mode, "");
 }
@@ -111,6 +127,40 @@ fn write_loopback_fake_ip_config_with_range(
     mode: &str,
     fake_ip_range: &str,
 ) {
+    write_loopback_dns_config(
+        path,
+        LoopbackPorts {
+            api: api_port,
+            socks: socks_port,
+            dns: dns_port,
+        },
+        LoopbackDnsConfig {
+            mode,
+            enhanced_mode: "fake-ip",
+            fake_ip_range,
+            store_fake_ip: false,
+        },
+    );
+}
+
+struct LoopbackPorts {
+    api: u16,
+    socks: u16,
+    dns: u16,
+}
+
+struct LoopbackDnsConfig<'a> {
+    mode: &'a str,
+    enhanced_mode: &'a str,
+    fake_ip_range: &'a str,
+    store_fake_ip: bool,
+}
+
+fn write_loopback_dns_config(
+    path: &PathBuf,
+    ports: LoopbackPorts,
+    config: LoopbackDnsConfig<'_>,
+) {
     std::fs::write(
         path,
         format!(
@@ -118,8 +168,8 @@ fn write_loopback_fake_ip_config_with_range(
 log_level: error
 mode: {mode}
 mmdb: null
-external-controller: 127.0.0.1:{api_port}
-socks-port: {socks_port}
+external-controller: 127.0.0.1:{api}
+socks-port: {socks}
 bind-address: 127.0.0.1
 tun:
   enable: false
@@ -127,18 +177,25 @@ dns:
   enable: true
   ipv6: false
   listen:
-    udp: 127.0.0.1:{dns_port}
-  enhanced-mode: fake-ip
+    udp: 127.0.0.1:{dns}
+  enhanced-mode: {enhanced_mode}
   fake-ip-range: {fake_ip_range}
   nameserver: ['udp://127.0.0.1:9']
   default-nameserver: [127.0.0.1]
 profile:
   store-selected: false
-  store-fake-ip: false
+  store-fake-ip: {store_fake_ip}
 proxies: []
 rules:
   - MATCH,DIRECT
-"#
+"#,
+            mode = config.mode,
+            api = ports.api,
+            socks = ports.socks,
+            dns = ports.dns,
+            enhanced_mode = config.enhanced_mode,
+            fake_ip_range = config.fake_ip_range,
+            store_fake_ip = config.store_fake_ip,
         ),
     )
     .expect("failed to write loopback Fake-IP config");
@@ -623,6 +680,127 @@ async fn successful_same_range_reload_preserves_fake_ip_dns_owner() {
     assert_ne!(
         next, before,
         "new DNS owner should keep the shared allocation state"
+    );
+
+    assert!(clash_lib::shutdown());
+    runtime.join().expect("runtime thread panicked");
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[serial_test::serial]
+async fn enabling_fake_ip_after_persistent_normal_reload_rejects_unloaded_legacy_cache()
+ {
+    let api_port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let socks_port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let dns_port = std::net::UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let temp = tempfile::tempdir().expect("failed to create reload test directory");
+    let initial = temp.path().join("initial.yaml");
+    let persistent_normal = temp.path().join("persistent-normal.yaml");
+    let persistent_fake_ip = temp.path().join("persistent-fake-ip.yaml");
+    std::fs::write(
+        temp.path().join("cache.db"),
+        "ip_to_host:\n  198.19.0.2: legacy.example\nhost_to_ip:\n  legacy.example: 198.19.0.2\n",
+    )
+    .expect("failed to seed legacy Fake-IP cache");
+    write_loopback_dns_config(
+        &initial,
+        LoopbackPorts {
+            api: api_port,
+            socks: socks_port,
+            dns: dns_port,
+        },
+        LoopbackDnsConfig {
+            mode: "global",
+            enhanced_mode: "normal",
+            fake_ip_range: "198.18.0.0/16",
+            store_fake_ip: false,
+        },
+    );
+    write_loopback_dns_config(
+        &persistent_normal,
+        LoopbackPorts {
+            api: api_port,
+            socks: socks_port,
+            dns: dns_port,
+        },
+        LoopbackDnsConfig {
+            mode: "rule",
+            enhanced_mode: "normal",
+            fake_ip_range: "198.18.0.0/16",
+            store_fake_ip: true,
+        },
+    );
+    write_loopback_dns_config(
+        &persistent_fake_ip,
+        LoopbackPorts {
+            api: api_port,
+            socks: socks_port,
+            dns: dns_port,
+        },
+        LoopbackDnsConfig {
+            mode: "direct",
+            enhanced_mode: "fake-ip",
+            fake_ip_range: "198.18.0.0/16",
+            store_fake_ip: true,
+        },
+    );
+
+    let cwd = temp.path().to_path_buf();
+    let runtime = std::thread::spawn(move || {
+        clash_lib::start_scaffold(Options {
+            config: Config::File(initial.to_string_lossy().to_string()),
+            cwd: Some(cwd.to_string_lossy().to_string()),
+            rt: None,
+            log_file: None,
+            config_path: Some(initial.to_string_lossy().to_string()),
+        })
+        .expect("failed starting normal DNS runtime with ephemeral Fake-IP cache");
+    });
+    wait_port_ready(api_port);
+    wait_port_ready(socks_port);
+
+    assert_eq!(
+        reload_config_file(api_port, "persistent-normal.yaml").await,
+        http::StatusCode::NO_CONTENT,
+        "normal DNS should allow persistence to be enabled without activating Fake-IP"
+    );
+    assert_eq!(
+        reload_config_file(api_port, "persistent-fake-ip.yaml").await,
+        http::StatusCode::INTERNAL_SERVER_ERROR,
+        "Fake-IP candidate must reject the still-unloaded out-of-pool legacy mapping"
+    );
+
+    let mode_url = format!("http://127.0.0.1:{api_port}/configs/mode");
+    let mode_request = hyper::Request::builder()
+        .uri(&mode_url)
+        .method(http::Method::GET)
+        .body(http_body_util::Empty::<Bytes>::new())
+        .expect("failed to build mode request");
+    let mode_response = send_http_request(mode_url.parse().unwrap(), mode_request)
+        .await
+        .expect("failed to read active mode after rejected candidate");
+    let mode_body = mode_response
+        .collect()
+        .await
+        .expect("failed to read active mode response")
+        .to_bytes();
+    let mode_json: serde_json::Value = serde_json::from_slice(&mode_body)
+        .expect("failed to parse active mode response");
+    assert_eq!(
+        mode_json["configuredMode"], "rule",
+        "rejected Fake-IP candidate must leave the committed normal DNS runtime active"
     );
 
     assert!(clash_lib::shutdown());

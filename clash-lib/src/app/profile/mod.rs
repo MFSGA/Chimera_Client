@@ -40,6 +40,7 @@ pub struct ThreadSafeCacheFile {
     flush_enabled: Arc<AtomicBool>,
     flush_started: Arc<AtomicBool>,
     fake_ip_persistence_enabled: Arc<AtomicBool>,
+    persisted_fake_ip_state_loaded: Arc<AtomicBool>,
     runtime_active: Arc<AtomicBool>,
     path: Arc<String>,
 }
@@ -66,6 +67,9 @@ impl ThreadSafeCacheFile {
             fake_ip_persistence_enabled: Arc::new(AtomicBool::new(
                 load_persisted_fake_ips,
             )),
+            persisted_fake_ip_state_loaded: Arc::new(AtomicBool::new(
+                load_persisted_fake_ips,
+            )),
             runtime_active: Arc::new(AtomicBool::new(true)),
             path: Arc::new(path.to_string()),
         };
@@ -82,6 +86,9 @@ impl ThreadSafeCacheFile {
             flush_enabled: self.flush_enabled.clone(),
             flush_started: self.flush_started.clone(),
             fake_ip_persistence_enabled: self.fake_ip_persistence_enabled.clone(),
+            persisted_fake_ip_state_loaded: self
+                .persisted_fake_ip_state_loaded
+                .clone(),
             runtime_active: Arc::new(AtomicBool::new(false)),
             path: self.path.clone(),
         }
@@ -109,6 +116,10 @@ impl ThreadSafeCacheFile {
 
     pub(crate) fn fake_ip_persistence_enabled(&self) -> bool {
         self.fake_ip_persistence_enabled.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn persisted_fake_ip_state_loaded(&self) -> bool {
+        self.persisted_fake_ip_state_loaded.load(Ordering::Acquire)
     }
 
     pub(crate) fn fake_ip_write_mode(
@@ -231,6 +242,16 @@ impl ThreadSafeCacheFile {
             .read()
             .await
             .get_fake_ip_by_host_key(host_key, persistent)
+    }
+
+    pub(crate) async fn unexpired_fake_ip_mappings(
+        &self,
+        include_unloaded_persisted: bool,
+    ) -> Vec<IpAddr> {
+        self.store
+            .read()
+            .await
+            .unexpired_fake_ip_mappings(include_unloaded_persisted)
     }
 
     pub(crate) async fn get_fake_ip_by_host_and_renew_lease(
@@ -407,6 +428,59 @@ impl CacheFile {
 
     fn fake_ip_maps(&self) -> (&HashMap<String, String>, &HashMap<String, String>) {
         (&self.fake_ip_ip_to_host, &self.fake_ip_host_to_ip)
+    }
+
+    fn unexpired_fake_ip_mappings(
+        &self,
+        include_unloaded_persisted: bool,
+    ) -> Vec<IpAddr> {
+        let now = Instant::now();
+        let mut mappings: Vec<_> = self
+            .fake_ip_ip_to_host
+            .iter()
+            .filter_map(|(ip, host)| {
+                let address = ip.parse::<IpAddr>().ok()?;
+                let host_key = if address.is_ipv6() {
+                    format!("::chimera-fake-ip-v6::{host}")
+                } else {
+                    host.clone()
+                };
+                let mapping_is_consistent = self
+                    .fake_ip_host_to_ip
+                    .get(&host_key)
+                    .is_some_and(|mapped_ip| mapped_ip == ip);
+                let lease_is_active = match self.fake_ip_leases.get(ip).copied() {
+                    Some(Some(expires_at)) => expires_at > now,
+                    Some(None) | None => true,
+                };
+                (mapping_is_consistent && lease_is_active).then_some(address)
+            })
+            .collect();
+
+        if include_unloaded_persisted {
+            let wall_now = wall_clock_millis();
+            mappings.extend(self.db.ip_to_host.iter().filter_map(|(ip, host)| {
+                let address = ip.parse::<IpAddr>().ok()?;
+                let host_key = if address.is_ipv6() {
+                    format!("::chimera-fake-ip-v6::{host}")
+                } else {
+                    host.clone()
+                };
+                let mapping_is_consistent = self
+                    .db
+                    .host_to_ip
+                    .get(&host_key)
+                    .is_some_and(|mapped_ip| mapped_ip == ip);
+                let lease_is_active = self
+                    .db
+                    .fake_ip_lease_until_ms
+                    .get(ip)
+                    .is_none_or(|expires_at_ms| *expires_at_ms > wall_now);
+                (mapping_is_consistent && lease_is_active).then_some(address)
+            }));
+        }
+
+        mappings
     }
 
     fn set_fake_ip_mapping_in(
