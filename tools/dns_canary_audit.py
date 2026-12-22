@@ -186,6 +186,31 @@ def reject_non_json_constant(value: str) -> Any:
     raise AuditError("nonstandard JSON numeric constant is invalid evidence")
 
 
+MAX_JSON_DEPTH = 64
+
+
+def _check_json_depth(contents: str) -> None:
+    """Bound container depth before decoding, independent of Python's recursion limit."""
+    depth = 0
+    in_string = escaped = False
+    for char in contents:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+        elif char == '"':
+            in_string = True
+        elif char in "[{":
+            depth += 1
+            if depth > MAX_JSON_DEPTH:
+                raise AuditError("excessively nested JSON evidence is not supported")
+        elif char in "]}":
+            depth -= 1
+
+
 def parse_strict_json(contents: str) -> Any:
     """Bound integer parsing and depth, reject floats, NaN and duplicate keys."""
     def bounded_int(value: str) -> int:
@@ -196,6 +221,7 @@ def parse_strict_json(contents: str) -> Any:
     def no_float(value: str) -> Any:
         raise AuditError("floating-point JSON values are unsupported in audit manifests")
 
+    _check_json_depth(contents)
     try:
         return json.loads(
             contents,
