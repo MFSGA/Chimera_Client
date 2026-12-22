@@ -43,6 +43,19 @@ impl InMemStore {
         self.itoh.insert(ip, host.to_string());
         self.htoi.insert(key, ip);
     }
+
+    fn renew_lease(&mut self, ip: IpAddr, lease_duration: Duration) {
+        let now = Instant::now();
+        let requested_deadline = now.checked_add(lease_duration);
+        let deadline = match self.leases.get(&ip).copied() {
+            Some(None) => None,
+            Some(Some(existing)) => {
+                requested_deadline.map(|requested| existing.max(requested))
+            }
+            None => requested_deadline,
+        };
+        self.leases.insert(ip, deadline);
+    }
 }
 
 #[async_trait]
@@ -68,8 +81,7 @@ impl Store for InMemStore {
         lease_duration: Duration,
     ) -> Option<IpAddr> {
         let ip = self.get_by_host(host, family).await?;
-        self.leases
-            .insert(ip, Instant::now().checked_add(lease_duration));
+        self.renew_lease(ip, lease_duration);
         Some(ip)
     }
 
@@ -106,8 +118,7 @@ impl Store for InMemStore {
         let current_ip = self.htoi.get(&key).copied();
 
         if current_host == Some(host) && current_ip == Some(ip) {
-            self.leases
-                .insert(ip, Instant::now().checked_add(lease_duration));
+            self.renew_lease(ip, lease_duration);
             return true;
         }
 
@@ -117,14 +128,14 @@ impl Store for InMemStore {
             Some(None) => return false,
             Some(Some(expires_at)) if expires_at > now => return false,
             None if ip_is_referenced => {
-                self.leases.insert(ip, now.checked_add(lease_duration));
+                self.renew_lease(ip, lease_duration);
                 return false;
             }
             _ => {}
         }
 
         self.insert_pair(host, family, ip);
-        self.leases.insert(ip, now.checked_add(lease_duration));
+        self.renew_lease(ip, lease_duration);
         true
     }
 
@@ -151,7 +162,7 @@ impl Store for InMemStore {
 
 #[cfg(test)]
 mod tests {
-    use std::net::IpAddr;
+    use std::{net::IpAddr, time::Duration};
 
     use super::{InMemStore, IpFamily, Store};
 
@@ -189,5 +200,57 @@ mod tests {
             Some(ip)
         );
         assert_eq!(store.get_by_ip(ip).await.as_deref(), Some("new.example"));
+    }
+
+    #[tokio::test]
+    async fn shorter_renewal_does_not_shorten_existing_ip_lease() {
+        let mut store = InMemStore::new(1);
+        let ip: IpAddr = "198.18.0.2".parse().unwrap();
+
+        assert!(
+            store
+                .try_assign(
+                    ip,
+                    "first.example",
+                    IpFamily::V4,
+                    Duration::from_millis(300),
+                )
+                .await
+        );
+        assert_eq!(
+            store
+                .get_by_host_and_renew_lease(
+                    "first.example",
+                    IpFamily::V4,
+                    Duration::from_millis(20),
+                )
+                .await,
+            Some(ip)
+        );
+
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        assert!(
+            !store
+                .try_assign(
+                    ip,
+                    "second.example",
+                    IpFamily::V4,
+                    Duration::from_millis(20),
+                )
+                .await,
+            "a lower configured TTL must not revoke an earlier longer answer"
+        );
+
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        assert!(
+            store
+                .try_assign(
+                    ip,
+                    "second.example",
+                    IpFamily::V4,
+                    Duration::from_millis(20),
+                )
+                .await
+        );
     }
 }

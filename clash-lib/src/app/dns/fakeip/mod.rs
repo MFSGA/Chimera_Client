@@ -8,9 +8,11 @@ use tokio::sync::RwLock;
 use tracing::info;
 
 mod file_store;
+#[cfg(test)]
 mod mem_store;
 
 pub use file_store::FileStore;
+#[cfg(test)]
 pub use mem_store::InMemStore;
 
 pub struct Opts {
@@ -853,6 +855,64 @@ mod tests {
 
         tokio::time::sleep(Duration::from_millis(60)).await;
         assert_eq!(reloaded.lookup("second.example").await.unwrap(), ip);
+    }
+
+    #[tokio::test]
+    async fn file_store_shorter_renewal_does_not_shorten_existing_lease() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("cache.yaml");
+        let cache = crate::app::profile::ThreadSafeCacheFile::new(
+            path.to_str().unwrap(),
+            false,
+        );
+        let mut store = FileStore::new(cache);
+        let ip: net::IpAddr = "198.18.0.2".parse().unwrap();
+
+        assert!(
+            store
+                .try_assign(
+                    ip,
+                    "first.example",
+                    IpFamily::V4,
+                    Duration::from_millis(300),
+                )
+                .await
+        );
+        assert_eq!(
+            store
+                .get_by_host_and_renew_lease(
+                    "first.example",
+                    IpFamily::V4,
+                    Duration::from_millis(20),
+                )
+                .await,
+            Some(ip)
+        );
+
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        assert!(
+            !store
+                .try_assign(
+                    ip,
+                    "second.example",
+                    IpFamily::V4,
+                    Duration::from_millis(20),
+                )
+                .await,
+            "a lower configured TTL must not revoke an earlier longer answer"
+        );
+
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        assert!(
+            store
+                .try_assign(
+                    ip,
+                    "second.example",
+                    IpFamily::V4,
+                    Duration::from_millis(20),
+                )
+                .await
+        );
     }
 
     #[tokio::test]

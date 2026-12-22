@@ -175,7 +175,16 @@
 - 2026-12-19 在候选 HEAD `805026e2999d9ecfb676026f12a89909e04c5415` 补充验证：Fake-IP/FileStore 测试在默认 feature 与 `--no-default-features --features tun,ring` 下各 **20 通过、1 忽略**；Fake-IP DNS handler 两种 feature 组合各 **28/28**；TUN/Fake-IP 配置转换两种组合各 **7/7**；resolver 单地址池复用及退休路径 **3/3**。TUN+Ring strict all-targets Clippy、fmt 与 diff 检查通过。测试均使用离线 fixture，没有创建系统 TUN 或发送 DNS 网络流量；构建仍有既存 vendor manifest 及两项未使用依赖警告。
 - 2026-12-19 TTL 回收复核发现：立即循环复用会在正常客户端缓存 TTL 尚未到期时改变反向映射。修复在 Store 原子分配路径加入 TTL 租约，已有答案每次返回时续租；无过期地址时新域名失败关闭。新增用例覆盖单地址池 TTL 内不误路由、到期后可回收、重复答案续租、resolver 重建共享 FileStore 租约、旧持久映射的 TTL 隔离，以及 lease deadline 序列化/重载。
 - 本轮本地验证：Fake-IP 单测 `CARGO_INCREMENTAL=0 cargo test -p clash-lib --lib --no-default-features --features tun,ring --locked app::dns::fakeip::tests:: -- --test-threads=1` 为 **23 passed / 0 failed / 1 ignored**；profile lease 序列化 **1/1**；EnhancedResolver 单地址池 TTL **1/1**；配置 TTL 到 resolver 构造的集成单测 **1/1**；`dns_config_tests` **52/52**。`cargo check -p clash-lib --no-default-features --features tun,ring --locked`、不带 TUN 的 `--no-default-features --features ring` 检查及 TUN+Ring 严格 all-targets Clippy 均通过。Cargo 仍报告既有 vendor manifest 和 `memory-stats`/`sysinfo` 未使用依赖警告；最终格式、差异检查、签名提交与独立审查待完成。
-- 本轮限制：`InMemStore` 的租约与映射仍属于单个 Store 实例，尚未跨 resolver 重建共享；因此本轮证明的是单实例池及共享 FileStore 的 TTL 行为，不能把它泛化为所有内存模式 reload 下均无映射漂移。cache 文件遵循原有周期写入机制，崩溃前尚未落盘的新映射/租约可能丢失。客户端超过 TTL 继续使用旧地址时，仍可能遇到已回收映射。本轮不声称系统级 Fake-IP 安全或零 DNS 泄漏；其他 TLS 后端、跨平台和实机 TUN/NIC 抓包仍待验证。独立 L2 审查最终 SHA 与维护者批准待处理。
+- 本轮限制：cache 文件遵循原有周期写入机制，崩溃前尚未落盘的新映射/租约可能丢失；客户端超过 TTL 继续使用旧地址时，仍可能遇到已回收映射。本轮不声称系统级 Fake-IP 安全或零 DNS 泄漏；其他 TLS 后端、跨平台和实机 TUN/NIC 抓包仍待验证。独立 L2 审查最终 SHA 与维护者批准待处理。
+
+### 2026-12-19 Fake-IP 热重载共享状态与持久化边界
+
+- Fake-IP 运行时现在统一使用共享的 `FileStore` 内存映射和租约；即使 `profile.store-fake-ip: false`，同一进程内的成功 resolver/runtime 重建仍保留现有 Fake-IP 地址、反向索引与 TTL 租约。该开关控制的是进程启动时是否加载磁盘 Fake-IP 映射/租约，以及 active runtime 是否把映射/租约镜像到缓存文件；关闭时，旧磁盘映射和租约都不参与本进程分配。
+- Reload candidate 与 active runtime 共用进程内 cache 状态，但 candidate 在发布前不会启用 Fake-IP 磁盘镜像，也不会写 `profile.store-selected`；只有 candidate 的数据面就绪、旧 DNS owner 退休后，才激活对应设置并发布新 runtime。API 集成回归覆盖相同地址池成功重载、失败数据面重载期间 Candidate TTL 不出现在 UDP DNS/Controller DNS、以及失败后原映射和分配游标仍可用。
+- active Fake-IP 下，热重载若改变 `fake-ip-range`、`fake-ip-range6`、TUN/DNS 保留地址，或关闭 Fake-IP，会被拒绝并保留旧 runtime。这样避免旧 Fake-IP 地址按新范围或新保留策略被解释；恢复方式是保留当前池配置，或先等待已发 Fake-IP TTL/租约到期（或清理终端 DNS 缓存）再重启。Fake-IP TTL 可以调整；映射租约续期采用新旧截止时间较晚者，避免缩短 TTL 的 reload 立即回收已发给客户端的地址。
+- 这是同一进程内的状态连续性保证，不代表 `store-fake-ip: false` 可跨进程恢复。启用持久化时映射仍依赖已有缓存定时写盘机制（默认约 10 秒一次，且受 cache flush 开关影响）；进程崩溃、写入中断或用户端忽略 TTL 都可能造成状态缺失。磁盘写入仍沿用现有非原子写入方式。**进程重启时若同时改变 Fake-IP range 或保留地址，启动路径尚未把新配置与磁盘中的未过期映射逐项核对**；持久化配置应维持原池设置，若必须更改，应等待旧 DNS TTL/租约到期后再启动，或先清理终端侧 DNS 缓存。本轮没有进行实机 TUN、物理网卡/utun 抓包、macOS 系统 resolver 接管或跨进程故障恢复测试。
+- 本轮候选源码最终复验：默认 feature 核心库 **1250 通过、0 失败、11 忽略**；`api_reload_tests` **8/8**；`dns_config_tests` **52/52**；TUN+Ring all-targets 严格 Clippy、无 TUN Ring `cargo check`、格式与 diff 检查通过。无默认 feature 的完整 lib 测试另有 **1 项既有 VLESS/REALITY 用例失败**，因为该用例期望 REALITY 行为但该 feature 组合未启用 REALITY；默认 feature 全量测试覆盖并通过该用例。Cargo 仍输出既有 vendor manifest lint 继承及无 TUN 下 `memory-stats`/`sysinfo` 未使用警告。所有测试使用本地/离线 fixture，没有操作系统 TUN、系统 resolver、物理 NIC 或 utun。
+- 最终审查 follow-up 只调整 range/reserved/disable 热重载拒绝消息及其恢复说明；相应 runtime 单测 **1/1**、API 池变更拒绝集成 **1/1**、TUN+Ring all-targets 严格 Clippy、fmt 与 diff 检查通过。follow-up 签名 SHA 的独立复审随后补录；未推送。
 
 ## 2026-11-06 macOS DNS 配置拒绝与节点引导失效关闭（L2 待审）
 

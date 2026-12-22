@@ -56,6 +56,144 @@ async fn cancellation_interrupts_control_task_supervision() {
 }
 
 #[tokio::test]
+async fn fake_ip_mapping_survives_reload_candidate_with_default_ephemeral_store() {
+    use crate::app::dns::fakeip::{FileStore, IpFamily, Store};
+    use std::time::Duration;
+
+    initialize();
+    let cwd = tempfile::tempdir().unwrap();
+    std::fs::write(
+        cwd.path().join("cache.db"),
+        "ip_to_host:\n  198.18.0.2: stale.example\nhost_to_ip:\n  stale.example: 198.18.0.2\n",
+    )
+    .unwrap();
+    let config = |store_fake_ip: bool| {
+        crate::Config::Str(format!(
+            "ipv6: false\nmode: direct\nmmdb: null\ntun:\n  enable: false\ndns:\n  enable: true\n  ipv6: false\n  enhanced-mode: fake-ip\n  nameserver: ['udp://127.0.0.1:9']\n  default-nameserver: ['udp://127.0.0.1:9']\nprofile:\n  store-fake-ip: {store_fake_ip}\n"
+        ))
+        .try_parse()
+        .unwrap()
+    };
+
+    let active =
+        super::create_components(cwd.path().to_path_buf(), config(false), false)
+            .await
+            .expect("active fake-IP runtime should initialize");
+    assert!(!active.store_fake_ip);
+
+    let ip = "198.18.0.2".parse().unwrap();
+    let mut active_store =
+        FileStore::with_persistence(active.cache_store.clone(), false);
+    assert_eq!(
+        active_store.get_by_ip(ip).await,
+        None,
+        "default store_fake_ip=false must not load persisted mappings"
+    );
+    assert!(
+        active_store
+            .try_assign(ip, "reload.example", IpFamily::V4, Duration::from_secs(60),)
+            .await
+    );
+    assert_eq!(
+        active.cache_store.get_fake_ip("198.18.0.2").await,
+        None,
+        "volatile reassignment must remove the stale persisted owner without persisting the new owner"
+    );
+
+    let candidate = super::factory::create_components_with_cache_store(
+        cwd.path().to_path_buf(),
+        config(true),
+        false,
+        Some(active.cache_store.clone()),
+    )
+    .await
+    .expect("reload candidate should reuse the active cache state");
+    assert!(candidate.store_fake_ip);
+    let mut candidate_store =
+        FileStore::with_persistence(candidate.cache_store.clone(), true);
+    assert_eq!(
+        candidate_store.get_by_ip(ip).await.as_deref(),
+        Some("reload.example"),
+        "candidate resolver must reverse-map an address allocated by the active runtime"
+    );
+    assert_eq!(
+        candidate.cache_store.get_fake_ip("reload.example").await,
+        None,
+        "candidate must not change persisted state before commit"
+    );
+
+    candidate
+        .cache_store
+        .activate_fake_ip_persistence(candidate.store_fake_ip)
+        .await;
+    candidate.cache_store.activate_store_selected();
+    candidate.cache_store.activate_reload_candidate();
+    assert_eq!(
+        candidate
+            .cache_store
+            .get_fake_ip("reload.example")
+            .await
+            .as_deref(),
+        Some("198.18.0.2"),
+        "commit should mirror the shared mappings when persistence is enabled"
+    );
+}
+
+#[test]
+fn reload_rejects_fake_ip_settings_that_invalidate_active_ranges() {
+    let current = super::components::FakeIpRuntimeSettings {
+        range: "198.18.0.0/16".parse().unwrap(),
+        range6: Some("fd00::/120".parse().unwrap()),
+        reserved_ips: vec!["198.18.0.1".parse().unwrap()],
+    };
+
+    assert!(
+        super::lifecycle::validate_fake_ip_reload_settings(
+            Some(&current),
+            Some(&current),
+        )
+        .is_ok()
+    );
+
+    let changed_range = super::components::FakeIpRuntimeSettings {
+        range: "198.19.0.0/16".parse().unwrap(),
+        ..current.clone()
+    };
+    let changed_range_error = super::lifecycle::validate_fake_ip_reload_settings(
+        Some(&current),
+        Some(&changed_range),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        changed_range_error
+            .contains("wait for issued Fake-IP TTLs/leases to expire")
+    );
+    assert!(changed_range_error.contains("clear client DNS caches"));
+
+    let changed_reservations = super::components::FakeIpRuntimeSettings {
+        reserved_ips: vec!["198.18.0.2".parse().unwrap()],
+        ..current
+    };
+    assert!(
+        super::lifecycle::validate_fake_ip_reload_settings(
+            Some(&current),
+            Some(&changed_reservations),
+        )
+        .is_err()
+    );
+    assert!(
+        super::lifecycle::validate_fake_ip_reload_settings(Some(&current), None)
+            .is_err(),
+        "disabling Fake-IP also invalidates mappings held by active clients"
+    );
+    assert!(
+        super::lifecycle::validate_fake_ip_reload_settings(None, Some(&current))
+            .is_ok()
+    );
+}
+
+#[tokio::test]
 async fn recovery_restarts_on_the_latest_network_sample_before_reporting_success() {
     use super::NetworkRecoveryRequest;
     use super::recover_to_latest_environment;
