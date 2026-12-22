@@ -919,6 +919,14 @@ class AuditTests(unittest.TestCase):
         with self.assertRaisesRegex(audit.AuditError, "duplicate JSON"):
             audit.analyze_manifest(manifest)
 
+    def test_json_depth_counts_only_containers(self) -> None:
+        payload = json.dumps('["\\{}' * 100)
+        depth = audit.MAX_JSON_DEPTH - 1
+        document = '{"data":' + "[" * depth + payload + "]" * depth + "}"
+        self.assertEqual(audit.parse_strict_json(document), json.loads(document))
+        with self.assertRaisesRegex(audit.AuditError, "nested JSON"):
+            audit.parse_strict_json("[" + document + "]")
+
     def test_deeply_nested_json_rejected_without_unhandled_recursion_error(self) -> None:
         manifest = self.save_manifest()
         manifest.write_text(
