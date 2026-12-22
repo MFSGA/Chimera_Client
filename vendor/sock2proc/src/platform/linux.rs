@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: MIT
 
 use std::{
+    cell::RefCell,
+    collections::{HashMap, VecDeque},
     fs, io,
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
-    path::Path,
+    path::{Path, PathBuf},
+    sync::{OnceLock, RwLock},
 };
 
 use netlink_packet_core::{
@@ -20,6 +23,89 @@ use netlink_sys::{protocols::NETLINK_SOCK_DIAG, Socket, SocketAddr};
 use crate::{utils::pre_condition, NetworkProtocol};
 
 type SocketOwner = (u32, u32);
+
+const SOCKET_OWNER_CACHE_CAPACITY: usize = 4096;
+const INET_DIAG_NOCOOKIE: [u8; 8] = [u8::MAX; 8];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CachedProcessOwner {
+    pid: u32,
+    fd: u32,
+}
+
+#[derive(Default)]
+struct ProcessOwnerCache {
+    owners: HashMap<SocketOwner, CachedProcessOwner>,
+    insertion_order: VecDeque<SocketOwner>,
+}
+
+impl ProcessOwnerCache {
+    fn get(&self, owner: SocketOwner) -> Option<CachedProcessOwner> {
+        self.owners.get(&owner).copied()
+    }
+
+    fn insert(&mut self, owner: SocketOwner, process: CachedProcessOwner) {
+        if !self.owners.contains_key(&owner) {
+            self.insertion_order.push_back(owner);
+        }
+        self.owners.insert(owner, process);
+
+        while self.owners.len() > SOCKET_OWNER_CACHE_CAPACITY {
+            let Some(oldest) = self.insertion_order.pop_front() else {
+                break;
+            };
+            self.owners.remove(&oldest);
+        }
+    }
+
+    fn remove_if_matches(
+        &mut self,
+        owner: SocketOwner,
+        process: CachedProcessOwner,
+    ) {
+        if self.owners.get(&owner) == Some(&process) {
+            self.owners.remove(&owner);
+            self.insertion_order.retain(|queued| *queued != owner);
+        }
+    }
+}
+
+static PROCESS_OWNER_CACHE: OnceLock<RwLock<ProcessOwnerCache>> = OnceLock::new();
+
+fn process_owner_cache() -> &'static RwLock<ProcessOwnerCache> {
+    PROCESS_OWNER_CACHE.get_or_init(|| RwLock::new(ProcessOwnerCache::default()))
+}
+
+struct SockDiagClient {
+    socket: Socket,
+    sequence: u32,
+    send_buffer: Vec<u8>,
+    receive_buffer: Vec<u8>,
+}
+
+impl SockDiagClient {
+    fn new() -> Option<Self> {
+        let mut socket = Socket::new(NETLINK_SOCK_DIAG).ok()?;
+        socket.bind_auto().ok()?;
+        socket.connect(&SocketAddr::new(0, 0)).ok()?;
+        Some(Self {
+            socket,
+            sequence: 1,
+            send_buffer: Vec::with_capacity(128),
+            receive_buffer: vec![0; 4096],
+        })
+    }
+
+    fn next_sequence(&mut self) -> u32 {
+        let sequence = self.sequence;
+        self.sequence = self.sequence.wrapping_add(1);
+        sequence
+    }
+}
+
+thread_local! {
+    static SOCK_DIAG_CLIENT: RefCell<Option<SockDiagClient>> = const { RefCell::new(None) };
+}
 
 /// Dump responses are not guaranteed to be filtered by the socket-id
 /// fields of an INET_DIAG request. Never attribute an arbitrary first socket.
@@ -124,7 +210,51 @@ pub fn find_process_name(
     }
 
     let (uid, inode) = resolve_uid_inode(src, dst, proto)?;
-    resolve_process_name_by_proc_search(uid, inode).ok()
+    resolve_process_name(uid, inode)
+}
+
+fn resolve_process_name(uid: u32, inode: u32) -> Option<String> {
+    let owner = (uid, inode);
+    let cached_process = process_owner_cache()
+        .read()
+        .ok()
+        .and_then(|cache| cache.get(owner));
+
+    if let Some(process) = cached_process {
+        if let Some(name) = resolve_cached_process_name(owner, process) {
+            return Some(name);
+        }
+
+        if let Ok(mut cache) = process_owner_cache().write() {
+            cache.remove_if_matches(owner, process);
+        }
+    }
+
+    let (name, process) = resolve_process_name_by_proc_search(uid, inode).ok()?;
+    if let Ok(mut cache) = process_owner_cache().write() {
+        cache.insert(owner, process);
+    }
+    Some(name)
+}
+
+fn resolve_cached_process_name(
+    owner: SocketOwner,
+    process: CachedProcessOwner,
+) -> Option<String> {
+    let process_path = PathBuf::from("/proc").join(process.pid.to_string());
+    let metadata = fs::metadata(&process_path).ok()?;
+    if !metadata.is_dir() || metadata.uid() != owner.0 {
+        return None;
+    }
+
+    let fd_path = process_path.join("fd").join(process.fd.to_string());
+    let link = fs::read_link(fd_path).ok()?;
+    let expected_socket = format!("socket:[{}]", owner.1);
+    if link.as_os_str().as_bytes() != expected_socket.as_bytes() {
+        return None;
+    }
+
+    read_process_name(&process_path).ok()
 }
 
 fn resolve_uid_inode(
@@ -132,14 +262,48 @@ fn resolve_uid_inode(
     dst: Option<std::net::SocketAddr>,
     proto: NetworkProtocol,
 ) -> Option<(u32, u32)> {
+    SOCK_DIAG_CLIENT.with(|client_slot| {
+        let mut client_slot = client_slot.borrow_mut();
+        if client_slot.is_none() {
+            *client_slot = Some(SockDiagClient::new()?);
+        }
+
+        let mut query_complete = false;
+        let result = {
+            let client = client_slot.as_mut()?;
+            let sequence = client.next_sequence();
+            resolve_uid_inode_with_client(
+                client,
+                sequence,
+                src,
+                dst,
+                proto,
+                &mut query_complete,
+            )
+        };
+
+        if !query_complete {
+            *client_slot = None;
+        }
+        result
+    })
+}
+
+fn resolve_uid_inode_with_client(
+    client: &mut SockDiagClient,
+    sequence: u32,
+    src: Option<std::net::SocketAddr>,
+    dst: Option<std::net::SocketAddr>,
+    proto: NetworkProtocol,
+    query_complete: &mut bool,
+) -> Option<(u32, u32)> {
     // A missing NETLINK_SOCK_DIAG protocol or insufficient privileges must
     // never crash a forwarding task (release builds use panic = "abort").
-    let mut socket = Socket::new(NETLINK_SOCK_DIAG).ok()?;
-    socket.bind_auto().ok()?;
-    socket.connect(&SocketAddr::new(0, 0)).ok()?;
-
+    let exact_tcp_query =
+        proto == NetworkProtocol::TCP && src.is_some() && dst.is_some();
     let mut nl_hdr = NetlinkHeader::default();
-    nl_hdr.flags = NLM_F_REQUEST | NLM_F_DUMP;
+    nl_hdr.flags = NLM_F_REQUEST | if exact_tcp_query { 0 } else { NLM_F_DUMP };
+    nl_hdr.sequence_number = sequence;
     let (mut socket_id, family) = if crate::utils::is_ipv6(src, dst) {
         (SocketId::new_v6(), AF_INET6)
     } else {
@@ -158,6 +322,11 @@ fn resolve_uid_inode(
             socket_id.destination_port = addr.port();
         }
     }
+    if exact_tcp_query {
+        // The kernel ignores the cookie constraint only when it is all ones.
+        // SocketId::new_v4/v6 defaults to zero, which would reject a live socket.
+        socket_id.cookie = INET_DIAG_NOCOOKIE;
+    }
 
     let mut packet = NetlinkMessage::new(
         nl_hdr,
@@ -173,25 +342,27 @@ fn resolve_uid_inode(
 
     packet.finalize();
 
-    let mut buf = vec![0; packet.buffer_len()];
+    client.send_buffer.resize(packet.buffer_len(), 0);
+    packet.serialize(&mut client.send_buffer[..]);
 
-    packet.serialize(&mut buf[..]);
-
-    socket.send(&buf, 0).ok()?;
+    client.socket.send(&client.send_buffer, 0).ok()?;
 
     let mut exact_owner = None;
     let mut exact_owner_ambiguous = false;
     let mut unconnected_udp_owner = None;
     let mut unconnected_udp_owner_ambiguous = false;
-    let mut receive_buffer = vec![0u8; 4096];
-    while let Ok(size) = socket.recv(&mut &mut receive_buffer[..], 0) {
-        if size == 0 || size > receive_buffer.len() {
+    let mut first_matching_owner = None;
+    while let Ok(size) = client.socket.recv(&mut &mut client.receive_buffer[..], 0) {
+        if size == 0 || size > client.receive_buffer.len() {
             return None;
         }
         let mut offset = 0usize;
         while offset < size {
-            let bytes = &receive_buffer[offset..size];
+            let bytes = &client.receive_buffer[offset..size];
             let rx_packet = decode_sock_diag_message(bytes)?;
+            if rx_packet.header.sequence_number != sequence {
+                return None;
+            }
             let message_len = rx_packet.header.length as usize;
             if message_len == 0 || message_len > bytes.len() {
                 return None;
@@ -206,6 +377,10 @@ fn resolve_uid_inode(
                 )) => {
                     let id = &response.header.socket_id;
                     let owner = (response.header.uid, response.header.inode);
+                    if exact_tcp_query {
+                        *query_complete = true;
+                        return socket_id_matches(id, src, dst).then_some(owner);
+                    }
                     if socket_id_matches(id, src, dst) {
                         if proto == NetworkProtocol::UDP && dst.is_some() {
                             record_unique_socket_owner(
@@ -213,8 +388,15 @@ fn resolve_uid_inode(
                                 &mut exact_owner_ambiguous,
                                 owner,
                             );
-                        } else {
-                            return Some(owner);
+                        } else if first_matching_owner.is_none() {
+                            first_matching_owner = Some(owner);
+                            if proto != NetworkProtocol::UDP || dst.is_none() {
+                                // These legacy first-match paths return before
+                                // the multipart dump ends. The caller discards
+                                // this Netlink socket so unread replies cannot
+                                // be mistaken for the next query's response.
+                                return Some(owner);
+                            }
                         }
                     } else if proto == NetworkProtocol::UDP
                         && src.is_some()
@@ -229,16 +411,27 @@ fn resolve_uid_inode(
                         );
                     }
                 }
+                NetlinkPayload::Error(_) if exact_tcp_query => {
+                    *query_complete = true;
+                    return None;
+                }
                 NetlinkPayload::Done(done) => {
+                    if exact_tcp_query {
+                        return None;
+                    }
                     if !dump_completed_successfully(&rx_packet.header, &done) {
                         return None;
                     }
-                    return unique_udp_socket_owner(
-                        exact_owner,
-                        exact_owner_ambiguous,
-                        unconnected_udp_owner,
-                        unconnected_udp_owner_ambiguous,
-                    );
+                    *query_complete = true;
+                    if proto == NetworkProtocol::UDP && dst.is_some() {
+                        return unique_udp_socket_owner(
+                            exact_owner,
+                            exact_owner_ambiguous,
+                            unconnected_udp_owner,
+                            unconnected_udp_owner_ambiguous,
+                        );
+                    }
+                    return first_matching_owner;
                 }
                 _ => return None,
             }
@@ -251,7 +444,7 @@ fn resolve_uid_inode(
 fn resolve_process_name_by_proc_search(
     uid: u32,
     inode: u32,
-) -> Result<String, io::Error> {
+) -> Result<(String, CachedProcessOwner), io::Error> {
     let files = fs::read_dir("/proc")?;
 
     let socket = format!("socket:[{}]", inode);
@@ -266,10 +459,13 @@ fn resolve_process_name_by_proc_search(
         let Some(file_name) = file_name.to_str() else {
             continue;
         };
+        let Ok(pid) = file_name.parse::<u32>() else {
+            continue;
+        };
         let Ok(metadata) = file.metadata() else {
             continue;
         };
-        if !metadata.is_dir() || !file_name.chars().all(char::is_numeric) {
+        if !metadata.is_dir() {
             continue;
         }
 
@@ -278,20 +474,28 @@ fn resolve_process_name_by_proc_search(
             continue;
         }
 
-        let process_path = format!("/proc/{}", file_name);
-        let fd_path = format!("{}/fd", process_path);
+        let process_path = PathBuf::from("/proc").join(pid.to_string());
+        let fd_path = process_path.join("fd");
 
         let Ok(fds) = fs::read_dir(fd_path) else {
             continue;
         };
         for fd in fds.flatten() {
+            let fd_name = fd.file_name();
+            let Some(fd_name) = fd_name.to_str() else {
+                continue;
+            };
+            let Ok(fd_number) = fd_name.parse::<u32>() else {
+                continue;
+            };
             let Ok(link) = fs::read_link(fd.path()) else {
                 continue;
             };
             if link.as_os_str().as_bytes() == socket.as_bytes() {
-                let cmdline = fs::read(Path::new(&process_path).join("cmdline"))?;
-                let first = cmdline.split(|&b| b == 0).next().unwrap_or_default();
-                return Ok(String::from_utf8_lossy(first).into_owned());
+                return Ok((
+                    read_process_name(&process_path)?,
+                    CachedProcessOwner { pid, fd: fd_number },
+                ));
             }
         }
     }
@@ -300,6 +504,12 @@ fn resolve_process_name_by_proc_search(
         io::ErrorKind::NotFound,
         format!("Process of uid({}), inode({}) not found", uid, inode),
     ))
+}
+
+fn read_process_name(process_path: &Path) -> Result<String, io::Error> {
+    let cmdline = fs::read(process_path.join("cmdline"))?;
+    let first = cmdline.split(|&b| b == 0).next().unwrap_or_default();
+    Ok(String::from_utf8_lossy(first).into_owned())
 }
 
 #[cfg(test)]
@@ -412,5 +622,71 @@ mod malformed_tests {
         let mut failed = DoneMessage::default();
         failed.code = -libc::EINTR;
         assert!(!dump_completed_successfully(&header, &failed));
+    }
+
+    #[test]
+    fn cached_process_owner_is_revalidated_against_proc_fd() {
+        use std::os::fd::AsRawFd;
+
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let pid = std::process::id();
+        let fd = socket.as_raw_fd() as u32;
+        let fd_path = format!("/proc/{pid}/fd/{fd}");
+        let link = fs::read_link(&fd_path).unwrap();
+        let target = link.to_string_lossy();
+        let inode = target
+            .strip_prefix("socket:[")
+            .unwrap()
+            .strip_suffix(']')
+            .unwrap()
+            .parse::<u32>()
+            .unwrap();
+        let uid = fs::metadata(format!("/proc/{pid}")).unwrap().uid();
+        let cached = CachedProcessOwner { pid, fd };
+
+        let current_exe = std::env::current_exe().unwrap();
+        assert_eq!(
+            resolve_cached_process_name((uid, inode), cached).as_deref(),
+            Some(current_exe.to_str().unwrap())
+        );
+        assert_eq!(
+            resolve_cached_process_name((uid.wrapping_add(1), inode), cached),
+            None
+        );
+
+        drop(socket);
+        assert_eq!(resolve_cached_process_name((uid, inode), cached), None);
+    }
+
+    #[test]
+    fn process_owner_cache_is_bounded_and_removes_only_matching_entries() {
+        let mut cache = ProcessOwnerCache::default();
+        let key = (1, 1);
+        let old = CachedProcessOwner { pid: 10, fd: 11 };
+        let current = CachedProcessOwner { pid: 12, fd: 13 };
+        cache.insert(key, old);
+        cache.insert(key, current);
+        cache.remove_if_matches(key, old);
+        assert_eq!(cache.get(key), Some(current));
+
+        for inode in 2..=(SOCKET_OWNER_CACHE_CAPACITY as u32 + 1) {
+            cache.insert(
+                (1, inode),
+                CachedProcessOwner {
+                    pid: inode,
+                    fd: inode,
+                },
+            );
+        }
+
+        assert_eq!(cache.owners.len(), SOCKET_OWNER_CACHE_CAPACITY);
+        assert_eq!(cache.get(key), None);
+        assert_eq!(
+            cache.get((1, SOCKET_OWNER_CACHE_CAPACITY as u32 + 1)),
+            Some(CachedProcessOwner {
+                pid: SOCKET_OWNER_CACHE_CAPACITY as u32 + 1,
+                fd: SOCKET_OWNER_CACHE_CAPACITY as u32 + 1,
+            })
+        );
     }
 }
