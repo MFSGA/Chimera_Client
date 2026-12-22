@@ -10,6 +10,8 @@ pub use macos::find_process_name;
 
 #[cfg(target_os = "windows")]
 mod windows;
+#[cfg(any(target_os = "windows", test))]
+mod windows_udp;
 #[cfg(target_os = "windows")]
 pub use windows::find_process_name;
 
@@ -99,7 +101,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     #[cfg_attr(
         all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")),
         ignore = "cross runs ARM tests under QEMU; process ownership needs native Linux /proc"
@@ -129,7 +131,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     #[cfg_attr(
         all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")),
         ignore = "cross runs ARM tests under QEMU; process ownership needs native Linux /proc"

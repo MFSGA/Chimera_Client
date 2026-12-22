@@ -58,18 +58,6 @@ fn table_rows<T: Copy>(
     }))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn truncated_ip_helper_table_is_rejected() {
-        assert!(table_rows::<MIB_TCPROW_OWNER_PID>(&[], 4).is_err());
-        assert!(table_rows::<MIB_TCPROW_OWNER_PID>(&1u32.to_ne_bytes(), 4).is_err());
-        assert!(valid_table_buffer(&[0; 4], 8).is_err());
-    }
-}
-
 pub fn find_process_name(
     src: Option<SocketAddr>,
     dst: Option<SocketAddr>,
@@ -83,24 +71,29 @@ fn find_process_name_inner(
     dst: Option<SocketAddr>,
     proto: NetworkProtocol,
 ) -> Result<String, io::Error> {
-    if !pre_condition(src, dst) {
+    if proto == NetworkProtocol::TCP && !pre_condition(src, dst) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "Invalid input"));
     }
 
-    let is_ipv4 = !is_ipv6(src, dst);
     let pid = match proto {
         NetworkProtocol::TCP => {
-            if is_ipv4 {
+            if !is_ipv6(src, dst) {
                 find_tcp_v4_pid(src, dst)?
             } else {
                 find_tcp_v6_pid(src, dst)?
             }
         }
         NetworkProtocol::UDP => {
-            if is_ipv4 {
-                find_udp_v4_pid(src, dst)?
+            let src = src.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "UDP requires a local endpoint",
+                )
+            })?;
+            if src.is_ipv4() {
+                find_udp_v4_pid(src)?
             } else {
-                find_udp_v6_pid(src, dst)?
+                find_udp_v6_pid(src)?
             }
         }
     };
@@ -250,10 +243,7 @@ fn find_tcp_v6_pid(
     ))
 }
 
-fn find_udp_v4_pid(
-    src: Option<SocketAddr>,
-    dst: Option<SocketAddr>,
-) -> Result<u32, io::Error> {
+fn find_udp_v4_pid(src: SocketAddr) -> Result<u32, io::Error> {
     let mut size: u32 = 0;
 
     // First call to get the size
@@ -290,38 +280,26 @@ fn find_udp_v4_pid(
     }
 
     // Parse the table
-    for row in table_rows::<MIB_UDPROW_OWNER_PID>(
+    let rows = table_rows::<MIB_UDPROW_OWNER_PID>(
         valid_table_buffer(&buffer, size)?,
         offset_of!(MIB_UDPTABLE_OWNER_PID, table),
-    )? {
-        if let Some(addr) = src {
-            let local_addr = Ipv4Addr::from(u32::from_be(row.dwLocalAddr));
-            let local_port = u16::from_be(row.dwLocalPort as u16);
-
-            if addr.ip() != IpAddr::V4(local_addr) || addr.port() != local_port {
-                continue;
-            }
-        }
-
-        // UDP doesn't have remote address for listeners, so we only check if dst is None
-        if dst.is_some() {
-            // UDP rows don't have remote address/port, so we can't match destination
-            continue;
-        }
-
-        return Ok(row.dwOwningPid);
-    }
-
-    Err(io::Error::new(
-        io::ErrorKind::NotFound,
-        "Process not found for UDP socket",
-    ))
+    )?
+    .map(|row| {
+        let port = u16::from_be(row.dwLocalPort as u16);
+        (
+            SocketAddr::new(
+                Ipv4Addr::from(u32::from_be(row.dwLocalAddr)).into(),
+                port,
+            ),
+            row.dwOwningPid,
+        )
+    });
+    super::windows_udp::unique_owner(src, rows).ok_or_else(|| {
+        io::Error::new(io::ErrorKind::NotFound, "No unique local UDP owner")
+    })
 }
 
-fn find_udp_v6_pid(
-    src: Option<SocketAddr>,
-    dst: Option<SocketAddr>,
-) -> Result<u32, io::Error> {
+fn find_udp_v6_pid(src: SocketAddr) -> Result<u32, io::Error> {
     let mut size: u32 = 0;
 
     // First call to get the size
@@ -358,32 +336,25 @@ fn find_udp_v6_pid(
     }
 
     // Parse the table
-    for row in table_rows::<MIB_UDP6ROW_OWNER_PID>(
+    let rows = table_rows::<MIB_UDP6ROW_OWNER_PID>(
         valid_table_buffer(&buffer, size)?,
         offset_of!(MIB_UDP6TABLE_OWNER_PID, table),
-    )? {
-        if let Some(addr) = src {
-            let local_addr = Ipv6Addr::from(row.ucLocalAddr);
-            let local_port = u16::from_be(row.dwLocalPort as u16);
-
-            if addr.ip() != IpAddr::V6(local_addr) || addr.port() != local_port {
-                continue;
-            }
-        }
-
-        // UDP doesn't have remote address for listeners, so we only check if dst is None
-        if dst.is_some() {
-            // UDP rows don't have remote address/port, so we can't match destination
-            continue;
-        }
-
-        return Ok(row.dwOwningPid);
-    }
-
-    Err(io::Error::new(
-        io::ErrorKind::NotFound,
-        "Process not found for UDP socket",
-    ))
+    )?
+    .map(|row| {
+        let port = u16::from_be(row.dwLocalPort as u16);
+        (
+            SocketAddr::V6(std::net::SocketAddrV6::new(
+                Ipv6Addr::from(row.ucLocalAddr),
+                port,
+                0,
+                row.dwLocalScopeId,
+            )),
+            row.dwOwningPid,
+        )
+    });
+    super::windows_udp::unique_owner(src, rows).ok_or_else(|| {
+        io::Error::new(io::ErrorKind::NotFound, "No unique local UDP owner")
+    })
 }
 
 fn get_process_path(pid: u32) -> Result<String, io::Error> {
@@ -411,5 +382,39 @@ fn get_process_path(pid: u32) -> Result<String, io::Error> {
             io::Error::new(io::ErrorKind::InvalidData, "invalid process image size")
         })?;
         Ok(String::from_utf16_lossy(path_bytes))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncated_ip_helper_table_is_rejected() {
+        assert!(table_rows::<MIB_TCPROW_OWNER_PID>(&[], 4).is_err());
+        assert!(table_rows::<MIB_TCPROW_OWNER_PID>(&1u32.to_ne_bytes(), 4).is_err());
+        assert!(valid_table_buffer(&[0; 4], 8).is_err());
+    }
+
+    #[test]
+    fn ipv6_udp_with_peer_requires_local_endpoint() {
+        let socket = std::net::UdpSocket::bind("[::1]:0").unwrap();
+        let src = socket.local_addr().unwrap();
+        let ipv4_peer = "127.0.0.1:32123".parse().unwrap();
+        assert!(
+            find_process_name(Some(src), Some(ipv4_peer), NetworkProtocol::UDP)
+                .is_some()
+        );
+        let peer = "[::1]:32123".parse().unwrap();
+        assert_eq!(
+            find_process_name(None, Some(peer), NetworkProtocol::UDP),
+            None
+        );
+        let path =
+            find_process_name(Some(src), Some(peer), NetworkProtocol::UDP).unwrap();
+        assert_eq!(
+            std::path::PathBuf::from(path),
+            std::env::current_exe().unwrap()
+        );
     }
 }
