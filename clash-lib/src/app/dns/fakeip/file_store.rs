@@ -66,6 +66,18 @@ impl Store for FileStore {
             .and_then(|ip| ip.parse().ok())
     }
 
+    async fn unexpired_mappings(&mut self) -> Vec<IpAddr> {
+        if !self.persistent {
+            Vec::new()
+        } else {
+            let include_unloaded_persisted =
+                !self.cache.persisted_fake_ip_state_loaded();
+            self.cache
+                .unexpired_fake_ip_mappings(include_unloaded_persisted)
+                .await
+        }
+    }
+
     #[cfg(test)]
     async fn pub_by_host(
         &mut self,

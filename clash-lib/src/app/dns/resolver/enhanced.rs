@@ -897,9 +897,10 @@ impl EnhancedResolver {
             },
             fallback_is_parent_shared: false,
             fallback_domain_filters: if !cfg.fallback_filter.domain.is_empty() {
-                Some(vec![Box::new(DomainFilter::new(
-                    &fallback_domain_patterns,
-                )?) as Box<dyn FallbackDomainFilter>])
+                Some(vec![
+                    Box::new(DomainFilter::new(&fallback_domain_patterns)?)
+                        as Box<dyn FallbackDomainFilter>,
+                ])
             } else {
                 None
             },
@@ -935,8 +936,8 @@ impl EnhancedResolver {
                 cfg.rule_set_policy_registry.clone(),
             ),
             fake_dns: match cfg.enhance_mode {
-                DNSMode::FakeIp => Some(Arc::new(RwLock::new(
-                    fakeip::FakeDns::new(fakeip::Opts {
+                DNSMode::FakeIp => {
+                    let mut fake_dns = fakeip::FakeDns::new(fakeip::Opts {
                         ipnet: cfg.fake_ip_range,
                         skipped_hostnames: if !cfg.fake_ip_filter.is_empty() {
                             let mut host = trie::StringTrie::new();
@@ -968,8 +969,10 @@ impl EnhancedResolver {
                     })?
                     .with_reserved_ips(cfg.tun_reserved_ips.clone())?
                     .with_fake_ip_ttl(cfg.fake_ip_ttl)
-                    .with_filter_mode(cfg.fake_ip_filter_mode),
-                ))),
+                    .with_filter_mode(cfg.fake_ip_filter_mode);
+                    fake_dns.validate_unexpired_mappings().await?;
+                    Some(Arc::new(RwLock::new(fake_dns)))
+                }
                 DNSMode::RedirHost => {
                     warn!(
                         "dns redir-host is not supported and will not do anything"
@@ -1942,6 +1945,10 @@ mod tests {
             _lease_duration: std::time::Duration,
         ) -> Option<std::net::IpAddr> {
             None
+        }
+
+        async fn unexpired_mappings(&mut self) -> Vec<std::net::IpAddr> {
+            Vec::new()
         }
 
         async fn pub_by_host(

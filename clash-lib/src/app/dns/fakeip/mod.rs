@@ -49,6 +49,7 @@ pub trait Store: Sync + Send {
         family: IpFamily,
         lease_duration: Duration,
     ) -> Option<net::IpAddr>;
+    async fn unexpired_mappings(&mut self) -> Vec<net::IpAddr>;
     #[cfg(test)]
     async fn pub_by_host(&mut self, host: &str, family: IpFamily, ip: net::IpAddr);
     async fn get_by_ip(&mut self, ip: net::IpAddr) -> Option<String>;
@@ -289,6 +290,18 @@ impl FakeDns {
             "fake-ip mapping allocated"
         );
         Ok(ip)
+    }
+
+    pub async fn validate_unexpired_mappings(&mut self) -> Result<(), Error> {
+        for ip in self.store.unexpired_mappings().await {
+            if IpFamily::of(ip) == self.family() && !self.is_allocatable(ip) {
+                return Err(Error::InvalidConfig(
+                    "DNS Fake-IP cache contains an unexpired or legacy mapping outside the current pool or inside a reserved address; keep the previous pool settings until its TTL/lease expires, or clear client DNS caches and remove the stale cache entry before restarting"
+                        .to_owned(),
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub async fn lookup_existing(&mut self, host: &str) -> Option<net::IpAddr> {
@@ -608,6 +621,38 @@ mod tests {
         );
         assert!(!pool.is_fake_ip("192.168.0.2".parse().unwrap()).await);
         assert!(!pool.is_fake_ip("192.168.0.3".parse().unwrap()).await);
+    }
+
+    #[tokio::test]
+    async fn unexpired_persisted_mapping_that_is_now_reserved_fails_validation() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("cache.yaml");
+        std::fs::write(
+            &path,
+            "ip_to_host:\n  192.168.0.2: reserved.example\nhost_to_ip:\n  reserved.example: 192.168.0.2\nfake_ip_lease_until_ms:\n  192.168.0.2: 4102444800000\n",
+        )
+        .unwrap();
+        let cache = crate::app::profile::ThreadSafeCacheFile::new(
+            path.to_str().unwrap(),
+            false,
+        );
+        let mut pool = FakeDns::new(Opts {
+            ipnet: "192.168.0.0/29".parse().unwrap(),
+            skipped_hostnames: None,
+            store: Box::new(FileStore::new(cache)),
+        })
+        .unwrap()
+        .with_reserved_ips(vec!["192.168.0.2".parse().unwrap()])
+        .unwrap();
+
+        let error = pool.validate_unexpired_mappings().await.expect_err(
+            "a live lease cannot be reinterpreted as a reserved address",
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("current pool or inside a reserved address")
+        );
     }
 
     #[test]

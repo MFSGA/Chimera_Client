@@ -2,6 +2,26 @@ use std::sync::Once;
 
 static INIT: Once = Once::new();
 
+fn fake_ip_startup_config(
+    store_fake_ip: bool,
+) -> crate::config::internal::InternalConfig {
+    crate::Config::Str(format!(
+        "ipv6: false\nmode: direct\nmmdb: null\ntun:\n  enable: false\ndns:\n  enable: true\n  ipv6: false\n  enhanced-mode: fake-ip\n  fake-ip-range: 198.18.0.0/16\n  nameserver: ['udp://127.0.0.1:9']\n  default-nameserver: ['udp://127.0.0.1:9']\nprofile:\n  store-selected: false\n  store-fake-ip: {store_fake_ip}\n"
+    ))
+    .try_parse()
+    .unwrap()
+}
+
+fn normal_dns_startup_config(
+    store_fake_ip: bool,
+) -> crate::config::internal::InternalConfig {
+    crate::Config::Str(format!(
+        "ipv6: false\nmode: direct\nmmdb: null\ntun:\n  enable: false\ndns:\n  enable: true\n  ipv6: false\n  enhanced-mode: normal\n  nameserver: ['udp://127.0.0.1:9']\n  default-nameserver: ['udp://127.0.0.1:9']\nprofile:\n  store-selected: false\n  store-fake-ip: {store_fake_ip}\n"
+    ))
+    .try_parse()
+    .unwrap()
+}
+
 pub fn initialize() {
     INIT.call_once(crate::setup_default_crypto_provider);
 }
@@ -69,7 +89,7 @@ async fn fake_ip_mapping_survives_reload_candidate_with_default_ephemeral_store(
     .unwrap();
     let config = |store_fake_ip: bool| {
         crate::Config::Str(format!(
-            "ipv6: false\nmode: direct\nmmdb: null\ntun:\n  enable: false\ndns:\n  enable: true\n  ipv6: false\n  enhanced-mode: fake-ip\n  nameserver: ['udp://127.0.0.1:9']\n  default-nameserver: ['udp://127.0.0.1:9']\nprofile:\n  store-fake-ip: {store_fake_ip}\n"
+            "ipv6: false\nmode: direct\nmmdb: null\ntun:\n  enable: false\ndns:\n  enable: true\n  ipv6: false\n  enhanced-mode: fake-ip\n  fake-ip-range: 198.18.0.0/16\n  nameserver: ['udp://127.0.0.1:9']\n  default-nameserver: ['udp://127.0.0.1:9']\nprofile:\n  store-fake-ip: {store_fake_ip}\n"
         ))
         .try_parse()
         .unwrap()
@@ -136,6 +156,242 @@ async fn fake_ip_mapping_survives_reload_candidate_with_default_ephemeral_store(
             .as_deref(),
         Some("198.18.0.2"),
         "commit should mirror the shared mappings when persistence is enabled"
+    );
+}
+
+#[tokio::test]
+async fn startup_rejects_unexpired_persisted_fake_ip_outside_current_pool() {
+    initialize();
+    let cwd = tempfile::tempdir().unwrap();
+    std::fs::write(
+        cwd.path().join("cache.db"),
+        "ip_to_host:\n  198.19.0.2: old.example\nhost_to_ip:\n  old.example: 198.19.0.2\nfake_ip_lease_until_ms:\n  198.19.0.2: 4102444800000\n",
+    )
+    .unwrap();
+    let error = match super::create_components(
+        cwd.path().to_path_buf(),
+        fake_ip_startup_config(true),
+        false,
+    )
+    .await
+    {
+        Err(error) => error,
+        Ok(_) => panic!(
+            "startup must reject a live persisted mapping outside the configured pool"
+        ),
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("unexpired or legacy mapping outside the current pool"),
+        "unexpected startup error: {error}"
+    );
+}
+
+#[tokio::test]
+async fn startup_allows_expired_persisted_fake_ip_outside_current_pool() {
+    initialize();
+    let cwd = tempfile::tempdir().unwrap();
+    std::fs::write(
+        cwd.path().join("cache.db"),
+        "ip_to_host:\n  198.19.0.2: expired.example\nhost_to_ip:\n  expired.example: 198.19.0.2\nfake_ip_lease_until_ms:\n  198.19.0.2: 1\n",
+    )
+    .unwrap();
+    let components = super::create_components(
+        cwd.path().to_path_buf(),
+        fake_ip_startup_config(true),
+        false,
+    )
+    .await
+    .expect("an expired mapping should not prevent startup with a new pool");
+    assert!(components.fake_ip_settings.is_some());
+}
+
+#[tokio::test]
+async fn startup_rejects_legacy_fake_ip_without_lease_outside_pool() {
+    initialize();
+    let cwd = tempfile::tempdir().unwrap();
+    std::fs::write(
+        cwd.path().join("cache.db"),
+        "ip_to_host:\n  198.19.0.2: legacy.example\nhost_to_ip:\n  legacy.example: 198.19.0.2\n",
+    )
+    .unwrap();
+
+    let error = match super::create_components(
+        cwd.path().to_path_buf(),
+        fake_ip_startup_config(true),
+        false,
+    )
+    .await
+    {
+        Err(error) => error.to_string(),
+        Ok(_) => panic!(
+            "a legacy mapping without a lease must be treated as potentially live"
+        ),
+    };
+    assert!(error.contains("unexpired or legacy mapping outside the current pool"));
+}
+
+#[tokio::test]
+async fn startup_ignores_persisted_fake_ip_when_persistence_is_disabled() {
+    initialize();
+    let cwd = tempfile::tempdir().unwrap();
+    std::fs::write(
+        cwd.path().join("cache.db"),
+        "ip_to_host:\n  198.19.0.2: old.example\nhost_to_ip:\n  old.example: 198.19.0.2\nfake_ip_lease_until_ms:\n  198.19.0.2: 4102444800000\n",
+    )
+    .unwrap();
+
+    let components = super::create_components(
+        cwd.path().to_path_buf(),
+        fake_ip_startup_config(false),
+        false,
+    )
+    .await
+    .expect("disabled persistence must ignore old on-disk Fake-IP mappings");
+    assert!(components.fake_ip_settings.is_some());
+    assert!(!components.store_fake_ip);
+}
+
+#[tokio::test]
+async fn candidate_rejects_unloaded_legacy_fake_ip_outside_current_pool() {
+    initialize();
+    let cwd = tempfile::tempdir().unwrap();
+    std::fs::write(
+        cwd.path().join("cache.db"),
+        "ip_to_host:\n  198.19.0.2: legacy.example\nhost_to_ip:\n  legacy.example: 198.19.0.2\n",
+    )
+    .unwrap();
+
+    let active = super::create_components(
+        cwd.path().to_path_buf(),
+        fake_ip_startup_config(false),
+        false,
+    )
+    .await
+    .expect("non-persistent startup should ignore legacy disk mappings");
+    assert!(!active.cache_store.fake_ip_persistence_enabled());
+
+    let error = match super::factory::create_components_with_cache_store(
+        cwd.path().to_path_buf(),
+        fake_ip_startup_config(true),
+        false,
+        Some(active.cache_store.clone()),
+    )
+    .await
+    {
+        Err(error) => error.to_string(),
+        Ok(_) => panic!(
+            "enabling persistence must reject an incompatible legacy disk mapping"
+        ),
+    };
+    assert!(error.contains("unexpired or legacy mapping outside the current pool"));
+    assert!(
+        !active.cache_store.fake_ip_persistence_enabled(),
+        "rejected candidate must not change active persistence settings"
+    );
+}
+
+#[tokio::test]
+async fn candidate_keeps_unloaded_legacy_fake_ip_inside_current_pool() {
+    initialize();
+    let cwd = tempfile::tempdir().unwrap();
+    std::fs::write(
+        cwd.path().join("cache.db"),
+        "ip_to_host:\n  198.18.0.20: legacy.example\nhost_to_ip:\n  legacy.example: 198.18.0.20\n",
+    )
+    .unwrap();
+
+    let active = super::create_components(
+        cwd.path().to_path_buf(),
+        fake_ip_startup_config(false),
+        false,
+    )
+    .await
+    .expect("non-persistent startup should ignore legacy disk mappings");
+    let candidate = super::factory::create_components_with_cache_store(
+        cwd.path().to_path_buf(),
+        fake_ip_startup_config(true),
+        false,
+        Some(active.cache_store.clone()),
+    )
+    .await
+    .expect("a compatible legacy mapping should allow persistence to be enabled");
+    assert!(!candidate.cache_store.fake_ip_persistence_enabled());
+
+    candidate
+        .cache_store
+        .activate_fake_ip_persistence(true)
+        .await;
+    assert!(candidate.cache_store.fake_ip_persistence_enabled());
+    assert_eq!(
+        candidate
+            .cache_store
+            .get_fake_ip("legacy.example")
+            .await
+            .as_deref(),
+        Some("198.18.0.20"),
+        "an in-pool legacy mapping should remain available after persistence is enabled"
+    );
+}
+
+#[tokio::test]
+async fn non_fake_ip_reload_does_not_mark_unloaded_cache_as_validated() {
+    initialize();
+    let cwd = tempfile::tempdir().unwrap();
+    std::fs::write(
+        cwd.path().join("cache.db"),
+        "ip_to_host:\n  198.19.0.2: legacy.example\nhost_to_ip:\n  legacy.example: 198.19.0.2\n",
+    )
+    .unwrap();
+
+    let active = super::create_components(
+        cwd.path().to_path_buf(),
+        normal_dns_startup_config(false),
+        false,
+    )
+    .await
+    .expect("normal DNS startup must not load Fake-IP state");
+    assert!(!active.cache_store.persisted_fake_ip_state_loaded());
+
+    let persistence_candidate = super::factory::create_components_with_cache_store(
+        cwd.path().to_path_buf(),
+        normal_dns_startup_config(true),
+        false,
+        Some(active.cache_store.clone()),
+    )
+    .await
+    .expect("enabling persistence without Fake-IP should not affect normal DNS");
+    persistence_candidate
+        .cache_store
+        .activate_fake_ip_persistence(true)
+        .await;
+    persistence_candidate
+        .cache_store
+        .activate_reload_candidate();
+    assert!(
+        persistence_candidate
+            .cache_store
+            .fake_ip_persistence_enabled()
+    );
+    assert!(
+        !persistence_candidate
+            .cache_store
+            .persisted_fake_ip_state_loaded(),
+        "enabling disk writes must not mark ignored mappings as loaded or validated"
+    );
+
+    let fake_ip_candidate = super::factory::create_components_with_cache_store(
+        cwd.path().to_path_buf(),
+        fake_ip_startup_config(true),
+        false,
+        Some(persistence_candidate.cache_store.clone()),
+    )
+    .await;
+    assert!(
+        matches!(fake_ip_candidate, Err(crate::Error::InvalidConfig(message))
+            if message.contains("unexpired or legacy mapping outside the current pool")),
+        "a later Fake-IP candidate must validate the still-unloaded persisted mapping"
     );
 }
 
