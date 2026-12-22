@@ -23,7 +23,7 @@ use crate::{
     dns::{
         ClashResolver, Config, ResolverKind, RuleDispatch, ThreadSafeDNSClient,
         ThreadSafeDNSResolver,
-        fakeip::{self, FileStore, InMemStore, ThreadSafeFakeDns},
+        fakeip::{self, FileStore, ThreadSafeFakeDns},
         filters::{
             DomainFilter, FallbackDomainFilter, FallbackIPFilter, GeoIPFilter,
             IPNetFilter, PendingMmdb,
@@ -958,11 +958,13 @@ impl EnhancedResolver {
                         } else {
                             None
                         },
-                        store: if cfg.store_fake_ip {
-                            Box::new(FileStore::new(store))
-                        } else {
-                            Box::new(InMemStore::new(1000))
-                        },
+                        // Keep Fake-IP mappings in the runtime cache so they
+                        // survive resolver replacement during config reload.
+                        // The persistence flag only controls disk mirroring.
+                        store: Box::new(FileStore::with_persistence(
+                            store,
+                            cfg.store_fake_ip,
+                        )),
                     })?
                     .with_reserved_ips(cfg.tun_reserved_ips.clone())?
                     .with_fake_ip_ttl(cfg.fake_ip_ttl)

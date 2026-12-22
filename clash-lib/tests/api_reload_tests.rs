@@ -144,10 +144,10 @@ rules:
     .expect("failed to write loopback Fake-IP config");
 }
 
-async fn query_loopback_fake_ip_result(
+async fn query_loopback_fake_ip_answer(
     port: u16,
     host: &str,
-) -> anyhow::Result<std::net::Ipv4Addr> {
+) -> anyhow::Result<(std::net::Ipv4Addr, u32)> {
     use hickory_proto::{
         op::{Message, Query, ResponseCode},
         rr::{Name, RData, RecordType},
@@ -191,10 +191,19 @@ async fn query_loopback_fake_ip_result(
         .answers
         .iter()
         .find_map(|answer| match &answer.data {
-            RData::A(addr) => Some(**addr),
+            RData::A(addr) => Some((**addr, answer.ttl)),
             _ => None,
         })
         .ok_or_else(|| anyhow::anyhow!("Fake-IP DNS reply contained no A record"))
+}
+
+async fn query_loopback_fake_ip_result(
+    port: u16,
+    host: &str,
+) -> anyhow::Result<std::net::Ipv4Addr> {
+    query_loopback_fake_ip_answer(port, host)
+        .await
+        .map(|(address, _)| address)
 }
 
 async fn query_loopback_fake_ip(port: u16, host: &str) -> std::net::Ipv4Addr {
@@ -545,9 +554,9 @@ async fn data_plane_bind_failure_restores_existing_runtime() {
 
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial]
-async fn successful_reload_publishes_new_fake_ip_dns_owner() {
-    // A successful replacement must publish the new DNS policy rather than
-    // continuing to use a retained old resolver from the rollback candidate.
+async fn successful_same_range_reload_preserves_fake_ip_dns_owner() {
+    // A same-range replacement keeps existing client answers reversible while
+    // publishing the rest of the new runtime configuration.
     let api_port = TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -565,7 +574,82 @@ async fn successful_reload_publishes_new_fake_ip_dns_owner() {
         .port();
     let temp = tempfile::tempdir().expect("failed to create reload test directory");
     let initial = temp.path().join("initial.yaml");
-    let candidate = temp.path().join("new-dns-range.yaml");
+    let candidate = temp.path().join("same-dns-range.yaml");
+    write_loopback_fake_ip_config(
+        &initial, api_port, socks_port, dns_port, "global",
+    );
+    write_loopback_fake_ip_config_with_range(
+        &candidate,
+        api_port,
+        socks_port,
+        dns_port,
+        "rule",
+        "198.18.0.0/24",
+    );
+
+    let cwd = temp.path().to_path_buf();
+    let runtime = std::thread::spawn(move || {
+        clash_lib::start_scaffold(Options {
+            config: Config::File(initial.to_string_lossy().to_string()),
+            cwd: Some(cwd.to_string_lossy().to_string()),
+            rt: None,
+            log_file: None,
+            config_path: Some(initial.to_string_lossy().to_string()),
+        })
+        .expect("failed starting loopback Fake-IP runtime");
+    });
+    wait_port_ready(api_port);
+    wait_port_ready(socks_port);
+
+    let before = query_loopback_fake_ip(dns_port, "switch.reload.invalid").await;
+    assert_eq!(&before.octets()[..2], &[198, 18]);
+
+    let configs_url = format!("http://127.0.0.1:{api_port}/configs");
+    let put = hyper::Request::builder()
+        .uri(&configs_url)
+        .method(http::Method::PUT)
+        .header(hyper::header::CONTENT_TYPE, "application/json")
+        .body(Full::new(Bytes::from(r#"{"path":"same-dns-range.yaml"}"#)))
+        .unwrap();
+    let response = send_http_request(configs_url.parse().unwrap(), put)
+        .await
+        .expect("failed requesting successful same-range reload");
+    assert_eq!(response.status(), http::StatusCode::NO_CONTENT);
+
+    let after = query_loopback_fake_ip(dns_port, "switch.reload.invalid").await;
+    assert_eq!(after, before, "reload must preserve the active DNS mapping");
+    let next = query_loopback_fake_ip(dns_port, "next.reload.invalid").await;
+    assert_eq!(&next.octets()[..2], &[198, 18]);
+    assert_ne!(
+        next, before,
+        "new DNS owner should keep the shared allocation state"
+    );
+
+    assert!(clash_lib::shutdown());
+    runtime.join().expect("runtime thread panicked");
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[serial_test::serial]
+async fn fake_ip_range_change_reload_is_rejected_without_retiring_active_owner() {
+    let api_port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let socks_port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let dns_port = std::net::UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let temp = tempfile::tempdir().expect("failed to create reload test directory");
+    let initial = temp.path().join("initial.yaml");
+    let candidate = temp.path().join("changed-dns-range.yaml");
     write_loopback_fake_ip_config(
         &initial, api_port, socks_port, dns_port, "global",
     );
@@ -592,24 +676,32 @@ async fn successful_reload_publishes_new_fake_ip_dns_owner() {
     wait_port_ready(api_port);
     wait_port_ready(socks_port);
 
-    let before = query_loopback_fake_ip(dns_port, "switch.reload.invalid").await;
-    assert_eq!(&before.octets()[..2], &[198, 18]);
-
+    let original_ip =
+        query_loopback_fake_ip(dns_port, "range-change.reload.invalid").await;
+    assert_eq!(&original_ip.octets()[..2], &[198, 18]);
     let configs_url = format!("http://127.0.0.1:{api_port}/configs");
     let put = hyper::Request::builder()
         .uri(&configs_url)
         .method(http::Method::PUT)
         .header(hyper::header::CONTENT_TYPE, "application/json")
-        .body(Full::new(Bytes::from(r#"{"path":"new-dns-range.yaml"}"#)))
+        .body(Full::new(Bytes::from(
+            r#"{"path":"changed-dns-range.yaml"}"#,
+        )))
         .unwrap();
     let response = send_http_request(configs_url.parse().unwrap(), put)
         .await
-        .expect("failed requesting successful DNS policy reload");
-    assert_eq!(response.status(), http::StatusCode::NO_CONTENT);
+        .expect("failed requesting Fake-IP range reload");
+    assert_eq!(response.status(), http::StatusCode::INTERNAL_SERVER_ERROR);
 
-    let after = query_loopback_fake_ip(dns_port, "switch.reload.invalid").await;
-    assert_eq!(&after.octets()[..2], &[198, 19]);
-    assert_ne!(after, before, "old resolver must not serve the new runtime");
+    assert_eq!(
+        query_loopback_fake_ip(dns_port, "range-change.reload.invalid").await,
+        original_ip,
+        "rejected range change must leave the existing DNS owner available"
+    );
+    let next_ip =
+        query_loopback_fake_ip(dns_port, "range-change-next.reload.invalid").await;
+    assert_eq!(&next_ip.octets()[..2], &[198, 18]);
+    assert_ne!(next_ip, original_ip);
 
     assert!(clash_lib::shutdown());
     runtime.join().expect("runtime thread panicked");
@@ -643,15 +735,14 @@ async fn failed_controller_reload_preserves_active_fake_ip_dns_owner() {
     write_loopback_fake_ip_config(
         &initial, api_port, socks_port, dns_port, "global",
     );
-    // A rejected replacement must not leak its different DNS policy into
-    // the still-active runtime.
+    // The controller bind failure must reach the regular reload rollback path.
     write_loopback_fake_ip_config_with_range(
         &candidate,
         blocked_port,
         socks_port,
         dns_port,
         "rule",
-        "198.19.0.0/24",
+        "198.18.0.0/24",
     );
 
     let cwd = temp.path().to_path_buf();
@@ -740,15 +831,21 @@ async fn failed_data_plane_reload_preserves_active_fake_ip_dns_owner() {
         blocked_port,
         dns_port,
         "rule",
-        "198.19.0.0/24",
+        "198.18.0.0/24",
     );
+    let candidate_config = std::fs::read_to_string(&candidate).unwrap();
+    let candidate_config = candidate_config.replace(
+        "  fake-ip-range: 198.18.0.0/24\n",
+        "  fake-ip-range: 198.18.0.0/24\n  fake-ip-ttl: 60\n",
+    );
+    std::fs::write(&candidate, candidate_config).unwrap();
     write_loopback_fake_ip_config_with_range(
         &recovery,
         api_port,
         socks_port,
         dns_port,
         "rule",
-        "198.19.0.0/24",
+        "198.18.0.0/24",
     );
 
     let cwd = temp.path().to_path_buf();
@@ -786,9 +883,8 @@ async fn failed_data_plane_reload_preserves_active_fake_ip_dns_owner() {
             .await
             .expect("failed to request data-plane reload")
     });
-    // The replacement DNS listener can bind before the failing SOCKS
-    // listener completes its readiness check. Sample that window when it
-    // exists; some platforms reject the occupied SOCKS bind immediately.
+    // The candidate uses the same address range, but a different answer TTL.
+    // Seeing TTL 60 before readiness would prove that its DNS owner was exposed.
     let start = tokio::time::Instant::now();
     let mut probes = 0_usize;
     let mut api_probes = 0_usize;
@@ -796,16 +892,14 @@ async fn failed_data_plane_reload_preserves_active_fake_ip_dns_owner() {
     let mut leaked_control_answer = false;
     while !reloading.is_finished() && start.elapsed() < Duration::from_secs(3) {
         probes += 1;
-        if let Ok(Ok(ip)) = tokio::time::timeout(
+        if let Ok(Ok((_, ttl))) = tokio::time::timeout(
             Duration::from_millis(40),
-            query_loopback_fake_ip_result(dns_port, "transient.reload.invalid"),
+            query_loopback_fake_ip_answer(dns_port, "transient.reload.invalid"),
         )
         .await
         {
-            leaked_candidate_answer |= ip.octets()[..2] == [198, 19];
+            leaked_candidate_answer |= ttl == 60;
         }
-        // The replacement controller can be ready *before* the data plane.
-        // Its /dns/query route must also reject unpublished resolver policy.
         if probes == 1 || probes.is_multiple_of(3) {
             api_probes += 1;
             let control_url: hyper::Uri = format!(
@@ -830,8 +924,10 @@ async fn failed_data_plane_reload_preserves_active_fake_ip_dns_owner() {
                 )
                 .await
             {
+                let body: serde_json::Value =
+                    serde_json::from_slice(&body.to_bytes()).unwrap_or_default();
                 leaked_control_answer |=
-                    String::from_utf8_lossy(&body.to_bytes()).contains("198.19.");
+                    body["Answer"][0]["TTL"].as_u64() == Some(60);
             }
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -845,16 +941,16 @@ async fn failed_data_plane_reload_preserves_active_fake_ip_dns_owner() {
     if probes > 0 {
         assert!(
             api_probes > 0,
-            "candidate controller was not probed during the observed reload window"
+            "controller DNS was not probed during reload"
         );
     }
     assert!(
         !leaked_candidate_answer,
-        "candidate Fake-IP policy served a DNS answer before the failed reload rolled back"
+        "candidate Fake-IP TTL appeared on the DNS listener before commit"
     );
     assert!(
         !leaked_control_answer,
-        "candidate controller API returned its DNS policy before the failed reload rolled back"
+        "candidate Fake-IP TTL appeared in Controller DNS before commit"
     );
 
     // Even when the platform reports the bind failure before an in-flight
@@ -884,9 +980,12 @@ async fn failed_data_plane_reload_preserves_active_fake_ip_dns_owner() {
         control_body.contains("198.18."),
         "restored controller did not use the active Fake-IP owner: {control_body}"
     );
-    assert!(
-        !control_body.contains("198.19."),
-        "failed reload left candidate Fake-IP policy in the controller: {control_body}"
+    let control_response: serde_json::Value =
+        serde_json::from_slice(control_body.as_bytes()).unwrap();
+    assert_ne!(
+        control_response["Answer"][0]["TTL"].as_u64(),
+        Some(60),
+        "failed reload left candidate TTL in the Controller DNS response"
     );
     wait_port_ready(api_port);
     wait_port_ready(socks_port);
@@ -922,11 +1021,9 @@ async fn failed_data_plane_reload_preserves_active_fake_ip_dns_owner() {
     let recovered_ip =
         query_loopback_fake_ip(dns_port, "original.reload.invalid").await;
     assert_eq!(
-        &recovered_ip.octets()[..2],
-        &[198, 19],
-        "successful reload after rollback must publish its new DNS owner"
+        recovered_ip, original_ip,
+        "successful same-range reload after rollback must preserve active mappings"
     );
-    assert_ne!(recovered_ip, original_ip);
 
     assert!(clash_lib::shutdown());
     runtime.join().expect("runtime thread panicked");

@@ -5,7 +5,7 @@ use std::{
 
 use tracing::{debug, info, warn};
 
-use super::components::RuntimeComponents;
+use super::components::{FakeIpRuntimeSettings, RuntimeComponents};
 #[cfg(feature = "tun")]
 use super::network::RuntimeNetworkConfig;
 use crate::{
@@ -142,6 +142,15 @@ pub(super) async fn create_components(
     config: InternalConfig,
     activate_network: bool,
 ) -> Result<RuntimeComponents> {
+    create_components_with_cache_store(cwd, config, activate_network, None).await
+}
+
+pub(super) async fn create_components_with_cache_store(
+    cwd: PathBuf,
+    config: InternalConfig,
+    activate_network: bool,
+    inherited_cache_store: Option<profile::ThreadSafeCacheFile>,
+) -> Result<RuntimeComponents> {
     #[cfg(target_os = "macos")]
     validate_protected_candidate_geo_data(&cwd, &config, activate_network)?;
     let ipv6_allowed = !config.tun.enable || config.tun.gateway_v6.is_some();
@@ -176,10 +185,25 @@ pub(super) async fn create_components(
     let network_path_source = crate::proxy::utils::NetworkPathSource::default();
 
     debug!("initializing cache store");
-    let cache_store = profile::ThreadSafeCacheFile::new(
-        cwd.join("cache.db").as_path().to_str().unwrap(),
-        config.profile.store_selected,
-    );
+    let store_fake_ip = config.dns.store_fake_ip;
+    let fake_ip_settings =
+        (config.dns.enhance_mode == def::DNSMode::FakeIp).then(|| {
+            FakeIpRuntimeSettings {
+                range: config.dns.fake_ip_range,
+                range6: config.dns.fake_ip_range6,
+                reserved_ips: config.dns.tun_reserved_ips.clone(),
+            }
+        });
+    let cache_store = match inherited_cache_store {
+        Some(cache_store) => {
+            cache_store.for_reload_candidate(config.profile.store_selected)
+        }
+        None => profile::ThreadSafeCacheFile::new_with_fake_ip_persistence(
+            cwd.join("cache.db").as_path().to_str().unwrap(),
+            config.profile.store_selected,
+            store_fake_ip,
+        ),
+    };
 
     let system_resolver = Arc::new(
         SystemResolver::new_with_ipv6(config.general.ipv6, config.dns.dns_ipv6)
@@ -548,6 +572,8 @@ pub(super) async fn create_components(
     info!("all components initialized");
     Ok(RuntimeComponents {
         cache_store,
+        store_fake_ip,
+        fake_ip_settings,
         dns_resolver,
         control_plane_dns_resolver,
         outbound_manager,
