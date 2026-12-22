@@ -51,4 +51,51 @@ mod tests {
         let current_exe = std::env::current_exe().unwrap();
         assert_eq!(path.unwrap(), current_exe.to_str().unwrap());
     }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[cfg_attr(
+        all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")),
+        ignore = "cross runs ARM tests under QEMU; process ownership needs native Linux /proc"
+    )]
+    fn test_get_find_unconnected_udp_socket_with_destination() {
+        let receiver = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let destination = receiver.local_addr().unwrap();
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.send_to(b"probe", destination).unwrap();
+        let source = socket.local_addr().unwrap();
+
+        let path = super::find_process_name(
+            Some(source),
+            Some(destination),
+            crate::NetworkProtocol::UDP,
+        );
+
+        let current_exe = std::env::current_exe().unwrap();
+        assert_eq!(path.as_deref(), Some(current_exe.to_str().unwrap()));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[cfg_attr(
+        all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")),
+        ignore = "cross runs ARM tests under QEMU; process ownership needs native Linux /proc"
+    )]
+    fn test_get_find_connected_udp_socket_with_destination() {
+        let receiver = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let destination = receiver.local_addr().unwrap();
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.connect(destination).unwrap();
+        socket.send(b"probe").unwrap();
+        let source = socket.local_addr().unwrap();
+
+        let path = super::find_process_name(
+            Some(source),
+            Some(destination),
+            crate::NetworkProtocol::UDP,
+        );
+
+        let current_exe = std::env::current_exe().unwrap();
+        assert_eq!(path.as_deref(), Some(current_exe.to_str().unwrap()));
+    }
 }
