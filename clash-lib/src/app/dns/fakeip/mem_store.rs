@@ -1,4 +1,8 @@
-use std::{collections::HashMap, net::IpAddr};
+use std::{
+    collections::HashMap,
+    net::IpAddr,
+    time::{Duration, Instant},
+};
 
 use async_trait::async_trait;
 
@@ -7,6 +11,7 @@ use super::{IpFamily, Store};
 pub struct InMemStore {
     itoh: HashMap<IpAddr, String>,
     htoi: HashMap<(String, IpFamily), IpAddr>,
+    leases: HashMap<IpAddr, Option<Instant>>,
 }
 
 impl InMemStore {
@@ -16,6 +21,7 @@ impl InMemStore {
         Self {
             itoh: HashMap::with_capacity(initial_capacity),
             htoi: HashMap::with_capacity(initial_capacity),
+            leases: HashMap::with_capacity(initial_capacity),
         }
     }
 
@@ -55,6 +61,19 @@ impl Store for InMemStore {
         Some(ip)
     }
 
+    async fn get_by_host_and_renew_lease(
+        &mut self,
+        host: &str,
+        family: IpFamily,
+        lease_duration: Duration,
+    ) -> Option<IpAddr> {
+        let ip = self.get_by_host(host, family).await?;
+        self.leases
+            .insert(ip, Instant::now().checked_add(lease_duration));
+        Some(ip)
+    }
+
+    #[cfg(test)]
     async fn pub_by_host(&mut self, host: &str, family: IpFamily, ip: IpAddr) {
         self.insert_pair(host, family, ip);
     }
@@ -70,8 +89,43 @@ impl Store for InMemStore {
         Some(host.clone())
     }
 
+    #[cfg(test)]
     async fn put_by_ip(&mut self, ip: IpAddr, host: &str) {
         self.insert_pair(host, IpFamily::of(ip), ip);
+    }
+
+    async fn try_assign(
+        &mut self,
+        ip: IpAddr,
+        host: &str,
+        family: IpFamily,
+        lease_duration: Duration,
+    ) -> bool {
+        let key = (host.to_string(), family);
+        let current_host = self.itoh.get(&ip).map(String::as_str);
+        let current_ip = self.htoi.get(&key).copied();
+
+        if current_host == Some(host) && current_ip == Some(ip) {
+            self.leases
+                .insert(ip, Instant::now().checked_add(lease_duration));
+            return true;
+        }
+
+        let ip_is_referenced = current_host.is_some() || current_ip == Some(ip);
+        let now = Instant::now();
+        match self.leases.get(&ip).copied() {
+            Some(None) => return false,
+            Some(Some(expires_at)) if expires_at > now => return false,
+            None if ip_is_referenced => {
+                self.leases.insert(ip, now.checked_add(lease_duration));
+                return false;
+            }
+            _ => {}
+        }
+
+        self.insert_pair(host, family, ip);
+        self.leases.insert(ip, now.checked_add(lease_duration));
+        true
     }
 
     async fn del_by_host(&mut self, host: &str, family: IpFamily) {
