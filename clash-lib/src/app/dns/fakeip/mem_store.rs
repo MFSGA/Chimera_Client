@@ -1,17 +1,23 @@
 use std::{
     collections::HashMap,
     net::IpAddr,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 use async_trait::async_trait;
 
-use super::{IpFamily, Store};
+use super::{AssignmentResult, IpFamily, Store};
 
 pub struct InMemStore {
     itoh: HashMap<IpAddr, String>,
     htoi: HashMap<(String, IpFamily), IpAddr>,
     leases: HashMap<IpAddr, Option<Instant>>,
+    assign_attempt_counter: Option<Arc<AtomicUsize>>,
+    availability_generation: u64,
 }
 
 impl InMemStore {
@@ -22,7 +28,15 @@ impl InMemStore {
             itoh: HashMap::with_capacity(initial_capacity),
             htoi: HashMap::with_capacity(initial_capacity),
             leases: HashMap::with_capacity(initial_capacity),
+            assign_attempt_counter: None,
+            availability_generation: 0,
         }
+    }
+
+    #[cfg(test)]
+    pub fn with_assign_attempt_counter(mut self, counter: Arc<AtomicUsize>) -> Self {
+        self.assign_attempt_counter = Some(counter);
+        self
     }
 
     /// Insert or update a bidirectional mapping `host <-> ip`, ensuring that
@@ -42,9 +56,14 @@ impl InMemStore {
         }
         self.itoh.insert(ip, host.to_string());
         self.htoi.insert(key, ip);
+        self.availability_generation = self.availability_generation.wrapping_add(1);
     }
 
-    fn renew_lease(&mut self, ip: IpAddr, lease_duration: Duration) {
+    fn renew_lease(
+        &mut self,
+        ip: IpAddr,
+        lease_duration: Duration,
+    ) -> Option<Instant> {
         let now = Instant::now();
         let requested_deadline = now.checked_add(lease_duration);
         let deadline = match self.leases.get(&ip).copied() {
@@ -55,6 +74,7 @@ impl InMemStore {
             None => requested_deadline,
         };
         self.leases.insert(ip, deadline);
+        deadline
     }
 }
 
@@ -114,6 +134,8 @@ impl Store for InMemStore {
         // the entry is stale.
         if self.htoi.get(&(host.clone(), IpFamily::of(ip))).copied() != Some(ip) {
             self.itoh.remove(&ip);
+            self.availability_generation =
+                self.availability_generation.wrapping_add(1);
             return None;
         }
         Some(host.clone())
@@ -131,30 +153,58 @@ impl Store for InMemStore {
         family: IpFamily,
         lease_duration: Duration,
     ) -> bool {
+        matches!(
+            self.try_assign_with_retry_at(ip, host, family, lease_duration)
+                .await,
+            AssignmentResult::Assigned
+        )
+    }
+
+    async fn try_assign_with_retry_at(
+        &mut self,
+        ip: IpAddr,
+        host: &str,
+        family: IpFamily,
+        lease_duration: Duration,
+    ) -> AssignmentResult {
+        if let Some(counter) = &self.assign_attempt_counter {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
         let key = (host.to_string(), family);
         let current_host = self.itoh.get(&ip).map(String::as_str);
         let current_ip = self.htoi.get(&key).copied();
 
         if current_host == Some(host) && current_ip == Some(ip) {
             self.renew_lease(ip, lease_duration);
-            return true;
+            return AssignmentResult::Assigned;
         }
 
         let ip_is_referenced = current_host.is_some() || current_ip == Some(ip);
         let now = Instant::now();
         match self.leases.get(&ip).copied() {
-            Some(None) => return false,
-            Some(Some(expires_at)) if expires_at > now => return false,
+            Some(None) => {
+                return AssignmentResult::Occupied { retry_at: None };
+            }
+            Some(Some(expires_at)) if expires_at > now => {
+                return AssignmentResult::Occupied {
+                    retry_at: Some(expires_at),
+                };
+            }
             None if ip_is_referenced => {
-                self.renew_lease(ip, lease_duration);
-                return false;
+                return AssignmentResult::Occupied {
+                    retry_at: self.renew_lease(ip, lease_duration),
+                };
             }
             _ => {}
         }
 
         self.insert_pair(host, family, ip);
         self.renew_lease(ip, lease_duration);
-        true
+        AssignmentResult::Assigned
+    }
+
+    async fn availability_generation(&mut self) -> Option<u64> {
+        Some(self.availability_generation)
     }
 
     async fn del_by_host(&mut self, host: &str, family: IpFamily) {
@@ -162,6 +212,8 @@ impl Store for InMemStore {
             && self.itoh.get(&ip).map(String::as_str) == Some(host)
         {
             self.itoh.remove(&ip);
+            self.availability_generation =
+                self.availability_generation.wrapping_add(1);
         }
     }
 
