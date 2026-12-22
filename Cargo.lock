@@ -612,7 +612,7 @@ dependencies = [
 
 [[package]]
 name = "chimera-hy2-core-perf-client"
-version = "0.29.1"
+version = "0.30.0"
 dependencies = [
  "chimera-transport-bench-bootstrap",
  "clash-lib",
@@ -620,7 +620,7 @@ dependencies = [
 
 [[package]]
 name = "chimera-hy2-perf-client"
-version = "0.29.1"
+version = "0.30.0"
 dependencies = [
  "chimera-minimal-client-bootstrap",
  "clash-lib",
@@ -628,7 +628,7 @@ dependencies = [
 
 [[package]]
 name = "chimera-hy2-protocol-perf-client"
-version = "0.29.1"
+version = "0.30.0"
 dependencies = [
  "anyhow",
  "chimera-hysteria2-core",
@@ -641,7 +641,7 @@ dependencies = [
 
 [[package]]
 name = "chimera-hysteria2-core"
-version = "0.29.1"
+version = "0.30.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -661,14 +661,14 @@ dependencies = [
 
 [[package]]
 name = "chimera-minimal-client-bootstrap"
-version = "0.29.1"
+version = "0.30.0"
 dependencies = [
  "clash-lib",
 ]
 
 [[package]]
 name = "chimera-reality-core"
-version = "0.29.1"
+version = "0.30.0"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
@@ -686,7 +686,7 @@ dependencies = [
 
 [[package]]
 name = "chimera-reality-core-perf-client"
-version = "0.29.1"
+version = "0.30.0"
 dependencies = [
  "chimera-transport-bench-bootstrap",
  "clash-lib",
@@ -694,7 +694,7 @@ dependencies = [
 
 [[package]]
 name = "chimera-reality-perf-client"
-version = "0.29.1"
+version = "0.30.0"
 dependencies = [
  "chimera-minimal-client-bootstrap",
  "clash-lib",
@@ -702,7 +702,7 @@ dependencies = [
 
 [[package]]
 name = "chimera-reality-protocol-perf-client"
-version = "0.29.1"
+version = "0.30.0"
 dependencies = [
  "anyhow",
  "chimera-reality-core",
@@ -712,7 +712,7 @@ dependencies = [
 
 [[package]]
 name = "chimera-transport-bench-bootstrap"
-version = "0.29.1"
+version = "0.30.0"
 dependencies = [
  "anyhow",
  "bytes",
