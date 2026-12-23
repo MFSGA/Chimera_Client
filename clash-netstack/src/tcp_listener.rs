@@ -1,6 +1,6 @@
 use crate::{
     Packet, device::NetstackDevice, fragment::FragmentReassembler, packet::IpPacket,
-    ring_buffer::LockFreeRingBuffer, stack::IfaceEvent, tcp_stream::TcpStream,
+    ring_buffer::RingBuffer, stack::IfaceEvent, tcp_stream::TcpStream,
 };
 use futures::task::AtomicWaker;
 use log::{debug, error, trace, warn};
@@ -168,9 +168,9 @@ fn record_last_tcp_packet(
 }
 
 pub(crate) struct TcpStreamHandle {
-    pub(crate) recv_buffer: LockFreeRingBuffer,
+    pub(crate) recv_buffer: RingBuffer,
     pub(crate) recv_waker: AtomicWaker,
-    pub(crate) send_buffer: LockFreeRingBuffer,
+    pub(crate) send_buffer: RingBuffer,
     pub(crate) send_waker: AtomicWaker,
 
     /// Set by the relay task through TcpStream::drop when the app-side stream
@@ -193,13 +193,9 @@ pub(crate) struct TcpStreamHandle {
 impl TcpStreamHandle {
     pub fn new() -> Self {
         Self {
-            recv_buffer: LockFreeRingBuffer::new(
-                DEFAULT_TCP_RECV_BUFFER_SIZE as usize,
-            ),
+            recv_buffer: RingBuffer::new(DEFAULT_TCP_RECV_BUFFER_SIZE as usize),
             recv_waker: AtomicWaker::new(),
-            send_buffer: LockFreeRingBuffer::new(
-                DEFAULT_TCP_SEND_BUFFER_SIZE as usize,
-            ),
+            send_buffer: RingBuffer::new(DEFAULT_TCP_SEND_BUFFER_SIZE as usize),
             send_waker: AtomicWaker::new(),
             socket_dropped: AtomicBool::new(false),
             socket_closed: AtomicBool::new(false),
