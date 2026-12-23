@@ -101,3 +101,11 @@ S01 准入必须满足：金标准用例在目标 HEAD 实际运行；未知新�
 - PR #107 在 2026-11-08 06:20:34 PST 已合并为 `master` `redacted-client-snapshot-1279`。该提交与原 PR HEAD `redacted-client-snapshot-0925` 的 Git tree 相同，虽提交历史 SHA 不同，但七项 DNS 变更的最终源码已进入远端 `master`。
 - 此 TTL 切片原本地提交 `7b9b2bb4649fa14836e21e4528756dadf7ef5510` 保留；已在独立分支 `codex/dns-fake-ip-ttl-post-merge-20261108` 上以新 `master` 为直接父提交单独签名移植（最终 SHA 以该分支 HEAD 为准），不重放 PR #107 已合并的七项提交。
 - 此后续提交与 PR #107 是不同审查对象，不能继承后者的 GitHub Verified、CI、Reviewer 或维护者决定；必须独立核验最终 SHA、运行相关测试并获得 L2 审查/批准。未授权修改本机 DNS、路由、TUN 或进行物理 NIC/utun 抓包。
+
+## 2026-12-23 精简候选的 DNS 域名策略
+
+以 v0.29.2 为基线。YAML 的 nameserver-policy 可用一个键将多个普通域名指向单一上游，例如 `'example.com,other.test': 192.0.2.53`。域名经 Hickory 转成小写 ASCII，支持 IDNA 和原有通配符。程序内部配置仍使用独立键。
+
+无序策略表无法按声明顺序覆盖。空项、空白、大小写或 IDNA 别名冲突，以及 `+.example.com` 与 `example.com` 等写入同一匹配位置的组合会被拒绝。升级前应消除冲突。本候选不包含已发布 v0.30.0 的多上游列表、GeoSite、代理节点 DNS 策略、macOS DNS 更新保护、Fake-IP 租约恢复和 TUN 队列改动。已有用户切换前需检查配置与隐私要求。
+
+定向验证可运行 `cargo test --locked -p clash-lib --lib --test dns_config_tests -- nameserver_policy reality dns`。模拟上游测试不覆盖实际设备出口。

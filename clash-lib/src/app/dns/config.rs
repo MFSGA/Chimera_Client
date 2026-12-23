@@ -20,6 +20,88 @@ use std::{
 use tracing::warn;
 use url::Url;
 
+fn valid_nameserver_policy_domain(domain: &str) -> bool {
+    let (parts, valid) = trie::valid_and_split_domain(domain);
+    if !valid || domain.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let Some(parts) = parts else {
+        return false;
+    };
+    parts.iter().enumerate().all(|(index, part)| {
+        (!part.contains('*') || *part == "*")
+            && (!part.contains('+')
+                || (index == 0 && *part == "+" && parts.len() > 1))
+    })
+}
+
+/// Normalize an accepted DNS selector to the ASCII wire representation used
+/// by Hickory query names. Wildcard labels remain syntax markers; ordinary
+/// labels pass through Hickory's IDNA conversion one label at a time.
+fn normalize_dns_domain_pattern(domain: &str) -> Option<String> {
+    if !valid_nameserver_policy_domain(domain) {
+        return None;
+    }
+
+    domain
+        .split('.')
+        .enumerate()
+        .map(|(index, label)| match label {
+            "*" | "+" => Some(label.to_owned()),
+            "" if index == 0 => Some(String::new()),
+            _ => {
+                let ascii =
+                    hickory_proto::rr::Name::from_utf8(label).ok()?.to_ascii();
+                let ascii = ascii.trim_end_matches('.');
+                // A single selector label must not expand into several
+                // labels (for example through a Unicode dot separator).
+                (!ascii.is_empty() && !ascii.contains('.'))
+                    .then(|| ascii.to_ascii_lowercase())
+            }
+        })
+        .collect::<Option<Vec<_>>>()
+        .map(|labels| labels.join("."))
+}
+
+/// Programmatic configs contain individual selectors, never YAML groups.
+pub(crate) fn normalize_policy(
+    policy: HashMap<String, NameServer>,
+) -> Result<HashMap<String, NameServer>, Error> {
+    let mut normalized = HashMap::new();
+    for (selector, ns) in policy {
+        insert_policy(&mut normalized, &selector, ns)?;
+    }
+    Ok(normalized)
+}
+
+fn insert_policy(
+    policy: &mut HashMap<String, NameServer>,
+    selector: &str,
+    ns: NameServer,
+) -> Result<(), Error> {
+    let key = normalize_dns_domain_pattern(selector)
+        .filter(|_| !selector.contains([',', ':', '/', '\\']))
+        .ok_or_else(|| {
+            Error::InvalidConfig(
+                "DNS nameserver-policy selector uses unsupported syntax".into(),
+            )
+        })?;
+    // StringTrie inserts +.example as both example and .example.
+    // An unordered map cannot resolve conflicts by declaration order.
+    let overlaps = if let Some(root) = key.strip_prefix("+.") {
+        policy.contains_key(root) || policy.contains_key(&format!(".{root}"))
+    } else {
+        policy.contains_key(&format!("+.{}", key.strip_prefix('.').unwrap_or(&key)))
+    };
+    if overlaps || policy.contains_key(&key) {
+        return Err(Error::InvalidConfig(
+            "DNS nameserver-policy has duplicate domain selector".into(),
+        ));
+    }
+    policy.insert(key, ns);
+    Ok(())
+}
+
 #[derive(Clone, Debug)]
 pub struct NameServer {
     pub net: DNSNetMode,
@@ -224,40 +306,16 @@ impl Config {
         policy_map: &HashMap<String, String>,
     ) -> Result<HashMap<String, NameServer>, Error> {
         let mut policy = HashMap::new();
-
-        for (domain, server) in policy_map {
-            // Mihomo interprets comma-separated domain selectors and
-            // geosite/rule-set keys. Until Chimera implements those runtime
-            // semantics, inserting them as literal trie keys would silently
-            // bypass the intended DNS policy.
-            let lower = domain.to_ascii_lowercase();
-            if domain.chars().any(char::is_whitespace)
-                || domain.contains(',')
-                || lower.starts_with("geosite:")
-                || lower.starts_with("rule-set:")
-            {
-                return Err(Error::InvalidConfig(
-                    "DNS nameserver-policy selector uses unsupported syntax".into(),
-                ));
+        for (group, server) in policy_map {
+            let servers = Self::parse_nameserver(std::slice::from_ref(server))?;
+            let ns = servers.first().ok_or_else(|| {
+                Error::InvalidConfig(
+                    "DNS nameserver-policy has no usable nameserver".into(),
+                )
+            })?;
+            for selector in group.split(',') {
+                insert_policy(&mut policy, selector, ns.clone())?;
             }
-
-            let nameservers =
-                Config::parse_nameserver(std::slice::from_ref(server))?;
-
-            let Some(nameserver) = nameservers.first() else {
-                return Err(Error::InvalidConfig(format!(
-                    "DNS nameserver-policy for {domain} has no usable nameserver"
-                )));
-            };
-
-            let (_, valid) = trie::valid_and_split_domain(domain);
-            if !valid {
-                return Err(Error::InvalidConfig(format!(
-                    "DNS ResolverRule invalid domain: {}",
-                    domain
-                )));
-            }
-            policy.insert(domain.into(), nameserver.clone());
         }
         Ok(policy)
     }
@@ -656,6 +714,35 @@ mod tests {
     }
 
     #[test]
+    fn nameserver_policy_normalizes_idna_and_rejects_trie_aliases() {
+        let parse = |group: &str| {
+            Config::parse_nameserver_policy(&HashMap::from([(
+                group.to_owned(),
+                "192.0.2.53".to_owned(),
+            )]))
+        };
+        assert!(
+            parse("bücher.example,other.test")
+                .unwrap()
+                .contains_key("xn--bcher-kva.example")
+        );
+        for group in [
+            "bücher.example,xn--bcher-kva.example",
+            "+.example,example",
+            "example,+.example",
+            ".example,+.example",
+            "+.example,.example",
+            "+",
+            "bad*.test",
+        ] {
+            assert!(parse(group).is_err(), "{group}");
+        }
+        let mut internal = parse("example").unwrap();
+        internal.insert("EXAMPLE".into(), internal["example"].clone());
+        assert!(super::normalize_policy(internal).is_err());
+    }
+
+    #[test]
     fn nameserver_policy_rejects_skipped_system_entry() {
         let policy =
             HashMap::from([("example.com".to_owned(), "system".to_owned())]);
@@ -667,12 +754,9 @@ mod tests {
     }
 
     #[test]
-    fn nameserver_policy_rejects_unimplemented_compound_selectors() {
-        // Mihomo treats comma-delimited and geosite/rule-set keys as selectors;
-        // Chimera's plain domain trie must never accept them as inert literals.
+    fn nameserver_policy_rejects_unsupported_selectors() {
         for selector in [
             "example.com other.test",
-            "example.com,other.test",
             "geosite:private",
             "rule-set:private",
         ] {
@@ -691,6 +775,61 @@ mod tests {
                 "existing selector {selector:?} must remain supported"
             );
         }
+    }
+
+    #[test]
+    fn nameserver_policy_expands_comma_selectors_into_runtime_domains() {
+        let policy = HashMap::from([(
+            "EXAMPLE.com,*.other.test,+.internal.test".to_owned(),
+            "192.0.2.53".to_owned(),
+        )]);
+        let parsed = Config::parse_nameserver_policy(&policy)
+            .expect("comma-delimited domain policy should expand");
+        assert_eq!(parsed.len(), 3);
+        let mut trie = crate::common::trie::StringTrie::<bool>::new();
+        for domain in parsed.keys() {
+            assert!(trie.insert(domain, std::sync::Arc::new(true)));
+        }
+        for domain in [
+            "example.com",
+            "www.other.test",
+            "internal.test",
+            "www.internal.test",
+        ] {
+            assert!(
+                trie.search(domain).is_some(),
+                "{domain} must match an expanded policy selector"
+            );
+        }
+        assert!(trie.search("unrelated.test").is_none());
+    }
+
+    #[test]
+    fn nameserver_policy_rejects_ambiguous_or_unsupported_comma_keys() {
+        for key in [
+            "example.com,",
+            ",example.com",
+            "example.com,,other.test",
+            "example.com, other.test",
+            "example.com,geosite:private",
+            "example.com,rule-set:private",
+            "example.com,example.com",
+            "EXAMPLE.COM,example.com",
+        ] {
+            let policy = HashMap::from([(key.to_owned(), "192.0.2.53".to_owned())]);
+            assert!(
+                Config::parse_nameserver_policy(&policy).is_err(),
+                "ambiguous selector {key:?} must fail closed"
+            );
+        }
+        let policy = HashMap::from([
+            ("example.com,other.test".to_owned(), "192.0.2.53".to_owned()),
+            ("OTHER.TEST".to_owned(), "192.0.2.54".to_owned()),
+        ]);
+        assert!(
+            Config::parse_nameserver_policy(&policy).is_err(),
+            "overlapping canonical selectors must not depend on map iteration order"
+        );
     }
 
     #[cfg(any(feature = "aws-lc-rs", feature = "ring"))]
