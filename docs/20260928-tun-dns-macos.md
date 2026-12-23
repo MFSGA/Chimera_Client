@@ -127,3 +127,9 @@ System DNS 指向一个与 fake-IP 池、TUN 网关子网及 route exclusions �
 - 加强 `tun_fake_ip_real_tests`：每次执行选一个未占用的 TUN 名称、独立 fake-IP `/24` 和网关；配置 `route-all: false`、`dns-hijack: false`，只查询显式本机 DNS listener，不触碰系统 DNS。它分别用 UDP/TCP 查询两个域名，检查两种传输复用相同映射且 fake-IP 答案阶段没有新增上游 DNS 请求，再用真实 TUN 流量验证 DIRECT 和本机 SOCKS5 代理都能成功，并检查规则分发日志。测试使用本地可控 DNS/HTTP/SOCKS 服务，不依赖公共网站。
 - macOS 实机运行 `tun_fake_ip_answers_without_upstream_and_routes_direct_and_proxy`：通过（1 passed）。命令为 `cargo test -p clash-lib --features tun --test tun_fake_ip_real_tests --no-run` 后，以 root 执行生成的集成测试二进制并带 `--ignored --nocapture --test-threads=1`。本轮先检查到主机已有 root 运行的 `clash-rs`/`utun1989`；测试用了独立的 `utun4` 及动态网段，测试退出后复查只剩原有 utun 与路由，未修改系统 DNS 或默认路由。
 - `cargo test -p clash-lib --lib --features tun a_query_returns_fake_ip_without_forwarding_to_upstream`：1 passed；`cargo check -p clash-lib --features tun` 和 `cargo check -p clash-lib --no-default-features`、`cargo fmt --all -- --check` 与 `git diff --check` 通过。当前 Rust 工具链只安装了 `aarch64-apple-darwin` 目标，因此 Linux/Windows 的实机执行与交叉编译尚未验证；Windows DNS 设置和三端系统路由接入仍需各自平台验证。
+
+## 2026-12-23 TUN 下的 DNS 与普通 UDP 转发
+
+从精简候选 ae0c035a 整合 08f8771a、834411b0 和 422c4faf。开启 TUN DNS 劫持时，慢查询不再独占收包循环。最多同时处理 8 个查询，另有 32 个等待位置。查询排满时尽量返回 SERVFAIL。DNS 回复和普通 UDP 转发各自最多暂存 32 项，普通 UDP 保持入队顺序，超出容量时丢弃新包。输入关闭时取消积压任务，避免等待已阻塞的 DNS 输出。
+
+验证可运行 `cargo test --locked -p clash-lib --lib proxy::tun::datagram`。测试模拟队列饱和、恢复及输入关闭，不涉及物理网卡或系统路由。此改动不包含 Fake-IP 策略或 TTL 调整。
