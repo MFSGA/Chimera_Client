@@ -767,6 +767,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn full_udp_backlog_drops_newest_and_dns_send_cancels_on_eof() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (entered, _queries) = mpsc::unbounded_channel();
+            let resolver = Arc::new(GatedDnsResolver {
+                entered,
+                permits: Arc::new(Semaphore::new(2)),
+            });
+            let (tx, rx) = mpsc::channel(1);
+            let (dispatcher, mut output) = mpsc::channel(1);
+            let blocker = dispatcher.clone().reserve_owned().await.unwrap();
+            let (started, mut sending) = mpsc::unbounded_channel();
+            let reply: DnsHijackReplySender = Arc::new(move |_, _, _| {
+                let started = started.clone();
+                Box::pin(async move {
+                    started.send(()).unwrap();
+                    futures::future::pending::<()>().await;
+                })
+            });
+            let incoming = futures::stream::unfold(rx, |mut rx| async move {
+                rx.recv().await.map(|packet| (packet, rx))
+            });
+            let task = tokio::spawn(process_inbound_udp_packets(
+                incoming,
+                dispatcher,
+                resolver,
+                reply,
+                true,
+                vec![],
+            ));
+            let udp = |seq: u8| {
+                net_udp_packet(vec![seq], "192.0.2.10:43001", "198.51.100.8:9000")
+            };
+            for seq in 0..33 {
+                tx.send(udp(seq)).await.unwrap();
+            }
+            // The DNS send is a barrier proving all 33 datagrams were consumed.
+            tx.send(net_udp_packet(
+                dns_query("blocked.example.", RecordType::A, 19)
+                    .to_vec()
+                    .unwrap(),
+                "192.0.2.10:43000",
+                "192.0.2.53:53",
+            ))
+            .await
+            .unwrap();
+            sending.recv().await.unwrap();
+            drop(blocker);
+            for seq in 0..32u8 {
+                assert_eq!(&output.recv().await.unwrap().data[..], &[seq]);
+            }
+            tx.send(udp(99)).await.unwrap();
+            assert_eq!(&output.recv().await.unwrap().data[..], &[99]);
+            drop(tx);
+            task.await.unwrap();
+            assert!(sending.recv().await.is_none());
+        })
+        .await
+        .expect("blocked DNS output stalled UDP recovery or shutdown");
+    }
+
+    #[tokio::test]
     async fn saturated_udp_outputs_progress_independently_and_recover() {
         let (entered_tx, mut entered_rx) = mpsc::unbounded_channel();
         let permits = Arc::new(Semaphore::new(0));
