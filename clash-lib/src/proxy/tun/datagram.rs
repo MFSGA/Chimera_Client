@@ -205,6 +205,11 @@ async fn process_inbound_udp_packets<S>(
 ) where
     S: Stream<Item = watfaq_netstack::UdpPacket>,
 {
+    // Keep both outputs independently bounded. A stopped receiver must not
+    // stall the other lane or spawn unbounded work. EOF cancels queued sends.
+    const MAX_PENDING_OUTPUTS: usize = 32;
+    let mut udp_backlog = VecDeque::new();
+    let mut replies = VecDeque::<BoxFuture<'static, ()>>::new();
     tokio::pin!(incoming);
     let mut active_dns_queries = FuturesUnordered::<DnsHijackQuery>::new();
     let mut pending_dns_queries = VecDeque::<DnsHijackQuery>::new();
@@ -218,9 +223,23 @@ async fn process_inbound_udp_packets<S>(
         }
 
         tokio::select! {
-            completed = active_dns_queries.next(), if !active_dns_queries.is_empty() => {
+            _ = d_tx.closed() => break,
+            permit = d_tx.reserve(), if !udp_backlog.is_empty() => {
+                let Ok(permit) = permit else { break };
+                if let Some(packet) = udp_backlog.pop_front() {
+                    permit.send(packet);
+                }
+            }
+            _ = async {
+                if let Some(send) = replies.front_mut() {
+                    send.await;
+                }
+            }, if !replies.is_empty() => {
+                replies.pop_front();
+            }
+            completed = active_dns_queries.next(), if !active_dns_queries.is_empty() && replies.len() < MAX_PENDING_OUTPUTS => {
                 if let Some(Some((reply, source, destination))) = completed {
-                    (dns_reply_sender)(reply, source, destination).await;
+                    replies.push_back((dns_reply_sender)(reply, source, destination));
                 }
             }
             incoming_packet = incoming.next() => {
@@ -266,16 +285,14 @@ async fn process_inbound_udp_packets<S>(
                     if pending_dns_queries.len()
                         >= MAX_QUEUED_TUN_DNS_QUERIES
                     {
-                        warn!(
-                            "TUN DNS queue is full; returning SERVFAIL for the query"
-                        );
-                        if let Some(reply) = dns_queue_full_response(&pkt.data) {
-                            (dns_reply_sender)(
+                        if replies.len() == MAX_PENDING_OUTPUTS {
+                            trace!("dropping TUN DNS overload reply at capacity");
+                        } else if let Some(reply) = dns_queue_full_response(&pkt.data) {
+                            replies.push_back((dns_reply_sender)(
                                 reply,
                                 pkt.dst_addr.must_into_socket_addr(),
                                 pkt.src_addr.must_into_socket_addr(),
-                            )
-                            .await;
+                            ));
                         }
                         continue;
                     }
@@ -298,8 +315,16 @@ async fn process_inbound_udp_packets<S>(
                     continue;
                 }
 
-                if let Err(error) = d_tx.send(pkt).await {
-                    warn!("failed to send udp packet to proxy: {}", error);
+                if udp_backlog.is_empty() {
+                    match d_tx.try_send(pkt) {
+                        Ok(()) => {}
+                        Err(tokio::sync::mpsc::error::TrySendError::Full(pkt)) => udp_backlog.push_back(pkt),
+                        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => break,
+                    }
+                } else if udp_backlog.len() < MAX_PENDING_OUTPUTS {
+                    udp_backlog.push_back(pkt);
+                } else {
+                    trace!("dropping TUN UDP packet at dispatcher backlog capacity");
                 }
             }
         }
@@ -739,6 +764,119 @@ mod tests {
         assert_eq!(reply.metadata.id, 0x1234);
         assert_eq!(reply.metadata.response_code, ResponseCode::ServFail);
         assert_eq!(reply.queries.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn saturated_udp_outputs_progress_independently_and_recover() {
+        let (entered_tx, mut entered_rx) = mpsc::unbounded_channel();
+        let permits = Arc::new(Semaphore::new(0));
+        let resolver: ThreadSafeDNSResolver = Arc::new(GatedDnsResolver {
+            entered: entered_tx,
+            permits: permits.clone(),
+        });
+        let (packet_tx, packet_rx) = mpsc::channel(1);
+        let (dispatcher_tx, mut dispatcher_rx) = mpsc::channel(1);
+        let (dns_reply_tx, mut dns_reply_rx) = mpsc::channel(1);
+        let reserve_reply = dns_reply_tx.clone();
+        let reserve_udp = dispatcher_tx.clone();
+        let (sending, mut started) = mpsc::unbounded_channel();
+        let dns_reply_sender: DnsHijackReplySender =
+            Arc::new(move |data, source, destination| {
+                let dns_reply_tx = dns_reply_tx.clone();
+                let _ = sending.send(());
+                Box::pin(async move {
+                    let _ = dns_reply_tx.send((data, source, destination)).await;
+                })
+            });
+        let incoming =
+            futures::stream::unfold(packet_rx, |mut receiver| async move {
+                receiver.recv().await.map(|packet| (packet, receiver))
+            });
+        let task = tokio::spawn(process_inbound_udp_packets(
+            incoming,
+            dispatcher_tx,
+            resolver,
+            dns_reply_sender,
+            true,
+            vec![],
+        ));
+
+        let dns_request = dns_query("slow.example.", RecordType::A, 0x4d21);
+        packet_tx
+            .send(net_udp_packet(
+                dns_request.to_vec().unwrap(),
+                "192.0.2.10:43000",
+                "192.0.2.53:53",
+            ))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), entered_rx.recv())
+            .await
+            .expect("DNS resolver did not receive the hijacked query")
+            .expect("DNS resolver entry channel closed");
+
+        let ordinary_udp = net_udp_packet(
+            b"voice packet".to_vec(),
+            "192.0.2.10:43001",
+            "198.51.100.8:9000",
+        );
+        let reply_slot = reserve_reply.reserve().await.unwrap();
+        permits.add_permits(1);
+        tokio::time::timeout(Duration::from_secs(2), started.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        packet_tx.send(ordinary_udp).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), dispatcher_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        drop(reply_slot);
+        tokio::time::timeout(Duration::from_secs(2), dns_reply_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let udp_slot = reserve_udp.reserve().await.unwrap();
+        packet_tx
+            .send(net_udp_packet(
+                b"voice".to_vec(),
+                "192.0.2.10:43001",
+                "198.51.100.8:9000",
+            ))
+            .await
+            .unwrap();
+        permits.add_permits(1);
+        packet_tx
+            .send(net_udp_packet(
+                dns_request.to_vec().unwrap(),
+                "192.0.2.10:43000",
+                "192.0.2.53:53",
+            ))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), dns_reply_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        drop(udp_slot);
+        tokio::time::timeout(Duration::from_secs(2), dispatcher_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let _slot = reserve_udp.reserve().await.unwrap();
+        packet_tx
+            .send(net_udp_packet(
+                b"last".to_vec(),
+                "192.0.2.10:43001",
+                "198.51.100.8:9000",
+            ))
+            .await
+            .unwrap();
+        drop(packet_tx);
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]
