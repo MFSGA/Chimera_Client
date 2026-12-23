@@ -109,3 +109,9 @@ S01 准入必须满足：金标准用例在目标 HEAD 实际运行；未知新�
 无序策略表无法按声明顺序覆盖。空项、空白、大小写或 IDNA 别名冲突，以及 `+.example.com` 与 `example.com` 等写入同一匹配位置的组合会被拒绝。升级前应消除冲突。本候选不包含已发布 v0.30.0 的多上游列表、GeoSite、代理节点 DNS 策略、macOS DNS 更新保护、Fake-IP 租约恢复和 TUN 队列改动。已有用户切换前需检查配置与隐私要求。
 
 定向验证可运行 `cargo test --locked -p clash-lib --lib --test dns_config_tests -- nameserver_policy reality dns`。模拟上游测试不覆盖实际设备出口。
+
+## 2026-12-23 节点 DNS 初始化与重载
+
+基于 bdb1ddea 整合 15243a62 和 478be15e。默认引导 DNS 必须使用 IP 地址，不允许代理拨号或 DHCP。内部重载拒绝显式空的节点 DNS 列表。节点专用上游只要有一项初始化失败，整组返回错误，避免无提示地改变解析策略。普通上游组仍可使用剩余有效服务器。请在升级前检查各节点 DNS 上游是否可用。
+
+回归入口为 `cargo test --locked -p clash-lib --lib --test dns_config_tests -- bootstrap proxy_server_nameserver`。模拟初始化错误和超时，不代表物理网络出口验证。
