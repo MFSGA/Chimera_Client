@@ -57,7 +57,7 @@
 
 ## 固定 Client 的服务端交叉对照
 
-固定 Client B、Q4、16 业务流、API 负载、目标内容和 loopback 条件，每种 Server 五个配对样本。两端均完成全内容验证，API 均零错误。Server 实现比较使用各自实际配置和拥塞控制默认行为，未证明两边拥塞控制完全同构；因此这是当前端到端配置的实测差异，不是纯 Server 代码因果分解。
+固定 Client B、Q4、16 业务流、API 负载、目标内容和 loopback 条件，每种 Server 五个配对样本。两端均完成全内容验证，API 均零错误。据当时的配置核对记录，两组均未设置客户端 HY2 Brutal 的 `up/down` 或服务端带宽覆盖项。Chimera 使用 Quinn BBR，官方 Hysteria v2.14.0 按默认配置使用 BBR。Quinn 与 quic-go 的 BBR 实现和 QUIC 参数仍有差异，因此这里只能比较两套配置的端到端表现，无法单独归因于服务端代码。
 
 | 指标 | Chimera Server | 官方 Hysteria v2.14.0 | Chimera 相对变化 |
 |---|---:|---:|---:|
