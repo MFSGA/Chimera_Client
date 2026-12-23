@@ -104,6 +104,11 @@ pub(super) fn convert(
 
     match before {
         Some(t) => {
+            if t.strict_route {
+                return Err(Error::InvalidConfig(
+                    "tun.strict-route is not implemented; refusing to silently ignore a DNS-leak protection setting".to_owned(),
+                ));
+            }
             let (dns_hijack, dns_hijack_rules) = parse_dns_hijack(t.dns_hijack)?;
             let gateway_v6 = match (t.ipv6, t.gateway_v6) {
                 (Some(false), Some(_)) => {
@@ -122,6 +127,15 @@ pub(super) fn convert(
             }
             let mut route_exclude_address =
                 parse_routes(t.route_exclude_address, "route-exclude-address")?;
+            // The macOS route installer does not implement exclusions. Do not
+            // accept a configuration whose intended bypass routing is ignored.
+            #[cfg(target_os = "macos")]
+            if !route_exclude_address.is_empty() {
+                return Err(Error::InvalidConfig(
+                    "tun.route-exclude-address is not implemented on macOS"
+                        .to_owned(),
+                ));
+            }
 
             let inet4_route_exclude_address = parse_routes(
                 t.inet4_route_exclude_address,
@@ -134,6 +148,13 @@ pub(super) fn convert(
                 return Err(Error::InvalidConfig(
                     "parse tun inet4-route-exclude-address: IPv6 CIDR is not allowed"
                         .to_string(),
+                ));
+            }
+            #[cfg(target_os = "macos")]
+            if !inet4_route_exclude_address.is_empty() {
+                return Err(Error::InvalidConfig(
+                    "tun.inet4-route-exclude-address is not implemented on macOS"
+                        .to_owned(),
                 ));
             }
             route_exclude_address.extend(inet4_route_exclude_address);
@@ -149,6 +170,13 @@ pub(super) fn convert(
                 return Err(Error::InvalidConfig(
                     "parse tun inet6-route-exclude-address: IPv4 CIDR is not allowed"
                         .to_string(),
+                ));
+            }
+            #[cfg(target_os = "macos")]
+            if !inet6_route_exclude_address.is_empty() {
+                return Err(Error::InvalidConfig(
+                    "tun.inet6-route-exclude-address is not implemented on macOS"
+                        .to_owned(),
                 ));
             }
             route_exclude_address.extend(inet6_route_exclude_address);
@@ -202,6 +230,18 @@ mod tests {
             let tun = parse_tun(&format!("enable: true\ndevice-id: \"{value}\""));
             let converted = convert(Some(tun)).expect("tun convert should succeed");
             assert_eq!(converted.device_id, value);
+        }
+    }
+
+    #[test]
+    fn mihomo_strict_route_fails_closed_instead_of_silently_being_ignored() {
+        for key in ["strict-route", "strict_route"] {
+            let enabled = parse_tun(&format!("enable: true\n{key}: true"));
+            assert!(
+                matches!(convert(Some(enabled)), Err(crate::Error::InvalidConfig(msg)) if msg.contains("tun.strict-route"))
+            );
+            convert(Some(parse_tun(&format!("enable: true\n{key}: false"))))
+                .expect("disabled strict-route preserves existing configurations");
         }
     }
 
@@ -388,6 +428,7 @@ routes:
         }
     }
 
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn parse_route_exclude_address_variants() {
         let tun = parse_tun(
@@ -410,6 +451,34 @@ inet6-route-exclude-address:
             "192.168.0.0/16"
         );
         assert_eq!(converted.route_exclude_address[2].to_string(), "fe80::/10");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_route_exclusions_fail_closed_before_tun_startup() {
+        for field in [
+            "route-exclude-address",
+            "inet4-route-exclude-address",
+            "inet6-route-exclude-address",
+        ] {
+            let cidr = if field.starts_with("inet6") {
+                "fe80::/10"
+            } else {
+                "192.0.2.0/24"
+            };
+            for route_all in [false, true] {
+                let tun = parse_tun(&format!(
+                    "enable: true\nroute-all: {route_all}\n{field}: [{cidr}]"
+                ));
+                let err = match convert(Some(tun)) {
+                    Ok(_) => panic!("macOS must not accept ignored {field}"),
+                    Err(err) => err.to_string(),
+                };
+                assert!(err.contains(field), "{err}");
+            }
+        }
+        convert(Some(parse_tun("enable: true\nroute-exclude-address: []")))
+            .expect("empty exclusions must remain compatible");
     }
 
     #[test]

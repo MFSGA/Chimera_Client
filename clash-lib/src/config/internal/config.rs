@@ -135,6 +135,12 @@ fn validate_default_nameserver_bootstrap(
 impl Config {
     pub fn validate(self) -> Result<Self, crate::Error> {
         validate_default_nameserver_bootstrap(&self.dns.default_nameserver)?;
+        #[cfg(target_os = "macos")]
+        if self.tun.enable && !self.tun.route_exclude_address.is_empty() {
+            return Err(Error::InvalidConfig(
+                "tun.route-exclude-address is not implemented on macOS".to_owned(),
+            ));
+        }
         #[cfg(not(feature = "tun"))]
         if self.tun.enable {
             return Err(Error::InvalidConfig(
@@ -633,6 +639,22 @@ mod tests {
             DnsConfig::parse_nameserver(&["https://1.1.1.1/dns-query".to_owned()])
                 .unwrap();
         assert!(super::validate_default_nameserver_bootstrap(&parsed).is_ok());
+    }
+
+    #[cfg(all(target_os = "macos", feature = "tun"))]
+    #[test]
+    fn internal_reload_rejects_unsupported_macos_route_exclusions() {
+        let mut config = crate::Config::Str("port: 7890".to_owned())
+            .try_parse()
+            .unwrap();
+        config.tun.enable = true;
+        config
+            .tun
+            .route_exclude_address
+            .push("192.0.2.0/24".parse().unwrap());
+        assert!(
+            matches!(config.validate(), Err(crate::Error::InvalidConfig(message)) if message.contains("tun.route-exclude-address"))
+        );
     }
 
     #[test]

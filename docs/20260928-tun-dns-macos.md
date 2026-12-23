@@ -133,3 +133,9 @@ System DNS 指向一个与 fake-IP 池、TUN 网关子网及 route exclusions �
 从精简候选 ae0c035a 整合 08f8771a、834411b0 和 422c4faf。开启 TUN DNS 劫持时，慢查询不再独占收包循环。最多同时处理 8 个查询，另有 32 个等待位置。查询排满时尽量返回 SERVFAIL。DNS 回复和普通 UDP 转发各自最多暂存 32 项，普通 UDP 保持入队顺序，超出容量时丢弃新包。输入关闭时取消积压任务，避免等待已阻塞的 DNS 输出。
 
 验证可运行 `cargo test --locked -p clash-lib --lib proxy::tun::datagram`。测试模拟队列饱和、恢复及输入关闭，不涉及物理网卡或系统路由。此改动不包含 Fake-IP 策略或 TTL 调整。
+
+## 2026-12-23 TUN 路由配置校验
+
+基于 bdb1ddea 提取 e1cf4222 的 strict-route 校验并整合 8c332fd8。所有平台均拒绝启用尚未实现的 strict-route，兼容 strict_route 别名。macOS 还会拒绝非空的 route-exclude-address、inet4-route-exclude-address 和 inet6-route-exclude-address。内部重载启用 TUN 时同样检查排除列表。Linux 和 Windows 的排除路由实现保持原样。
+
+这些检查会让原先被忽略的配置报错。依赖这些路由限制的用户需先确认平台能力。可通过 `cargo test --locked -p clash-lib --lib -- route_excl strict_route` 检查转换逻辑，macOS 分支需在目标系统运行。

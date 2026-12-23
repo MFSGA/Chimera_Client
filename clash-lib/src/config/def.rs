@@ -77,6 +77,9 @@ pub struct TunConfig {
     pub inet6_route_exclude_address: Option<Vec<String>>,
     #[serde(default, alias = "route_all", alias = "auto-route")]
     pub route_all: bool,
+    /// Reject unsupported strict routing instead of silently ignoring it.
+    #[serde(default, alias = "strict_route")]
+    pub strict_route: bool,
     pub mtu: Option<u16>,
     #[serde(alias = "so_mark")]
     pub so_mark: Option<u32>,
