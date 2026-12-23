@@ -46,6 +46,8 @@ pub struct ThroughputResult {
     pub download_mbps: f64,
     pub upload_stdev_mbps: f64,
     pub download_stdev_mbps: f64,
+    pub upload_samples_mbps: Vec<f64>,
+    pub download_samples_mbps: Vec<f64>,
     pub runs: usize,
     pub total_bytes: usize,
     pub netem: Option<String>,
@@ -143,22 +145,23 @@ pub fn find_clash_rs_binary() -> std::path::PathBuf {
 }
 
 #[cfg(all(docker_test, throughput_test))]
-fn median_mbps(samples: &[std::time::Duration], payload_bytes: usize) -> f64 {
+fn samples_mbps(samples: &[std::time::Duration], payload_bytes: usize) -> Vec<f64> {
     let megabits = payload_bytes as f64 * 8.0 / 1_000_000.0;
-    let mut mbps: Vec<f64> =
-        samples.iter().map(|d| megabits / d.as_secs_f64()).collect();
-    mbps.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    mbps[mbps.len() / 2]
+    samples.iter().map(|d| megabits / d.as_secs_f64()).collect()
 }
 
 #[cfg(all(docker_test, throughput_test))]
-fn stdev_mbps(samples: &[std::time::Duration], payload_bytes: usize) -> f64 {
-    if samples.len() < 2 {
+fn median_mbps(samples: &[f64]) -> f64 {
+    let mut sorted = samples.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    sorted[sorted.len() / 2]
+}
+
+#[cfg(all(docker_test, throughput_test))]
+fn stdev_mbps(mbps: &[f64]) -> f64 {
+    if mbps.len() < 2 {
         return 0.0;
     }
-    let megabits = payload_bytes as f64 * 8.0 / 1_000_000.0;
-    let mbps: Vec<f64> =
-        samples.iter().map(|d| megabits / d.as_secs_f64()).collect();
     let mean = mbps.iter().sum::<f64>() / mbps.len() as f64;
     let var = mbps.iter().map(|x| (x - mean).powi(2)).sum::<f64>()
         / (mbps.len() - 1) as f64;
@@ -470,6 +473,9 @@ pub async fn clash_process_e2e_throughput(
         }
 
         if dest_ok {
+            let upload_samples_mbps = samples_mbps(&upload_samples, payload_bytes);
+            let download_samples_mbps =
+                samples_mbps(&download_samples, payload_bytes);
             let result = ThroughputResult {
                 label: label.to_owned(),
                 profile: current_throughput_profile_name(),
@@ -479,10 +485,12 @@ pub async fn clash_process_e2e_throughput(
                     gateway_ip.as_deref(),
                 )
                 .to_owned(),
-                upload_mbps: median_mbps(&upload_samples, payload_bytes),
-                download_mbps: median_mbps(&download_samples, payload_bytes),
-                upload_stdev_mbps: stdev_mbps(&upload_samples, payload_bytes),
-                download_stdev_mbps: stdev_mbps(&download_samples, payload_bytes),
+                upload_mbps: median_mbps(&upload_samples_mbps),
+                download_mbps: median_mbps(&download_samples_mbps),
+                upload_stdev_mbps: stdev_mbps(&upload_samples_mbps),
+                download_stdev_mbps: stdev_mbps(&download_samples_mbps),
+                upload_samples_mbps,
+                download_samples_mbps,
                 runs: RUNS,
                 total_bytes: payload_bytes,
                 netem: None,
@@ -513,8 +521,8 @@ pub async fn clash_process_e2e_throughput(
 #[cfg(all(test, docker_test, throughput_test))]
 mod throughput_metrics_tests {
     use super::{
-        clash_rs_binary_path, destination_kind, median_mbps, stdev_mbps,
-        throughput_profile_name,
+        clash_rs_binary_path, destination_kind, median_mbps, samples_mbps,
+        stdev_mbps, throughput_profile_name,
     };
 
     #[test]
@@ -557,10 +565,13 @@ mod throughput_metrics_tests {
 
     #[test]
     fn throughput_metrics_use_decimal_megabits_per_second() {
-        let samples = [std::time::Duration::from_secs(1)];
-
-        assert_eq!(median_mbps(&samples, 1_000_000), 8.0);
-        assert_eq!(stdev_mbps(&samples, 1_000_000), 0.0);
+        use std::time::Duration;
+        let times = [1, 4, 2].map(Duration::from_secs);
+        let rates = samples_mbps(&times, 1_000_000);
+        assert_eq!(median_mbps(&rates), 4.0);
+        assert_eq!(stdev_mbps(&rates[..1]), 0.0);
+        assert!((stdev_mbps(&rates) - (28.0_f64 / 3.0).sqrt()).abs() < 1e-12);
+        assert_eq!(rates, [8.0, 2.0, 4.0]);
     }
 
     #[test]
