@@ -30,9 +30,9 @@ function describeOutbound(outbound: string) {
   switch (outbound) {
     case 'DIRECT': return 'The logical outbound was DIRECT.';
     case 'REJECT': return 'The logical outbound was REJECT.';
-    case 'GLOBAL': return 'The GLOBAL selector was used. The final hop is unknown.';
+    case 'GLOBAL': return 'The logical outbound was GLOBAL. The final hop is unknown.';
     case '': return 'The logical outbound is unknown.';
-    default: return 'The outbound was a named target. The final hop is unknown.';
+    default: return 'The logical outbound was a named target. The final hop is unknown.';
   }
 }
 

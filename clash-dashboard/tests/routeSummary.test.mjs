@@ -124,3 +124,14 @@ test('only dialing and planning failures enter the failed attempts filter', () =
   ];
   assert.deepEqual(outcomes.filter(outcome => isFailedAttempt({ outcome })), ['dialFailed', 'pathPlanningFailed']);
 });
+
+test('a planned GLOBAL route does not prove that the selector ran', () => {
+  const { prompt } = summarizeRoute({
+    ...record, route: { rule: 'RuleSet ' + secret, outbound: 'GLOBAL' },
+    selectedPath: null, outcome: 'pathPlanningFailed', failureKind: 'ruleInterfaceResolutionFailed',
+  });
+  assert.match(prompt, /logical outbound was GLOBAL/);
+  assert.match(prompt, /final hop is unknown/);
+  assert.match(prompt, /required interface could not be resolved/);
+  assert.doesNotMatch(prompt, /selector was used|private|credentials/);
+});
