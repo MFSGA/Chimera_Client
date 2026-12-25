@@ -1,6 +1,5 @@
 use std::{
     io::IoSliceMut,
-    ops::DerefMut,
     sync::Arc,
     task::{Context, Poll},
 };
@@ -16,6 +15,7 @@ use quinn::{
 use rand::RngExt;
 
 type Blake2b256 = Blake2b<U32>;
+const SALT_LEN: usize = 8;
 
 struct SalamanderObfs {
     key: Vec<u8>,
@@ -38,9 +38,9 @@ impl SalamanderObfs {
     }
 
     fn encrypt(&self, data: &mut [u8]) -> Bytes {
-        let salt: [u8; 8] = rand::rng().random();
+        let salt: [u8; SALT_LEN] = rand::rng().random();
 
-        let mut output = BytesMut::with_capacity(8 + data.len());
+        let mut output = BytesMut::with_capacity(SALT_LEN + data.len());
         output.put_slice(&salt);
         self.xor_with_keystream(&salt, data);
         output.put_slice(data);
@@ -48,9 +48,9 @@ impl SalamanderObfs {
     }
 
     fn decrypt(&self, data: &mut [u8]) {
-        assert!(data.len() > 8, "salamander packet length should be > 8");
-        let (salt, payload) = data.split_at_mut(8);
+        let (salt, payload) = data.split_at_mut(SALT_LEN);
         self.xor_with_keystream(salt, payload);
+        data.copy_within(SALT_LEN.., 0);
     }
 }
 
@@ -102,20 +102,17 @@ impl AsyncUdpSocket for Salamander {
     ) -> Poll<std::io::Result<usize>> {
         let packet_count = ready!(self.inner.poll_recv(cx, bufs, meta))?;
 
-        bufs.iter_mut()
-            .zip(meta.iter_mut())
-            .take(packet_count)
-            .filter(|(_, meta)| meta.len > 8)
-            .for_each(|(buf, meta)| {
-                let packet = &mut buf.deref_mut()[..meta.len];
-                self.obfs.decrypt(packet);
-                let payload = &mut packet[8..];
-                unsafe {
-                    let slice: IoSliceMut<'_> = std::mem::transmute(payload);
-                    *buf = slice;
-                }
-                meta.len -= 8;
-            });
+        // ConnectorUdpSocket delivers one datagram per buffer. Strip the salt
+        // in place: Quinn reuses each IoSliceMut for subsequent receives.
+        for (buf, meta) in bufs.iter_mut().zip(meta).take(packet_count) {
+            if meta.len <= SALT_LEN {
+                meta.len = 0;
+            } else {
+                self.obfs.decrypt(&mut buf[..meta.len]);
+                meta.len -= SALT_LEN;
+            }
+            meta.stride = meta.len;
+        }
 
         Poll::Ready(Ok(packet_count))
     }
@@ -126,5 +123,60 @@ impl AsyncUdpSocket for Salamander {
 
     fn may_fragment(&self) -> bool {
         self.inner.may_fragment()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{future::poll_fn, time::Duration};
+
+    use tokio::{net::UdpSocket, time::timeout};
+
+    use super::*;
+    use crate::proxy::{
+        direct::datagram::OutboundDatagramImpl, transport::ConnectorUdpSocket,
+        utils::test_utils::noop::NoopResolver,
+    };
+
+    #[tokio::test]
+    async fn consecutive_datagrams_reuse_quinn_receive_buffer() {
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = udp.local_addr().unwrap();
+        let datagram = OutboundDatagramImpl::new(udp, Arc::new(NoopResolver));
+        let socket = Salamander::with_inner(
+            ConnectorUdpSocket::new(Box::new(datagram), addr),
+            b"test-key".to_vec(),
+        );
+
+        // Quinn reuses the same I/O slices while draining the socket.
+        const CAPACITY: usize = 1472;
+        let mut bytes = [0; CAPACITY];
+        let mut bufs = [IoSliceMut::new(&mut bytes)];
+        let mut meta = [RecvMeta::default()];
+        let packets: [&[u8]; 5] =
+            [&[1; 64], &[2; 1200], &[3; 1200], &[], &[4; CAPACITY - 8]];
+        for contents in packets {
+            socket
+                .try_send(&Transmit {
+                    destination: addr,
+                    ecn: None,
+                    contents,
+                    segment_size: None,
+                    src_ip: None,
+                })
+                .unwrap();
+            let count = timeout(
+                Duration::from_secs(2),
+                poll_fn(|cx| socket.poll_recv(cx, &mut bufs, &mut meta)),
+            )
+            .await
+            .expect("Salamander receive timed out")
+            .expect("Salamander receive failed");
+            assert_eq!(count, 1);
+            assert_eq!(meta[0].addr, addr);
+            assert_eq!(&bufs[0][..meta[0].len], contents);
+            assert_eq!(meta[0].stride, contents.len());
+            assert_eq!(bufs[0].len(), CAPACITY);
+        }
     }
 }
