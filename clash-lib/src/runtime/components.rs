@@ -301,7 +301,7 @@ impl RuntimeComponents {
         cwd: &std::path::Path,
         cancellation_token: tokio_util::sync::CancellationToken,
     ) -> Arc<app::api::ApiRunner> {
-        Arc::new(app::api::ApiRunner::new(
+        let listener = app::api::ApiRunner::new(
             controller_cfg,
             log_tx,
             self.inbound_manager.clone(),
@@ -318,7 +318,12 @@ impl RuntimeComponents {
             self.dns_listen.clone(),
             self.dns_enabled,
             self.ipv6_allowed,
-        ))
+        );
+        // A replacement controller can accept requests before the previous
+        // data plane stops. Bind it only to the runner it will serve.
+        #[cfg(feature = "tun")]
+        let listener = listener.with_tun_runtime(self.tun_runner.runtime.clone());
+        Arc::new(listener)
     }
 
     pub(super) fn start_all(&self) {

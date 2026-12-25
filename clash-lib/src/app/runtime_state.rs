@@ -29,6 +29,17 @@ const PATH_UNAVAILABLE_COOLDOWN: Duration = Duration::from_secs(30);
 const PATH_RECOVERY_RESPONSE_QUORUM: u32 = 3;
 const PATH_RECOVERY_STABILITY: Duration = Duration::from_secs(15);
 pub(crate) const COMPONENT_READINESS_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Controller view of the current instance's live TUN task.
+#[derive(Clone, Default, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) struct TunStatus {
+    pub enable: bool,
+    pub device: String,
+    pub auto_route: bool,
+    pub route_address: Vec<String>,
+}
+
 fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }

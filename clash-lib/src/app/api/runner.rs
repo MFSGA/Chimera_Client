@@ -98,6 +98,8 @@ fn filter_api_bind_addresses(
 }
 
 pub struct ApiRunner {
+    #[cfg(feature = "tun")]
+    tun_runtime: crate::proxy::tun::runner::TunRuntime,
     controller_cfg: Controller,
     log_source: Sender<LogEvent>,
     inbound_manager: Arc<InboundManager>,
@@ -316,6 +318,8 @@ impl ApiRunner {
     ) -> Self {
         let (ready_tx, ready_rx) = oneshot::channel();
         Self {
+            #[cfg(feature = "tun")]
+            tun_runtime: Default::default(),
             controller_cfg,
             log_source,
             inbound_manager,
@@ -336,6 +340,15 @@ impl ApiRunner {
             ready_tx: std::sync::Mutex::new(Some(ready_tx)),
             ready_rx: Mutex::new(Some(ready_rx)),
         }
+    }
+
+    #[cfg(feature = "tun")]
+    pub(crate) fn with_tun_runtime(
+        mut self,
+        runtime: crate::proxy::tun::runner::TunRuntime,
+    ) -> Self {
+        self.tun_runtime = runtime;
+        self
     }
 
     /// Wait until the API listener has completed its bind and security checks.
@@ -387,6 +400,8 @@ impl Runner for ApiRunner {
         let inbound_manager = self.inbound_manager.clone();
         let dispatcher = self.dispatcher.clone();
         let global_state = self.global_state.clone();
+        #[cfg(feature = "tun")]
+        let tun_runtime = self.tun_runtime.clone();
         let dns_resolver = self.dns_resolver.clone();
         let control_plane_dns_resolver = self.control_plane_dns_resolver.clone();
         let outbound_manager = self.outbound_manager.clone();
@@ -454,6 +469,8 @@ impl Runner for ApiRunner {
                         outbound_manager.clone(),
                         dispatcher.clone(),
                         global_state.clone(),
+                        #[cfg(feature = "tun")]
+                        tun_runtime,
                         dns_resolver.clone(),
                         control_plane_dns_resolver.clone(),
                         dns_listen_addr,

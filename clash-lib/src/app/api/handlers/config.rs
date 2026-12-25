@@ -27,6 +27,7 @@ use crate::{
         dns::{ThreadSafeDNSResolver, config::DNSListenAddr},
         inbound::manager::{InboundEndpoint, InboundManager, Ports},
         outbound::manager::{OutboundValidationResult, ThreadSafeOutboundManager},
+        runtime_state::TunStatus,
     },
     config::{
         def,
@@ -57,6 +58,8 @@ struct DnsListenInfo {
 
 #[derive(Clone)]
 struct ConfigState {
+    #[cfg(feature = "tun")]
+    tun_runtime: crate::proxy::tun::runner::TunRuntime,
     inbound_manager: Arc<InboundManager>,
     outbound_manager: ThreadSafeOutboundManager,
     dispatcher: Arc<dispatcher::Dispatcher>,
@@ -76,6 +79,7 @@ pub fn routes(
     outbound_manager: ThreadSafeOutboundManager,
     dispatcher: Arc<dispatcher::Dispatcher>,
     global_state: Arc<Mutex<GlobalState>>,
+    #[cfg(feature = "tun")] tun_runtime: crate::proxy::tun::runner::TunRuntime,
     dns_resolver: ThreadSafeDNSResolver,
     control_plane_dns_resolver: ThreadSafeDNSResolver,
     dns_listen_addr: DNSListenAddr,
@@ -95,6 +99,8 @@ pub fn routes(
             get(get_mode).put(put_mode).delete(clear_mode_override),
         )
         .with_state(ConfigState {
+            #[cfg(feature = "tun")]
+            tun_runtime,
             inbound_manager,
             outbound_manager,
             dispatcher,
@@ -111,10 +117,6 @@ pub fn routes(
 
 async fn get_configs(State(state): State<ConfigState>) -> impl IntoResponse {
     let run_mode = state.dispatcher.get_mode().await;
-    let log_level = {
-        let global_state = state.global_state.lock().await;
-        global_state.log_level
-    };
     let inbound_manager = state.inbound_manager.clone();
 
     let ports = inbound_manager.get_ports().await;
@@ -160,6 +162,7 @@ async fn get_configs(State(state): State<ConfigState>) -> impl IntoResponse {
         None
     };
 
+    let log_level = state.global_state.lock().await.log_level;
     axum::response::Json(GetConfigResponse {
         port: ports.port,
         socks_port: ports.socks_port,
@@ -169,6 +172,10 @@ async fn get_configs(State(state): State<ConfigState>) -> impl IntoResponse {
         bind_address: Some(bind_address),
         mode: Some(run_mode),
         log_level: Some(log_level),
+        #[cfg(feature = "tun")]
+        tun: state.tun_runtime.snapshot(),
+        #[cfg(not(feature = "tun"))]
+        tun: TunStatus::default(),
         ipv6: Some(state.dns_resolver.ipv6()),
         allow_lan: Some(allow_lan),
         listeners: Some(listeners),
@@ -600,6 +607,7 @@ async fn update_configs(
 #[derive(Serialize)]
 #[serde(rename_all = "kebab-case")]
 struct GetConfigResponse {
+    tun: TunStatus,
     port: Option<u16>,
     socks_port: Option<u16>,
     redir_port: Option<u16>,

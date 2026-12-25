@@ -301,8 +301,6 @@ async fn start_with_shutdown_token(
 
     let global_state = Arc::new(Mutex::new(GlobalState {
         log_level,
-        #[cfg(feature = "tun")]
-        tunnel_runner: components.tun_runner.clone(),
         dns_listener: components.dns_listener.clone(),
         reload_tx,
         network_reset_tx,
@@ -340,10 +338,6 @@ async fn start_with_shutdown_token(
 
     {
         let mut g = global_state.lock().await;
-        #[cfg(feature = "tun")]
-        {
-            g.tunnel_runner = components.tun_runner.clone();
-        }
         g.dns_listener = components.dns_listener.clone();
     }
 
@@ -711,10 +705,6 @@ async fn start_with_shutdown_token(
 
                         {
                             let mut g = global_state.lock().await;
-                            #[cfg(feature = "tun")]
-                            {
-                                g.tunnel_runner = rollback_components.tun_runner.clone();
-                            }
                             g.dns_listener = rollback_components.dns_listener.clone();
                         }
 
@@ -759,10 +749,6 @@ async fn start_with_shutdown_token(
                     }
 
                     let mut g = global_state.lock().await;
-                    #[cfg(feature = "tun")]
-                    {
-                        g.tunnel_runner = new_components.tun_runner.clone();
-                    }
                     g.dns_listener = new_components.dns_listener.clone();
 
                     *observed_tun_exclusion.write().await =

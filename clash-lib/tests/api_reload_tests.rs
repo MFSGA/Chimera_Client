@@ -142,6 +142,7 @@ async fn put_configs_reloads_runtime_from_file() {
     let initial_json: serde_json::Value = serde_json::from_slice(&initial_body)
         .expect("failed to parse initial response");
     assert_eq!(initial_json["mode"], "global");
+    assert_eq!(initial_json["tun"]["enable"], false);
 
     let mode_url = format!("http://127.0.0.1:{api_port}/configs/mode");
     let mode_override_request = hyper::Request::builder()
@@ -192,6 +193,7 @@ async fn put_configs_reloads_runtime_from_file() {
     let reloaded_json: serde_json::Value = serde_json::from_slice(&reloaded_body)
         .expect("failed to parse reloaded response");
     assert_eq!(reloaded_json["mode"], "rule");
+    assert_eq!(reloaded_json["tun"], initial_json["tun"]);
 
     let reloaded_mode_request = hyper::Request::builder()
         .uri(&mode_url)
@@ -418,6 +420,7 @@ async fn data_plane_bind_failure_restores_existing_runtime() {
         serde_json::from_slice(&body).expect("failed to parse restored config");
     assert_eq!(config["mode"], "global");
     assert_eq!(config["socks-port"], patched_socks_port);
+    assert_eq!(config["tun"]["enable"], false);
 
     drop(blocked_socks);
     assert!(clash_lib::shutdown());
@@ -442,14 +445,20 @@ async fn failed_reload_keeps_existing_runtime_available() {
     std::fs::create_dir_all(&temp_dir).expect("failed to create temp dir");
 
     let initial_config = temp_dir.join("initial.yaml");
-    let invalid_config = temp_dir.join("invalid-interface.yaml");
+    let invalid_config = temp_dir.join("invalid-network.yaml");
     write_config(&initial_config, api_port, socks_port, "global");
     write_config_with_extra(
         &invalid_config,
         api_port,
         socks_port,
         "rule",
-        "interface-name: __chimera_missing_interface__\n",
+        // The runtime interface check is compiled with the TUN backend.
+        // Without it, request a TUN that cannot be started by this build.
+        if cfg!(feature = "tun") {
+            "interface-name: __chimera_missing_interface__\n"
+        } else {
+            "tun: {enable: true}\n"
+        },
     );
 
     let cwd = temp_dir.clone();
@@ -473,7 +482,7 @@ async fn failed_reload_keeps_existing_runtime_available() {
         .method(http::Method::PUT)
         .header(hyper::header::CONTENT_TYPE, "application/json")
         .body(Full::new(Bytes::from(
-            "{\"path\":\"invalid-interface.yaml\"}",
+            "{\"path\":\"invalid-network.yaml\"}",
         )))
         .expect("failed to build PUT request");
     let put_response = send_http_request(configs_url.parse().unwrap(), put_request)
@@ -493,6 +502,10 @@ async fn failed_reload_keeps_existing_runtime_available() {
         .await
         .expect("active API stopped after failed reload");
     assert_eq!(response.status(), http::StatusCode::OK);
+    let body = response.collect().await.unwrap().to_bytes();
+    let config: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(config["mode"], "global");
+    assert_eq!(config["tun"]["enable"], false);
     wait_port_ready(socks_port);
 
     assert!(clash_lib::shutdown());

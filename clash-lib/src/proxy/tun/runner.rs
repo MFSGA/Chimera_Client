@@ -1,16 +1,18 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use futures::{FutureExt, SinkExt, StreamExt, future::BoxFuture};
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 use network_interface::NetworkInterfaceConfig;
 use tokio::sync::{Mutex as AsyncMutex, oneshot};
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::{debug, error, info, warn};
 use url::Url;
 
 use crate::{
     Error,
-    app::{dispatcher::Dispatcher, dns::ThreadSafeDNSResolver},
+    app::{
+        dispatcher::Dispatcher, dns::ThreadSafeDNSResolver, runtime_state::TunStatus,
+    },
     config::internal::config::TunConfig,
     proxy::tun::{
         datagram::handle_inbound_datagram, routes, stream::handle_inbound_stream,
@@ -88,8 +90,62 @@ struct TunInitializationConfig {
     guid: Option<u128>,
 }
 
+/// Readiness is one-shot. Reload and rollback both create a fresh runner.
+#[derive(Clone, Default)]
+pub(crate) struct TunRuntime {
+    ready: Arc<OnceLock<TunStatus>>,
+    stopped: CancellationToken,
+}
+
+impl TunRuntime {
+    fn new(parent: &CancellationToken) -> Self {
+        Self {
+            stopped: parent.child_token(),
+            ..Default::default()
+        }
+    }
+
+    pub(crate) fn snapshot(&self) -> TunStatus {
+        self.ready
+            .get()
+            .filter(|_| !self.stopped.is_cancelled())
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn publish(&self, status: TunStatus) -> Option<DropGuard> {
+        if self.stopped.is_cancelled() {
+            return None;
+        }
+        self.ready.get_or_init(|| status);
+        // Invalidate the view even on task abort or panic. This child token
+        // cannot cancel the runner or its parent.
+        Some(self.stopped.clone().drop_guard())
+    }
+}
+
+fn ready_status(cfg: &TunConfig, device: String, managed: bool) -> TunStatus {
+    // The desktop checks default routes for an empty list and individual
+    // prefixes otherwise. The route-all branch skips explicit routes.
+    let route_address = if managed && !cfg.route_all {
+        cfg.routes
+            .iter()
+            .map(|net| net.trunc().to_string())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    TunStatus {
+        enable: true,
+        device,
+        auto_route: managed && (cfg.route_all || !route_address.is_empty()),
+        route_address,
+    }
+}
+
 pub struct TunRunner {
     cfg: TunConfig,
+    pub(crate) runtime: TunRuntime,
     dispatcher: Arc<Dispatcher>,
     resolver: ThreadSafeDNSResolver,
     cancellation_token: CancellationToken,
@@ -106,11 +162,13 @@ impl TunRunner {
         cancellation_token: Option<CancellationToken>,
     ) -> Result<TunRunner, Error> {
         let (ready_tx, ready_rx) = oneshot::channel();
+        let cancellation_token = cancellation_token.unwrap_or_default();
         Ok(Self {
             cfg,
+            runtime: TunRuntime::new(&cancellation_token),
             dispatcher,
             resolver,
-            cancellation_token: cancellation_token.unwrap_or_default(),
+            cancellation_token,
             task: std::sync::Mutex::new(None),
             ready_tx: std::sync::Mutex::new(Some(ready_tx)),
             ready_rx: AsyncMutex::new(Some(ready_rx)),
@@ -183,6 +241,7 @@ impl TunRunner {
     ) -> Result<
         (
             tun_rs::AsyncDevice,
+            TunStatus,
             watfaq_netstack::NetStack,
             watfaq_netstack::TcpListener,
             watfaq_netstack::UdpSocket,
@@ -195,15 +254,21 @@ impl TunRunner {
                 "fd" => {
                     let fd = u
                         .host()
-                        .expect("tun fd must be provided")
+                        .ok_or_else(|| {
+                            Error::InvalidConfig("tun fd must be provided".into())
+                        })?
                         .to_string()
                         .parse()
                         .map_err(|x| Error::InvalidConfig(format!("tun fd {x}")))?;
                     tun_init_config.fd = Some(fd);
                 }
                 "dev" => {
-                    let dev =
-                        u.host().expect("tun dev must be provided").to_string();
+                    let dev = u
+                        .host()
+                        .ok_or_else(|| {
+                            Error::InvalidConfig("tun dev must be provided".into())
+                        })?
+                        .to_string();
                     if cfg!(target_os = "macos") && !dev.starts_with("utun") {
                         return Err(Error::InvalidConfig(format!(
                             "invalid device id: {}. tun name must be utunX",
@@ -354,8 +419,18 @@ impl TunRunner {
                 }
             };
 
+        // Read the OS name, never the configured URL (which can contain a GUID
+        // or a file descriptor). Externally supplied FDs skip route setup.
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        let status = if tun_init_config.fd.is_some() {
+            ready_status(cfg, String::new(), false)
+        } else {
+            ready_status(cfg, tun.name().unwrap_or_default(), true)
+        };
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+        let status = ready_status(cfg, String::new(), false);
         let (stack, tcp_listener, udp_socket) = watfaq_netstack::NetStack::new();
-        Ok((tun, stack, tcp_listener, udp_socket))
+        Ok((tun, status, stack, tcp_listener, udp_socket))
     }
 }
 
@@ -377,9 +452,10 @@ impl Runner for TunRunner {
         let dns_hijack = self.cfg.dns_hijack;
         let dns_hijack_rules = self.cfg.dns_hijack_rules.clone();
         let cancellation_token = self.cancellation_token.clone();
+        let runtime = self.runtime.clone();
 
         let handle = tokio::spawn(async move {
-            let (tun, stack, mut tcp_listener, udp_socket) =
+            let (tun, status, stack, mut tcp_listener, udp_socket) =
                 match TunRunner::new_internal(&cfg).await {
                     Ok(components) => components,
                     Err(error) => {
@@ -504,6 +580,13 @@ impl Runner for TunRunner {
 
             // Report readiness consistently on every platform only after the
             // TUN device, routes, stack pumps, and TCP/UDP handlers are ready.
+            let Some(_running) = runtime.publish(status) else {
+                if let Some(sender) = ready_tx.take() {
+                    let _ =
+                        sender.send(Err("TUN stopped before becoming ready".into()));
+                }
+                return Ok(());
+            };
             if let Some(sender) = ready_tx.take() {
                 let _ = sender.send(Ok(()));
             }
@@ -535,6 +618,7 @@ impl Runner for TunRunner {
 
     fn shutdown(&self) {
         info!("shutting down tun runner");
+        self.runtime.stopped.cancel();
         match routes::maybe_routes_clean_up(&self.cfg) {
             Ok(_) => {}
             Err(e) => {
@@ -555,5 +639,130 @@ impl Runner for TunRunner {
             }
         }
         .boxed()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TunConfig, TunRuntime, ready_status};
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn tun_status_is_instance_local_and_cleared_on_task_abort() {
+        let runtime = TunRuntime::default();
+        let runner = runtime.clone();
+        let (ready, wait) = tokio::sync::oneshot::channel();
+        assert!(!runtime.snapshot().enable);
+        let task = tokio::spawn(async move {
+            let cfg = TunConfig {
+                enable: true,
+                device_id: "dev://Chimera?guid=private".into(),
+                route_all: true,
+                routes: vec!["192.0.2.0/24".parse().unwrap()],
+                ..Default::default()
+            };
+            let _running =
+                runner.publish(ready_status(&cfg, "Chimera".into(), true));
+            ready.send(()).unwrap();
+            std::future::pending::<()>().await;
+        });
+        wait.await.unwrap();
+        assert_eq!(
+            serde_json::to_value(runtime.snapshot()).unwrap(),
+            json!({"enable": true, "device": "Chimera", "auto-route": true, "route-address": []})
+        );
+        assert!(!TunRuntime::default().snapshot().enable);
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_eq!(
+            serde_json::to_value(runtime.snapshot()).unwrap(),
+            json!({"enable": false, "device": "", "auto-route": false, "route-address": []})
+        );
+    }
+
+    #[test]
+    fn tun_status_stays_disabled_when_shutdown_precedes_readiness() {
+        let runtime = TunRuntime::default();
+        runtime.stopped.cancel();
+        let running = runtime.publish(ready_status(
+            &TunConfig::default(),
+            "tun0".into(),
+            true,
+        ));
+        assert!(running.is_none());
+        let status = runtime.snapshot();
+        assert!(!status.enable);
+        assert!(status.device.is_empty());
+    }
+
+    #[test]
+    fn tun_status_follows_parent_cancellation_without_stopping_siblings() {
+        let parent = super::CancellationToken::new();
+        let first = TunRuntime::new(&parent);
+        let second = TunRuntime::new(&parent);
+        let status = ready_status(&TunConfig::default(), "tun0".into(), true);
+        let guard = first.publish(status.clone()).unwrap();
+        let _running = second.publish(status).unwrap();
+        drop(guard);
+        assert!(!first.snapshot().enable);
+        assert!(!parent.is_cancelled());
+        assert!(second.snapshot().enable);
+        parent.cancel();
+        assert!(!second.snapshot().enable);
+    }
+
+    #[tokio::test]
+    async fn empty_tun_device_urls_are_rejected_before_device_creation() {
+        for id in ["dev://", "fd://"] {
+            let cfg = TunConfig {
+                enable: true,
+                device_id: id.into(),
+                ..Default::default()
+            };
+            assert!(matches!(
+                super::TunRunner::new_internal(&cfg).await,
+                Err(super::Error::InvalidConfig(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn tun_status_reports_only_routes_managed_by_the_runner() {
+        let mut cfg = TunConfig {
+            enable: true,
+            ..Default::default()
+        };
+        assert!(!ready_status(&cfg, "tun0".into(), true).auto_route);
+        cfg.routes = vec![
+            "192.0.2.42/24".parse().unwrap(),
+            "2001:db8::1/64".parse().unwrap(),
+        ];
+        let status = ready_status(&cfg, "tun0".into(), true);
+        assert!(status.auto_route);
+        assert_eq!(status.route_address, ["192.0.2.0/24", "2001:db8::/64"]);
+        let external = ready_status(&cfg, String::new(), false);
+        assert!(!external.auto_route);
+        assert!(external.route_address.is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn tun_status_for_external_fd_does_not_claim_routes_or_expose_the_fd() {
+        use std::os::{fd::IntoRawFd, unix::net::UnixDatagram};
+
+        // Supply a real, owned descriptor without creating a system interface.
+        let (device, _peer) = UnixDatagram::pair().unwrap();
+        let cfg = TunConfig {
+            enable: true,
+            device_id: format!("fd://{}", device.into_raw_fd()),
+            route_all: true,
+            ..Default::default()
+        };
+        let (_device, status, ..) =
+            super::TunRunner::new_internal(&cfg).await.unwrap();
+        assert_eq!(
+            serde_json::to_value(status).unwrap(),
+            json!({"enable": true, "device": "", "auto-route": false, "route-address": []})
+        );
     }
 }
