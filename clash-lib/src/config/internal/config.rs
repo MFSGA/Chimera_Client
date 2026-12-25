@@ -227,6 +227,7 @@ fn validate_macos_fake_ip_dns_egress(
 
 impl Config {
     pub fn validate(mut self) -> Result<Self, crate::Error> {
+        dns::config::validate_doh3_listener_feature(self.dns.listen.doh3.is_some())?;
         validate_default_nameserver_bootstrap(&self.dns.default_nameserver)?;
         #[cfg(target_os = "macos")]
         if self.tun.enable && !self.tun.route_exclude_address.is_empty() {

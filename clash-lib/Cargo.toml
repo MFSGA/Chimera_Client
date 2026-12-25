@@ -12,6 +12,7 @@ license = { workspace = true }
 # Error handing & logging
 thiserror = "2"
 anyhow = "1"
+arc-swap = "1"
 libc = "0.2"
 
 # Async
@@ -40,6 +41,8 @@ quinn = { version = "0.11", default-features = false, features = [
 h3 = { version = "0.0.8", optional = true }
 h3-quinn = { version = "0.0.10", optional = true }
 quinn-proto = { version = "0.11.14", default-features = false, optional = true }
+chimera-hysteria2-core = { path = "../crates/hysteria2-core", optional = true }
+chimera-reality-core = { path = "../crates/reality-core", default-features = false, features = ["vision"] }
 maxminddb = "0.32"
 
 hickory-net = { version = "0.26", default-features = false }
@@ -167,6 +170,7 @@ default = [
     "zero_copy",
     "tls",
     "aws-lc-rs",
+    "dns-doh3-aws-lc-rs",
     "tun",
     "port",
     "reality",
@@ -179,6 +183,8 @@ zero_copy = []
 tls = []
 
 extended-health-check = []
+transport-bench-api = ["chimera-hysteria2-core?/bench-api"]
+splice-diagnostics = ["chimera-reality-core/splice-diagnostics"]
 
 aws-lc-rs = [
     "tls",
@@ -186,6 +192,7 @@ aws-lc-rs = [
     "rustls/aws-lc-rs",
     "rustls-shadow-tls?/aws-lc-rs",
     "quinn-proto?/rustls-aws-lc-rs",
+    "chimera-hysteria2-core?/aws-lc-rs",
     "hickory-net/https-aws-lc-rs",
     "chimera-dns/aws-lc-rs",
     "dep:log",
@@ -203,6 +210,8 @@ ring = [
     "chimera-dns/ring",
     "boringtun?/ring",
 ]
+dns-doh3-aws-lc-rs = ["aws-lc-rs", "chimera-dns/doh3-aws-lc-rs"]
+dns-doh3-ring = ["ring", "chimera-dns/doh3-ring"]
 
 ws = ["tokio-tungstenite"]
 
@@ -213,11 +222,10 @@ trojan = ["tls"]
 hysteria = [
     "tls",
     "dep:quinn",
-    "dep:h3",
-    "dep:h3-quinn",
     "dep:quinn-proto",
     "dep:blake2",
     "dep:digest",
+    "dep:chimera-hysteria2-core",
 ]
 xhttp-h3 = [
     "tls",
@@ -241,7 +249,12 @@ tracing = ["tokio/tracing"]
 
 port = ["http_port", "mixed_port"]
 
-reality = ["tls", "aws-lc-rs", "dep:aws-lc-rs"]
+reality = [
+    "tls",
+    "aws-lc-rs",
+    "dep:aws-lc-rs",
+    "chimera-reality-core/reality",
+]
 vless-encryption = [
     "dep:aws-lc-rs",
     "aws-lc-rs/aws-lc-sys",
@@ -262,7 +275,7 @@ windows = { version = "0.62", features = [
 sock2proc = { path = "../vendor/sock2proc" }
 
 [target.'cfg(target_os="linux")'.dependencies]
-rtnetlink = "0.23"
+rtnetlink = "0.24"
 
 [build-dependencies]
 anyhow = "1"

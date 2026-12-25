@@ -8,6 +8,8 @@ pub use statistics_manager::{
     FlowEndReason, StatisticsManager, set_closed_flows_cap,
 };
 
+#[cfg(feature = "hysteria")]
+pub(crate) use tracked::OwnedChunkChainedStreamWrapper;
 #[cfg(all(target_os = "linux", feature = "zero_copy"))]
 pub use tracked::TrackCopy;
 pub use tracked::{

@@ -559,7 +559,7 @@ pub struct OutboundVless {
     #[serde(flatten)]
     pub common_opts: CommonConfigOptions,
     pub uuid: String,
-    /// Mihomo packet-encoding compatibility. The XUDP wire format is not yet implemented.
+    /// Mihomo UDP packet encoding. `xudp` uses VLESS Mux command framing.
     pub packet_encoding: Option<String>,
     /// Mihomo stream multiplexing settings. Parsed but not applied at runtime.
     pub smux: Option<SmuxCompat>,
@@ -912,6 +912,15 @@ pub struct OutboundHysteria2 {
     pub udp_mtu: Option<u32>,
     pub disable_mtu_discovery: Option<bool>,
     pub cwnd: Option<u64>,
+    /// Number of authenticated Hysteria2 QUIC connections. Defaults to 1 for
+    /// compatibility; use 2 for higher throughput with concurrent TCP streams.
+    #[serde(default)]
+    pub quic_connections: Option<u8>,
+    /// Optional OS UDP receive buffer size in bytes for HY2 endpoint sockets.
+    /// On Linux, a direct connection with at least two QUIC connections
+    /// requests 1 MiB by default when this field and port hopping are unset.
+    #[serde(default)]
+    pub udp_recv_buffer_size: Option<usize>,
 }
 
 #[cfg(feature = "hysteria")]
