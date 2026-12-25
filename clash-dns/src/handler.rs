@@ -94,6 +94,9 @@ pub enum DNSError {
     Io(#[from] std::io::Error),
     #[error("invalid OP code: {0}")]
     InvalidOpQuery(String),
+    /// The listener has been discarded. No DNS reply should be sent.
+    #[error("DNS listener cancelled")]
+    ListenerCancelled,
     #[error("query failed: {0}")]
     QueryFailed(String),
 }
@@ -122,6 +125,7 @@ where
         }
 
         if request.queries.len() > 1 {
+            self.exchanger.wait_for_publication().await?;
             let mut decoder = BinDecoder::new(&[]);
             let empty_queries = Queries::read(&mut decoder, 0).map_err(|e| {
                 DNSError::QueryFailed(format!(
@@ -152,6 +156,7 @@ where
             .ok_or(DNSError::QueryFailed("no query".to_string()))?;
 
         if query.query_type() == RecordType::AAAA && !self.exchanger.ipv6() {
+            self.exchanger.wait_for_publication().await?;
             metadata.authoritative = true;
 
             let resp = MessageResponseBuilder::from_message_request(request)
@@ -215,10 +220,7 @@ where
                     .await
                     .map_err(|e| DNSError::QueryFailed(e.to_string()))?)
             }
-            Err(e) => {
-                debug!("dns resolve error: {}", e);
-                Err(DNSError::QueryFailed(e.to_string()))
-            }
+            Err(error) => Err(error),
         }
     }
 }
@@ -253,6 +255,14 @@ where
                     counts: HeaderCounts::default(),
                 }
                 .into();
+                // Hickory requires ResponseInfo for accounting. Returning it
+                // without calling send_response keeps a discarded listener
+                // silent instead of causing clients to try a fallback resolver.
+                if matches!(e, DNSError::ListenerCancelled)
+                    || self.exchanger.wait_for_publication().await.is_err()
+                {
+                    return fallback_response_info;
+                }
                 let response = MessageResponseBuilder::from_message_request(request)
                     .build_no_records(metadata);
                 match response_handle.send_response(response).await {
@@ -537,6 +547,9 @@ mod plain_tests {
     async fn udp_and_tcp_listeners_work_without_crypto_features()
     -> anyhow::Result<()> {
         let mut mock_exchanger = MockDnsMessageExchanger::new();
+        mock_exchanger
+            .expect_wait_for_publication()
+            .returning(|| std::future::ready(Ok(())).boxed());
         mock_exchanger.expect_ipv6().returning(|| false);
         mock_exchanger.expect_exchange().returning(|_| {
             async {
@@ -602,6 +615,9 @@ mod plain_tests {
     async fn upstream_failure_sends_servfail_over_udp_and_tcp() -> anyhow::Result<()>
     {
         let mut mock_exchanger = MockDnsMessageExchanger::new();
+        mock_exchanger
+            .expect_wait_for_publication()
+            .returning(|| std::future::ready(Ok(())).boxed());
         mock_exchanger.expect_ipv6().returning(|| false);
         mock_exchanger.expect_exchange().times(2).returning(|_| {
             async {
@@ -676,6 +692,9 @@ mod plain_tests {
     async fn multi_question_queries_return_formerr_over_udp_and_tcp()
     -> anyhow::Result<()> {
         let mut mock_exchanger = MockDnsMessageExchanger::new();
+        mock_exchanger
+            .expect_wait_for_publication()
+            .returning(|| std::future::ready(Ok(())).boxed());
         mock_exchanger.expect_exchange().never();
 
         let udp_sock = UdpSocket::bind("127.0.0.1:0").await?;
@@ -756,6 +775,9 @@ mod plain_tests {
     #[tokio::test]
     async fn srv_dnssec_ad_bit_is_forwarded_to_exchanger() -> anyhow::Result<()> {
         let mut mock_exchanger = MockDnsMessageExchanger::new();
+        mock_exchanger
+            .expect_wait_for_publication()
+            .returning(|| std::future::ready(Ok(())).boxed());
         mock_exchanger.expect_ipv6().returning(|| false);
         mock_exchanger
             .expect_exchange()
@@ -944,6 +966,9 @@ mod tests {
         let _ = env_logger::try_init();
 
         let mut mock_exchanger = MockDnsMessageExchanger::new();
+        mock_exchanger
+            .expect_wait_for_publication()
+            .returning(|| std::future::ready(Ok(())).boxed());
         mock_exchanger.expect_ipv6().returning(|| false);
         mock_exchanger.expect_exchange().returning(|_| {
             async {

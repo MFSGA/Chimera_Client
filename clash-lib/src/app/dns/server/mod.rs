@@ -31,11 +31,7 @@ impl chimera_dns::DnsMessageExchanger for DnsMessageExchanger {
         self.resolver.ipv6() && self.resolver.dns_ipv6()
     }
 
-    #[instrument(skip(self))]
-    async fn exchange(
-        &self,
-        message: &Message,
-    ) -> Result<Message, chimera_dns::DNSError> {
+    async fn wait_for_publication(&self) -> Result<(), chimera_dns::DNSError> {
         // Candidate listeners must be bound to prove readiness, but must not
         // expose a new policy until the whole data plane has committed. Hold
         // queries instead of returning SERVFAIL (which could trigger external
@@ -44,15 +40,11 @@ impl chimera_dns::DnsMessageExchanger for DnsMessageExchanger {
         while !*publication.borrow_and_update() {
             tokio::select! {
                 _ = self.cancellation_token.cancelled() => {
-                    return Err(chimera_dns::DNSError::QueryFailed(
-                        "unpublished DNS listener was cancelled".to_owned(),
-                    ));
+                    return Err(chimera_dns::DNSError::ListenerCancelled);
                 }
                 changed = publication.changed() => {
                     if changed.is_err() {
-                        return Err(chimera_dns::DNSError::QueryFailed(
-                            "DNS publication gate was closed".to_owned(),
-                        ));
+                        return Err(chimera_dns::DNSError::ListenerCancelled);
                     }
                 }
             }
@@ -60,10 +52,17 @@ impl chimera_dns::DnsMessageExchanger for DnsMessageExchanger {
         // A failed candidate can be cancelled before a late publication
         // notification is observed. Never start an upstream exchange for it.
         if self.cancellation_token.is_cancelled() {
-            return Err(chimera_dns::DNSError::QueryFailed(
-                "cancelled DNS listener cannot query upstream".to_owned(),
-            ));
+            return Err(chimera_dns::DNSError::ListenerCancelled);
         }
+        Ok(())
+    }
+
+    #[instrument(skip(self))]
+    async fn exchange(
+        &self,
+        message: &Message,
+    ) -> Result<Message, chimera_dns::DNSError> {
+        self.wait_for_publication().await?;
         exchange_until_cancelled(
             &self.cancellation_token,
             exchange_with_resolver(&self.resolver, message, true),
@@ -84,9 +83,7 @@ where
 {
     tokio::select! {
         biased;
-        _ = token.cancelled() => Err(chimera_dns::DNSError::QueryFailed(
-            "cancelled DNS listener cannot finish upstream exchange".to_owned(),
-        )),
+        _ = token.cancelled() => Err(chimera_dns::DNSError::ListenerCancelled),
         result = exchange => result,
     }
 }
@@ -590,7 +587,7 @@ mod tests {
             .expect("cancelled exchange must finish")
             .expect("exchange task must not panic");
         assert!(
-            result.is_err(),
+            matches!(result, Err(chimera_dns::DNSError::ListenerCancelled)),
             "cancelled exchange must not return DNS answer"
         );
         assert!(
@@ -614,7 +611,7 @@ mod tests {
         })
         .await;
         assert!(
-            result.is_err(),
+            matches!(result, Err(chimera_dns::DNSError::ListenerCancelled)),
             "cancelled candidate delivered a ready DNS answer"
         );
         assert!(
@@ -625,6 +622,15 @@ mod tests {
 
     #[tokio::test]
     async fn ready_unpublished_dns_listener_blocks_then_publishes_udp_and_tcp() {
+        check_publication(hickory_proto::rr::RecordType::A).await;
+    }
+
+    #[tokio::test]
+    async fn local_aaaa_reply_waits_for_publication_over_udp_and_tcp() {
+        check_publication(hickory_proto::rr::RecordType::AAAA).await;
+    }
+
+    async fn check_publication(record_type: hickory_proto::rr::RecordType) {
         use hickory_proto::{
             op::{Message, Query},
             rr::{Name, RecordType},
@@ -645,7 +651,7 @@ mod tests {
         mock.expect_fake_ip_enabled().return_const(false);
         mock.expect_fake_ip_v6_enabled().return_const(false);
         mock.expect_exchange()
-            .times(2)
+            .times(if record_type == RecordType::A { 2 } else { 0 })
             .returning(|message| Ok(message.clone()));
         let resolver: ThreadSafeDNSResolver = Arc::new(mock);
         let temp = tempfile::tempdir().expect("temp dir");
@@ -667,7 +673,7 @@ mod tests {
         let mut request = Message::query();
         request.add_query(Query::query(
             Name::from_ascii("unpublished.invalid.").unwrap(),
-            RecordType::A,
+            record_type,
         ));
         let packet = request.to_vec().unwrap();
 
@@ -830,6 +836,16 @@ mod tests {
             .is_err(),
             "discarded candidate answered queued UDP query"
         );
+        // EOF, reset or an idle socket are all fine. No length prefix
+        // (including a SERVFAIL reply) may reach a discarded TCP client.
+        if let Ok(Ok(n)) = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            tcp_client.read(&mut tcp_buf),
+        )
+        .await
+        {
+            assert_eq!(n, 0, "discarded candidate answered queued TCP query");
+        }
         drop(tcp_client);
         drop(udp_client);
         let rebound_tcp = tokio::net::TcpListener::bind(addr)
