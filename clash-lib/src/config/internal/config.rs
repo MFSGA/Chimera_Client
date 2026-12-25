@@ -610,19 +610,7 @@ impl Config {
             )));
         }
 
-        let name_servers = self
-            .dns
-            .nameserver
-            .iter()
-            .chain(self.dns.fallback.iter())
-            .chain(self.dns.default_nameserver.iter())
-            .chain(self.dns.proxy_server_nameserver.iter().flatten())
-            .chain(self.dns.direct_nameserver.iter().flatten())
-            .chain(self.dns.nameserver_policy.values().flatten());
-        if name_servers
-            .into_iter()
-            .any(|nameserver| matches!(&nameserver.host, url::Host::Ipv6(_)))
-        {
+        if self.dns.has_ipv6_nameserver() {
             return Err(invalid("a DNS nameserver uses an IPv6 address"));
         }
         let listen = &self.dns.listen;

@@ -205,18 +205,7 @@ fn validate_global_ipv6(
         }
     }
 
-    let name_servers = dns
-        .nameserver
-        .iter()
-        .chain(dns.fallback.iter())
-        .chain(dns.default_nameserver.iter())
-        .chain(dns.proxy_server_nameserver.iter().flatten())
-        .chain(dns.direct_nameserver.iter().flatten())
-        .chain(dns.nameserver_policy.values().flatten());
-    if name_servers
-        .into_iter()
-        .any(|nameserver| matches!(&nameserver.host, url::Host::Ipv6(_)))
-    {
+    if dns.has_ipv6_nameserver() {
         return Err(Error::InvalidConfig(
             "ipv6 is disabled but a DNS nameserver uses an IPv6 address".to_owned(),
         ));
@@ -826,6 +815,41 @@ proxies:
         };
         assert!(
             matches!(err, Error::InvalidConfig(msg) if msg.contains("proxy-resolve-local"))
+        );
+    }
+
+    #[test]
+    fn proxy_dns_policy_ipv6_gate_checks_every_upstream() {
+        let yaml = r#"
+ipv6: false
+bind-address: 127.0.0.1
+dns:
+  enable: true
+  nameserver: [192.0.2.53]
+  proxy-server-nameserver: [192.0.2.54]
+  proxy-server-nameserver-policy:
+    node.example: [192.0.2.55, 'udp://[2001:db8::53]:53']
+"#;
+        let raw = yaml.parse::<def::Config>().unwrap();
+        let err = convert(raw).err().expect("second upstream must be checked");
+        assert!(
+            err.to_string()
+                .contains("DNS nameserver uses an IPv6 address"),
+            "{err}"
+        );
+
+        let mut raw = yaml.parse::<def::Config>().unwrap();
+        raw.ipv6 = true;
+        let mut internal = convert(raw).expect("IPv6 policy allowed when enabled");
+        internal.general.ipv6 = false;
+        let err = crate::Config::Internal(internal)
+            .try_parse()
+            .err()
+            .expect("internal config cannot bypass IPv6 policy");
+        assert!(
+            err.to_string()
+                .contains("DNS nameserver uses an IPv6 address"),
+            "{err}"
         );
     }
 

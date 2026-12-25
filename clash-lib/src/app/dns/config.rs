@@ -244,6 +244,23 @@ pub(crate) fn normalize_fallback_domain_patterns(
 }
 
 impl Config {
+    /// Apply the global IPv6 policy to all configured resolver addresses.
+    pub(crate) fn has_ipv6_nameserver(&self) -> bool {
+        self.nameserver
+            .iter()
+            .chain(&self.fallback)
+            .chain(&self.default_nameserver)
+            .chain(self.proxy_server_nameserver.iter().flatten())
+            .chain(self.direct_nameserver.iter().flatten())
+            .chain(self.nameserver_policy.values().flatten())
+            .chain(
+                self.proxy_server_nameserver_policy
+                    .iter()
+                    .flat_map(|(_, servers)| servers),
+            )
+            .any(|server| matches!(&server.host, url::Host::Ipv6(_)))
+    }
+
     pub fn parse_nameserver(servers: &[String]) -> Result<Vec<NameServer>, Error> {
         let mut nameservers = vec![];
 
