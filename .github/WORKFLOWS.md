@@ -16,11 +16,31 @@
 | `macos-build.yml`                    | 手工                                                         | 独立 macOS 构建入口；先按 Dashboard 版本文件和 `package.json` 设置 Node.js/pnpm，再构建 Dashboard 资源                                                                                           |
 | `spell-check.yml`、`email-check.yml` | PR                                                           | 拼写与 Commit 邮箱检查，检查结果不得忽略                                                                                                                                                      |
 | `dependabot-automerge.yml`           | CI `workflow_run: completed`                                 | **只处理通过 CI 的 Dependabot PR**；二次核对作者、HEAD SHA、base、所有 PR checks，然后 rebase merge 并手工 dispatch CI                                                                        |
-| `release.yml`                        | 手动 `workflow_dispatch`                                     | `contents: write`；版本提升后校验并暂存所有变更的 Cargo manifest 与锁文件，提交后及 rebase 前检查工作区干净，再重试 rebase 并原子推送 `master` 与版本 tag；可能变更共享 Git 历史 |
+| `candidate-validation.yml` | 仅由 Release 调用 | 三平台本地回环恢复与 Linux 容器互通验证 |
+| `release.yml`                        | 仅手动 `workflow_dispatch` | 验证已有签名标签或准备新版本。复用检查和构建，最终经环境审批后发布稳定版 |
 
-**重要事实**：`ci.yml` 的 `release` job 会在 `master` 构建链通过后处理 **`latest` 预发布/tag**，在 `v*` tag 构建后处理稳定 Release。因此 **push 到 `master` 不应被描述为只有只读测试**；推送和 workflow_dispatch 必须先获得明确授权，发行链按 L3 处理。
+**重要事实**：普通 CI 在 master 上运行仍会重建 `latest` 预发布。正式版仅由 Release 手动入口发布。CI、Windows 网络回归、候选验证及吞吐检查均支持 Release 通过 `workflow_call` 固定候选 SHA 调用。远端写入和发行按 L3 处理。
 
 仓库没有通用 AI 自动合并入口；Dependabot 专用 workflow 的凭据与权限不能授给未审查的 AI 任务。
+
+### 手动发布正式版
+
+入口为 **Actions → Release → Run workflow**，工作流分支选 `master`。只从经过审查的默认分支加载发布逻辑。候选代码在独立的构建和测试作业中运行，发布作业不执行候选二进制。手动运行记录的 `head_sha` 属于工作流分支，候选的实际 SHA 见 Prepare 摘要、各作业的固定 checkout、归档名和两份 macOS 的 BUILD-INFO。
+
+| version_type | source | 行为 |
+| --- | --- | --- |
+| `existing`（默认） | 已签名标签，如 `v0.30.1`，或它指向的完整 40 位提交 SHA | 核对标签签名、提交和工作区版本。保留原标签，不需要发行分支或私钥 |
+| `patch` / `minor` / `major` | 留空采用本次 master SHA，也可以填 master 历史中的完整 SHA 或已签名版本标签 | 取工作区和全部正式格式标签的最大版本后升版。只更新工作区及继承版本的本地锁文件条目，不变更 vendor 或注册表依赖 |
+
+1. 首次启用需要配置 GitHub Environments。将 `release-signing` 和 `release` 的部署来源限定为 `master`。在 `release` 指定维护者为 Required reviewers，禁止管理员绕过。缺少匹配的审批记录会阻断发布。独立审查仍按 [治理规范](../docs/ai-development-governance.md) 针对候选最终 SHA 进行，维护者核查审查记录、实际 required checks 及保护规则。若另有仅认可候选 SHA 的检查，需在审批前单独满足。
+2. 新升版还需在两个受保护环境分别配置专用发行身份。环境变量 `RELEASE_EMAIL` 和 `RELEASE_GPG_FINGERPRINT` 分别为 GitHub 已验证邮箱和 40 位密钥指纹。环境 Secret `RELEASE_GPG_KEY` 为 ASCII 装甲的专用签名私钥，`RELEASE_GPG_PASSPHRASE` 为口令。公钥须已登记到对应 GitHub 身份。限制签名环境的使用者，切勿上传个人日常私钥。已签名标签路径不用配置这些值。工作流使用作业级 `GITHUB_TOKEN`，无需管理员 PAT。
+3. 自动升版在独立 Git 索引签名，通过 [Git 数据库 API](https://docs.github.com/en/rest/git/commits#create-a-commit) 写入对象并比对 SHA，不推分支。已发布的最高稳定版本为签名检查基线。对新增提交逐个核查 GitHub Verified，包含分叉历史。旧的未签名升版提交 `15e9d651` 仍在 master 历史内，从该历史直接升版会被拒绝。不会自动采纳签名例外。恢复独立签名的 `v0.30.1` 不包含此提交。
+4. Release 直接调用 CI、Windows 网络回归、候选验证和吞吐测试。12 个平台只构建一次，Linux CLI 版本由隔离作业运行检查。核对工作流摘要中的 SHA、制品、独立审查及回滚依据后，在 **Review deployments → release** 的评论中粘贴摘要里的整行 `vX.Y.Z 完整SHA 制品清单SHA256` 再批准。签名标签由发布作业按需创建，后续发布在同一工作流内完成，不依赖 [GITHUB_TOKEN 的 push 触发其他工作流](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow)。
+5. 先创建草稿，12 个平台包、`LICENSE`、`version.txt` 及 `sha256sums.txt` 共 15 份资产的远端 SHA-256 全部匹配后才公开。该流程不更新 master 和 `latest`，不改写已有标签或正式版。新版 CI 的普通 `v*` 推送仅构建和检查。旧提交内嵌的工作流不随 master 更新，**不要重跑旧标签的旧 CI 来代替新入口**。
+
+失败恢复优先在原运行选择 **Re-run failed jobs**。Dashboard 和已验证资产保留 7 天。成功的准备作业固定版本和 SHA，重跑整个升版流程会阻止重复计算版本。已有草稿时只续传同一 SHA 和相同摘要清单中缺少的文件。若上传故障留下 `starter` 状态的空文件，流程会暂停。由维护者核实后单独清理该占位文件，再续跑原作业。重新构建可能因归档时间等导致摘要不同，此时必须人工核查，不能覆盖或拼接。若尚无草稿、原运行已取消且签名标签存在，可用 `existing` 重新验证。回滚工作流变更须独立审查后撤销对应提交，已公开的版本需另行处理。
+
+离线回归使用 Python 3.11 以上运行 `python3 ci/test_release.py -v`。另运行 `actionlint .github/workflows/{ci,release,windows-network-regression,candidate-validation,proxy-throughput}.yml`。这两项均不触发 GitHub 写入。
 
 ## 2. 项目事实与检查范围
 

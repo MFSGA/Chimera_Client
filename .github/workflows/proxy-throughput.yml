@@ -1,6 +1,11 @@
 name: Proxy Throughput Tests
 
 on:
+  workflow_call:
+    inputs:
+      candidate_sha:
+        required: true
+        type: string
   pull_request:
     branches: ["master"]
     paths:
@@ -24,10 +29,9 @@ on:
 
 permissions:
   contents: read
-  pull-requests: write
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: proxy-throughput-${{ inputs.candidate_sha && github.run_id || github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 env:
@@ -42,6 +46,9 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.candidate_sha || github.sha }}
+          persist-credentials: false
 
       - name: Read pinned Rust toolchain
         id: rust-version
@@ -76,7 +83,7 @@ jobs:
       # the ref repo for the upstream version that has one), so there is no
       # risk of deadlock from OpenTelemetry/console_subscriber threads here.
       - name: Build clash-rs binary (release)
-        run: cargo build --bin clash-rs
+        run: cargo build --locked --bin clash-rs
 
       - name: Print environment info
         run: |
@@ -108,8 +115,8 @@ jobs:
           RUST_LOG: ${{ env.RUST_LOG }}
         run: |
           set -o pipefail
-          RUSTFLAGS="--cfg docker_test --cfg throughput_test" \
-          cargo test -p clash-lib --all-features \
+          RUSTFLAGS="--cfg tokio_unstable --cfg docker_test --cfg throughput_test" \
+          cargo test -p clash-lib --locked --all-features \
             proxy::vless::tests:: \
             -- --test-threads=1 --nocapture 2>&1 | tee vless-e2e-test.log
 
@@ -131,8 +138,8 @@ jobs:
         run: |
           set -o pipefail
           echo "Results will be written to: ${THROUGHPUT_RESULTS_FILE}"
-          RUSTFLAGS="--cfg docker_test --cfg throughput_test" \
-          cargo test -p clash-lib --all-features \
+          RUSTFLAGS="--cfg tokio_unstable --cfg docker_test --cfg throughput_test" \
+          cargo test -p clash-lib --locked --all-features \
             e2e_throughput \
             -- --test-threads=4 --nocapture 2>&1 | tee throughput-test.log
 
@@ -142,10 +149,19 @@ jobs:
           CLASH_RS_CI: "true"
         run: |
           set -o pipefail
-          RUSTFLAGS="--cfg docker_test --cfg throughput_test" \
-          cargo test -p clash-lib --all-features \
+          RUSTFLAGS="--cfg tokio_unstable --cfg docker_test --cfg throughput_test" \
+          cargo test -p clash-lib --locked --all-features \
             proxy::hysteria2::e2e::e2e_network_reset_reauthenticates_hysteria2 \
             -- --exact --nocapture 2>&1 | tee network-reset-test.log
+
+      - name: Require executed release tests and nonempty throughput measurements
+        if: inputs.candidate_sha != ''
+        run: |
+          set -euo pipefail
+          for log in vless-e2e-test.log throughput-test.log network-reset-test.log; do
+            grep -Eq 'test result: ok[.] [1-9][0-9]* passed' "$log"
+          done
+          jq -se 'length > 0 and all(.[]; (.runs > 0 and .total_bytes > 0))' "$THROUGHPUT_RESULTS_FILE"
 
       - name: Format results as Markdown
         if: always()
@@ -160,16 +176,12 @@ jobs:
               --output throughput-comment.md \
               --run-url "${WORKFLOW_RUN_URL}" \
               --env-json "$ENV_JSON"
-            # Also write to GitHub step summary
-            cat throughput-comment.md >> $GITHUB_STEP_SUMMARY
           else
-            echo "## 📊 Proxy Throughput Results" >> $GITHUB_STEP_SUMMARY
-            echo "" >> $GITHUB_STEP_SUMMARY
-            echo "⚠️ No results file found — tests may have failed before producing output." >> $GITHUB_STEP_SUMMARY
             echo "## 📊 Proxy Throughput Results" > throughput-comment.md
             echo "" >> throughput-comment.md
             echo "⚠️ No results file found — tests may have failed before producing output." >> throughput-comment.md
           fi
+          cat throughput-comment.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload result artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -184,8 +196,19 @@ jobs:
             network-reset-test.log
           retention-days: 90
 
+  comment:
+    if: always() && github.event_name == 'pull_request'
+    needs: throughput
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      pull-requests: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: throughput-results
       - name: Post PR comment
-        if: always() && github.event_name == 'pull_request'
+        if: always()
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}

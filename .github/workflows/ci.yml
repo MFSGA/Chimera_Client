@@ -1,6 +1,17 @@
 name: CI
 
 on:
+  workflow_call:
+    inputs:
+      candidate_sha:
+        required: true
+        type: string
+      candidate_tag:
+        required: true
+        type: string
+      compile_targets:
+        required: true
+        type: string
   workflow_dispatch:
   push:
     tags: ["v*"]
@@ -8,8 +19,11 @@ on:
   pull_request:
     branches: ["master"]
 
+permissions:
+  contents: read
+
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ci-${{ inputs.candidate_sha && github.run_id || github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 defaults:
@@ -31,8 +45,26 @@ jobs:
   dashboard:
     name: Dashboard
     runs-on: ubuntu-latest
+    outputs:
+      compile_targets: ${{ steps.targets.outputs.matrix }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.candidate_sha || github.sha }}
+          persist-credentials: false
+      - name: Select compile targets
+        id: targets
+        env:
+          # Historical tags may predate ci/compile-targets.json.
+          RELEASE_MATRIX: ${{ inputs.compile_targets }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$RELEASE_MATRIX" ]]; then
+            echo "matrix=$RELEASE_MATRIX" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          matrix=$(jq -ce 'map(del(.extended))' ci/compile-targets.json)
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
       - uses: ./.github/actions/setup-dashboard
         with:
           lint: "true"
@@ -41,7 +73,7 @@ jobs:
         with:
           name: dashboard-dist
           path: clash-dashboard/dist/
-          retention-days: 1
+          retention-days: ${{ inputs.candidate_sha && 7 || 1 }}
 
   quality:
     name: Rust quality (${{ matrix.os }})
@@ -56,6 +88,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ inputs.candidate_sha || github.sha }}
+          persist-credentials: false
           submodules: true
       - name: Read pinned Rust toolchain
         id: rust-version
@@ -118,87 +152,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          # Example
-          # when not set, default will be used (except target, cross)
-          # - os: ubuntu-latest
-          #   target: x86_64-unknown-linux-gnu
-          #   release-name: $target
-          #   toolchain: nightly
-          #   tool: cargo/cross
-          #   postfix: ""
-          #   extra-args: ""
-          #   components: ""
-          #   rustflags: "--cfg tokio_unstable"
-
-          # Linux x86 gnu
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            tool: cross
-            extra-args: -F "plus"
-          # Linux x86 musl
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-musl
-            tool: cross
-            extra-args: -F "perf"
-          - os: ubuntu-latest
-            target: aarch64-unknown-linux-musl
-            tool: cross
-            extra-args: -F "perf"
-          - os: ubuntu-latest
-            target: i686-unknown-linux-musl
-            tool: cross
-            extra-args: -F "plus"
-          #todo: add in the later
-          # Linux x86 gnu static-crt
-          #- os: ubuntu-latest
-          #  target: x86_64-unknown-linux-gnu
-          #  release-name: x86_64-unknown-linux-gnu-static-crt
-          #  extra-args: -F "plus"
-          #  rustflags: "-Ctarget-feature=+crt-static --cfg tokio_unstable"
-          # Linux arm gnu
-          - os: ubuntu-latest
-            target: aarch64-unknown-linux-gnu
-            tool: cross
-            extra-args: -F "plus"
-          - os: ubuntu-latest
-            target: armv7-unknown-linux-gnueabi
-            tool: cross
-            extra-args: -F "plus"
-          - os: ubuntu-latest
-            target: armv7-unknown-linux-gnueabihf
-            tool: cross
-            extra-args: -F "plus"
-            zig: "2.17"
-          #- target: mipsel-unknown-linux-musl
-          #  tool: cross
-          #  extra-args: --no-default-features -F "standard,ring" -Z build-std=std,panic_abort
-          #  build-std: true
-          #  no-test: true
-          # Windows
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            postfix: ".exe"
-            extra-args: -F "plus"
-          - os: windows-latest
-            target: i686-pc-windows-msvc
-            postfix: ".exe"
-            extra-args: -F "plus"
-          - os: windows-latest
-            target: aarch64-pc-windows-msvc
-            postfix: ".exe"
-            extra-args: -F "standard"
-            no-test: true
-          # macOS
-          - os: macos-15
-            target: aarch64-apple-darwin
-            extra-args: -F "plus"
-          - os: macos-15-intel
-            target: x86_64-apple-darwin
-            extra-args: -F "plus"
+        include: ${{ fromJSON(needs.dashboard.outputs.compile_targets) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ inputs.candidate_sha || github.sha }}
+          persist-credentials: false
           submodules: true
       - name: Read pinned Rust toolchain
         id: rust-version
@@ -255,8 +214,10 @@ jobs:
 
       - name: Set environment variables
         run: |
-          echo "CLASH_GIT_REF=${GITHUB_REF}" >> $GITHUB_ENV
-          echo "CLASH_GIT_SHA=${GITHUB_SHA}" >> $GITHUB_ENV
+          echo "CLASH_GIT_REF=${RELEASE_TAG:+refs/tags/}${RELEASE_TAG:-$GITHUB_REF}" >> "$GITHUB_ENV"
+          echo "CLASH_GIT_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+        env:
+          RELEASE_TAG: ${{ inputs.candidate_tag }}
 
       - name: Cargo fmt
         if: ${{ github.event_name == 'pull_request' }}
@@ -294,7 +255,7 @@ jobs:
         with:
           tool: ${{ matrix.tool }}
           command: build
-          args: --release --target ${{ matrix.target }} ${{ matrix.extra-args }} --package clash-rs
+          args: --release --locked --target ${{ matrix.target }} ${{ matrix.extra-args }} --package clash-rs
         env:
           RUSTFLAGS: ${{ matrix.rustflags || '--cfg tokio_unstable' }}
           CROSS_BUILD_ZIG: ${{ matrix.zig }}
@@ -313,8 +274,8 @@ jobs:
           {
             printf 'Version: %s\n' "${version}"
             printf 'Target: %s\n' "${TARGET}"
-            printf 'Git ref: %s\n' "${GITHUB_REF}"
-            printf 'Git SHA: %s\n' "${GITHUB_SHA}"
+            printf 'Git ref: %s\n' "${CLASH_GIT_REF}"
+            printf 'Git SHA: %s\n' "${CLASH_GIT_SHA}"
             printf 'Rust: %s\n' "$(rustc --version)"
           } > "${package_dir}/BUILD-INFO"
           tar -C "${RUNNER_TEMP}" -czf "${archive}" "chimera-client-${version}-${TARGET}"
@@ -334,7 +295,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: ${{ !matrix.no-release }}
         with:
-          name: binary-${{ matrix.release-name || matrix.target }}
+          name: binary-${{ inputs.candidate_sha && format('{0}-', inputs.candidate_sha) || '' }}${{ matrix.release-name || matrix.target }}
           path: ${{ steps.package_macos.outputs.archive || steps.rename_binary.outputs.binary }}
           if-no-files-found: error
 
@@ -350,6 +311,7 @@ jobs:
 
   release:
     name: Release
+    if: github.workflow == 'CI' && github.event_name != 'pull_request' && github.ref == 'refs/heads/master' && !inputs.candidate_sha
     needs: [compile]
     runs-on: ubuntu-latest
     permissions:
@@ -373,7 +335,7 @@ jobs:
       - name: Create SHA256Sums.txt and version.txt
         run: |
           cd packages
-          sha256sum * > sha256sums.txt
+          sha256sum -- * > sha256sums.txt
           cat sha256sums.txt
 
           BIN="./${{ env.PACKAGE }}-x86_64-unknown-linux-musl"
@@ -384,19 +346,12 @@ jobs:
           cat version.txt
 
       - name: Clean git tag & release
-        if: startsWith(github.ref, 'refs/heads/master')
         run: |
-          gh release delete latest --cleanup-tag --yes --repo $GITHUB_REPOSITORY || true
+          gh release delete latest --cleanup-tag --yes --repo "$GITHUB_REPOSITORY" || true
           # Move latest tag to current commit locally
           git tag latest -f || true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Clean git tag
-        if: startsWith(github.ref, 'refs/tags/v')
-        run: |
-          # Delete latest tag locally (for git-cliff)
-          git tag -d latest || true
 
       - name: Generate a changelog
         uses: orhun/git-cliff-action@a9a95522b26fe6403f7bb24031f21fb573d0f5ff # main
@@ -407,21 +362,8 @@ jobs:
         env:
           GITHUB_REPO: ${{ github.repository }}
 
-      - name: Github stable release
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3
-        if: startsWith(github.ref, 'refs/tags/v')
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          prerelease: false
-          generate_release_notes: false
-          body: ${{ steps.git-cliff.outputs.content }}
-          files: |
-            packages/*
-            LICENSE*
-
       - name: Github nightly release
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3
-        if: startsWith(github.ref, 'refs/heads/master')
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
           prerelease: true

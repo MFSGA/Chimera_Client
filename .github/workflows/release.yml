@@ -1,148 +1,173 @@
 name: Release
+run-name: Release ${{ inputs.version_type }} · ${{ inputs.source || github.sha }}
 
 on:
   workflow_dispatch:
     inputs:
       version_type:
-        description: "Version bump type"
+        description: "Resume a signed tag or bump the workspace version"
         required: true
-        default: "minor"
+        default: existing
         type: choice
-        options:
-          - patch
-          - minor
-          - major
+        options: [existing, patch, minor, major]
+      source:
+        description: "Signed vX.Y.Z or full commit SHA. Required for existing. Blank for a bump from master."
+        type: string
+        required: false
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release
   cancel-in-progress: false
 
 jobs:
-  release:
+  prepare:
     runs-on: ubuntu-latest
+    environment: release-signing
+    permissions:
+      contents: write
+    outputs:
+      sha: ${{ steps.prepare.outputs.sha }}
+      tag: ${{ steps.prepare.outputs.tag }}
+      previous: ${{ steps.prepare.outputs.previous }}
+      tag_object: ${{ steps.prepare.outputs.tag_object }}
+      matrix: ${{ steps.prepare.outputs.matrix }}
+    steps:
+      - name: Require the master workflow
+        if: github.ref != 'refs/heads/master'
+        run: exit 1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Test release safeguards
+        run: python3 ci/test_release.py -v
+      - name: Pin release source and verify signatures
+        id: prepare
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_MODE: ${{ inputs.version_type }}
+          RELEASE_SOURCE: ${{ inputs.source }}
+          RELEASE_GPG_KEY: ${{ inputs.version_type != 'existing' && secrets.RELEASE_GPG_KEY || '' }}
+          RELEASE_GPG_PASSPHRASE: ${{ inputs.version_type != 'existing' && secrets.RELEASE_GPG_PASSPHRASE || '' }}
+          RELEASE_GPG_FINGERPRINT: ${{ vars.RELEASE_GPG_FINGERPRINT }}
+          RELEASE_EMAIL: ${{ vars.RELEASE_EMAIL }}
+        run: python3 ci/manual_release.py prepare
+
+  build:
+    needs: prepare
+    # ci.yml declares a write-capable nightly job. It is excluded for calls.
+    # Dashboard, quality and compile explicitly inherit only contents: read.
+    permissions:
+      contents: write
+    uses: ./.github/workflows/ci.yml
+    with:
+      candidate_sha: ${{ needs.prepare.outputs.sha }}
+      candidate_tag: ${{ needs.prepare.outputs.tag }}
+      compile_targets: ${{ needs.prepare.outputs.matrix }}
+
+  windows:
+    needs: prepare
+    uses: ./.github/workflows/windows-network-regression.yml
+    with:
+      candidate_sha: ${{ needs.prepare.outputs.sha }}
+
+  validation:
+    needs: prepare
+    uses: ./.github/workflows/candidate-validation.yml
+    with:
+      candidate_sha: ${{ needs.prepare.outputs.sha }}
+
+  throughput:
+    needs: prepare
+    # Only the PR-only comment job declares write access.
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: write
+    uses: ./.github/workflows/proxy-throughput.yml
+    with:
+      candidate_sha: ${{ needs.prepare.outputs.sha }}
+
+  smoke:
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: binary-${{ needs.prepare.outputs.sha }}-x86_64-unknown-linux-musl
+      - name: Check the built CLI on an isolated runner
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          binary=./clash_chimera-x86_64-unknown-linux-musl
+          chmod +x "$binary"
+          version=$("$binary" -v)
+          test "$version" = "clash-rs ${TAG#v}"
+
+  verify:
+    needs: [prepare, build, windows, validation, throughput, smoke]
+    runs-on: ubuntu-latest
+    outputs:
+      digest: ${{ steps.check.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          path: source
+          sparse-checkout: LICENSE
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: binary-*
+          path: binaries
+      - name: Verify target set, version, macOS provenance and digests
+        id: check
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          RELEASE_SHA: ${{ needs.prepare.outputs.sha }}
+        run: python3 ci/manual_release.py verify
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: verified-${{ needs.prepare.outputs.sha }}
+          path: packages/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Approve ${{ needs.prepare.outputs.tag }} at ${{ needs.prepare.outputs.sha }}
+    needs: [prepare, verify]
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      actions: read
+      contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
-          ref: master
-          token: ${{ secrets.ADMIN_PAT }}
-
-      - name: Read pinned Rust toolchain
-        id: rust-version
-        run: echo "version=$(bash ci/read-rust-toolchain-version.sh)" >> "$GITHUB_OUTPUT"
-
-      - name: Configure Git
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          toolchain: ${{ steps.rust-version.outputs.version }}
-
-      - name: Install cargo-edit
-        run: cargo install cargo-edit
-
-      - name: Sync latest master
-        run: |
-          git fetch origin master
-          git rebase origin/master
-
-      - name: Verify clean checkout before version bump
-        run: |
-          if [[ -n "$(git status --porcelain)" ]]; then
-            echo "::error::Release checkout must be clean before the version bump"
-            git status --short
-            exit 1
-          fi
-
-      - name: Bump version
-        run: cargo set-version --bump "${{ github.event.inputs.version_type }}"
-
-      - name: Get new version
-        id: version
-        run: |
-          VERSION=$(cargo metadata --format-version 1 --no-deps | jq -r '.packages[] | select(.name == "clash-rs") | .version')
-          echo "version=v$VERSION" >> "$GITHUB_OUTPUT"
-          echo "New version: v$VERSION"
-
-      - name: Commit version bump
-        run: |
-          set -euo pipefail
-
-          changed_files="$(git diff --name-only)"
-          if [[ -z "$changed_files" ]]; then
-            echo "::error::Version bump did not modify any tracked files"
-            exit 1
-          fi
-
-          unexpected_files="$(printf '%s\n' "$changed_files" | grep -Ev '(^|/)Cargo\.toml$|^Cargo\.lock$' || true)"
-          if [[ -n "$unexpected_files" ]]; then
-            echo "::error::Version bump modified files outside Cargo manifests and Cargo.lock:"
-            printf '%s\n' "$unexpected_files"
-            exit 1
-          fi
-
-          untracked_files="$(git ls-files --others --exclude-standard)"
-          if [[ -n "$untracked_files" ]]; then
-            echo "::error::Version bump created unexpected untracked files:"
-            printf '%s\n' "$untracked_files"
-            exit 1
-          fi
-
-          # cargo set-version can update path dependencies under vendor/ as well as workspace manifests.
-          git add -u -- ':(glob)**/Cargo.toml' Cargo.lock
-          if git diff --cached --quiet; then
-            echo "::error::No Cargo version changes were staged"
-            exit 1
-          fi
-          if ! git diff --quiet; then
-            echo "::error::Cargo version changes remain unstaged:"
-            git diff --name-only
-            exit 1
-          fi
-          git diff --cached --check
-          git commit -m "chore: bump version to ${{ steps.version.outputs.version }}"
-
-          if [[ -n "$(git status --porcelain)" ]]; then
-            echo "::error::Release checkout is not clean after committing the version bump:"
-            git status --short
-            exit 1
-          fi
-
-      - name: Push release atomically
+          name: verified-${{ needs.prepare.outputs.sha }}
+          path: packages
+      - name: Verify approval, sign missing tag and publish the checked assets
         env:
-          VERSION: ${{ steps.version.outputs.version }}
-        run: |
-          set -euo pipefail
-
-          for attempt in 1 2 3 4 5; do
-            echo "Push attempt $attempt/5"
-
-            # The branch may have advanced while this release job was running.
-            # Rebase the version bump onto the latest master before publishing.
-            git fetch origin master
-            if [[ -n "$(git status --porcelain)" ]]; then
-              echo "::error::Release checkout must be clean before rebasing:"
-              git status --short
-              exit 1
-            fi
-            git rebase origin/master
-            git update-ref "refs/tags/$VERSION" HEAD
-
-            if git push --atomic origin HEAD:master "refs/tags/$VERSION"; then
-              exit 0
-            fi
-
-            git update-ref -d "refs/tags/$VERSION" || true
-            if [ "$attempt" -eq 5 ]; then
-              echo "Failed to publish release after 5 attempts"
-              exit 1
-            fi
-
-            sleep $((attempt * 2))
-          done
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          RELEASE_SHA: ${{ needs.prepare.outputs.sha }}
+          PREVIOUS_TAG: ${{ needs.prepare.outputs.previous }}
+          TAG_OBJECT: ${{ needs.prepare.outputs.tag_object }}
+          PACKAGE_DIGEST: ${{ needs.verify.outputs.digest }}
+          RELEASE_GPG_KEY: ${{ !needs.prepare.outputs.tag_object && secrets.RELEASE_GPG_KEY || '' }}
+          RELEASE_GPG_PASSPHRASE: ${{ !needs.prepare.outputs.tag_object && secrets.RELEASE_GPG_PASSPHRASE || '' }}
+          RELEASE_GPG_FINGERPRINT: ${{ vars.RELEASE_GPG_FINGERPRINT }}
+          RELEASE_EMAIL: ${{ vars.RELEASE_EMAIL }}
+        run: python3 ci/manual_release.py publish

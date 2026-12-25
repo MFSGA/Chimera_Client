@@ -1,6 +1,11 @@
 name: Windows Network Regression
 
 on:
+  workflow_call:
+    inputs:
+      candidate_sha:
+        required: true
+        type: string
   workflow_dispatch:
   push:
     branches: [master]
@@ -33,7 +38,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: windows-network-${{ github.event.pull_request.number || github.ref }}
+  group: windows-network-regression-${{ inputs.candidate_sha && github.run_id || github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -50,6 +55,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ inputs.candidate_sha || github.sha }}
+          persist-credentials: false
           submodules: true
 
       - name: Read pinned Rust toolchain
