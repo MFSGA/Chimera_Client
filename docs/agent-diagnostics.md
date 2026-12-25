@@ -24,6 +24,8 @@
 
 在 **Flows → AI summary** 选择一组流量。每组按目标、端口和协议区分，只说明累计量级、传输方向和已知结束类别。不能据此推断当前速率，或判定其中一条连接的断开原因。关闭 Include closed 时不分析历史结束类别。
 
+在 **Overview → TUN AI summary** 读取本次内核报告的就绪状态和路由范围。未提供可用状态时显示未知。内核任务就绪仍需主机侧核对路由和实际流量，复制内容不含设备名和地址。
+
 ### 接下来按用户问题推进
 
 | 顺序 | 体验 | 验收标准 |
@@ -92,6 +94,7 @@
 - DNS 页按需读取 `GET /dns/health`，只把固定分类放入查询结果，失效时不回放旧摘要。读取失败与 DNS 观测失败分别处理。两秒超时，切换控制器取消旧请求。Chromium 模拟了无请求待机、主组健康与回退故障、过期、未启用、401、403、404、格式错误、超时恢复和切换控制器。9 次主动请求均未携带域名，没有发起主动解析。
 - 在 `clash-dashboard/` 运行 `node --experimental-strip-types --test tests/dnsSummary.test.mjs`，6 项通过。保持 Node 22.23.3 和 pnpm 11.27.0，运行 `pnpm run lint` 与 `pnpm run build`。
 - Flows 复用现有 WebSocket。选择消失、断开、过滤或切换控制器时不保留上一次预览。运行 `node --experimental-strip-types --test tests/flowSummary.test.mjs` 覆盖量级边界、未知结束类别、不一致计数和敏感字段。Chromium 模拟同目标不同端口、重排、断线重连和切换历史范围，无新增 HTTP 请求。
+- TUN 卡片复用原有 `/configs` 请求。Chromium 模拟旧内核、显式路由、默认路由、主机自行管理路由、任务未就绪和鉴权失败。运行 `node --experimental-strip-types --test tests/*.test.mjs` 共 25 项通过，另运行 lint、生产构建。没有操作主机网卡、调用模型或验证真实系统路由。
 
 ### codex/ai-diagnostics 历史验证
 
