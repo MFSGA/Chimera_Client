@@ -29,12 +29,15 @@ pub fn routes(
     Router::new()
         .route(
             "/connections",
-            get(connections).layer(axum::Extension(shutdown)),
+            get(connections).layer(axum::Extension(shutdown.clone())),
         )
         .route("/traffic", get(traffic))
         .route("/memory", get(memory))
         .route("/logs", get(logs::handle))
-        .route("/flows", get(flows_ws_handle))
+        .route(
+            "/flows",
+            get(flows_ws_handle).layer(axum::Extension(shutdown)),
+        )
         .with_state(state)
 }
 

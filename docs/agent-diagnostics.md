@@ -89,6 +89,12 @@
 - 签名合并提交 `32e71a61` 的两个父提交为 `344330cf` 和 `b193b13f`。相对整合分支，仅有 Dashboard 与本文档变化。再次比对远端分支头，`ref@04a85af4`、`ref-meow@a69472d7` 和 `ref-mihomo@95492550` 均与本次检出的源码一致。
 - 在仓库根目录运行 `cargo check --workspace --locked`，在 `clash-dashboard/` 运行 `node --experimental-strip-types --test tests/*.test.mjs`（25 项）、`pnpm run lint`、`pnpm run build`，均通过。Chromium 模拟控制器重测连接、历史失败、DNS、Flows 和 TUN 五个入口，切换实例、超时和复制等场景通过。未调用外部模型，未操作主机网络。
 
+### 原址重载与流量摘要
+
+基线 `5ae28504` 复用了旧流量订阅。仅模拟浏览器断线无法验证控制器是否真的关闭旧连接。通过本机回环地址重载控制器并更换测试凭据，复现旧 `/ws/flows` 在两秒后仍未关闭。参考 [clash-rs](https://github.com/oxi-proxy/clash-rs/blob/04a85af4e0dd3c972e1aa5895818a76d06713e07/clash-lib/src/app/api/websocket.rs) 的流生命周期，在本地沿用 `/ws/connections` 的取消信号。原控制器退出时停止发送，浏览器清空旧摘要。HTTP 与现有鉴权保持不变。
+
+运行 `cargo test --locked -p clash-lib --features ws --test dashboard_websocket_contract_tests -- --test-threads=1`，6 项通过，覆盖旧连接终止及新凭据读取新流。测试所需的 `ws` 特性由测试文件声明，控制器 WebSocket 服务本身仍可独立启用。单独撤销该修复会恢复旧流风险。
+
 ### codex/ai-evolution 初始验证
 
 - 基于远端 `master` 的 `9de420fa`（v0.32.0）及本地已整理的三笔提交，起点为 `258a43dd`，文件树与原 AI 分支 `6ad76701` 一致。原本地 `master` 为 `348a3495`，当时尚未完成分叉整合。只读核对桌面端 `48b4bab9`，现有八个工具仍未接入单条路径决策。

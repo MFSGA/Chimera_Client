@@ -12,6 +12,7 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 use crate::{
@@ -321,6 +322,7 @@ pub struct WsFlowQuery {
 
 pub async fn ws_handle(
     ws: WebSocketUpgrade,
+    axum::Extension(shutdown): axum::Extension<CancellationToken>,
     State(state): State<Arc<AppState>>,
     Query(q): Query<WsFlowQuery>,
 ) -> impl IntoResponse {
@@ -351,7 +353,11 @@ pub async fn ws_handle(
     };
 
     ws.on_failed_upgrade(|err| warn!("ws/flows upgrade error: {}", err))
-        .on_upgrade(async move |socket| callback(socket).await)
+        .on_upgrade(async move |socket| {
+            // Upgraded sockets otherwise keep the old statistics manager
+            // alive when the controller is replaced at the same address.
+            shutdown.run_until_cancelled(callback(socket)).await;
+        })
 }
 
 #[cfg(test)]

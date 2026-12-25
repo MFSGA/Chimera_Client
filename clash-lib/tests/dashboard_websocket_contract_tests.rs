@@ -269,9 +269,21 @@ rules:
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial]
 async fn connections_stream_is_retired_when_controller_reloads_at_same_address() {
+    let current = reload_with_stream("connections", 100).await;
+    assert!(current["connections"].is_array());
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[serial_test::serial]
+async fn flows_stream_is_retired_when_controller_reloads_at_same_address() {
+    let current = reload_with_stream("flows", 1).await;
+    assert!(current.is_array());
+}
+
+async fn reload_with_stream(stream: &str, interval: u64) -> serde_json::Value {
     let (_clash, api_port) = start_client();
     let (mut socket, _) = connect_async(format!(
-        "ws://127.0.0.1:{api_port}/ws/connections?token=clash-rs&interval=100"
+        "ws://127.0.0.1:{api_port}/ws/{stream}?token=clash-rs&interval={interval}"
     ))
     .await
     .unwrap();
@@ -303,8 +315,6 @@ async fn connections_stream_is_retired_when_controller_reloads_at_same_address()
         }
     })
     .await
-    .expect("old controller kept streaming obsolete connections");
-    let current =
-        first_json_message(api_port, "/ws/connections?token=replacement").await;
-    assert!(current["connections"].is_array());
+    .expect("old controller kept streaming obsolete snapshots");
+    first_json_message(api_port, &format!("/ws/{stream}?token=replacement")).await
 }
