@@ -264,6 +264,41 @@ fn validate_throughput_route(config_yaml: &str) -> anyhow::Result<()> {
 }
 
 #[cfg(all(docker_test, throughput_test))]
+fn throughput_destinations(
+    linux_ci: bool,
+    client_ip: Option<&str>,
+    gateway_ip: Option<&str>,
+) -> anyhow::Result<Vec<String>> {
+    if linux_ci {
+        // All throughput peers run on bridge networks. The echo listener
+        // is on the host. Avoid probing unrelated interfaces and relying
+        // on Docker Desktop's DNS name on the Linux runner.
+        let address = client_ip.or(gateway_ip).ok_or_else(|| {
+            anyhow::anyhow!("missing Docker bridge gateway for throughput echo")
+        })?;
+        return Ok(vec![address.to_owned()]);
+    }
+    Ok(destination_list(gateway_ip.map(str::to_owned)))
+}
+
+#[cfg(all(docker_test, throughput_test))]
+async fn wait_upload_receipt(
+    conn: &mut (impl AsyncRead + Unpin),
+    deadline: Duration,
+) -> anyhow::Result<()> {
+    let mut sync = [0; 1];
+    tokio::time::timeout(deadline, conn.read_exact(&mut sync))
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "timed out waiting for echo upload receipt after {deadline:?}"
+            )
+        })??;
+    anyhow::ensure!(sync == [0xAC], "invalid sync marker: {sync:?}");
+    Ok(())
+}
+
+#[cfg(all(docker_test, throughput_test))]
 pub async fn clash_process_e2e_throughput(
     binary: &std::path::Path,
     config_yaml: &str,
@@ -276,6 +311,12 @@ pub async fn clash_process_e2e_throughput(
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     validate_throughput_route(config_yaml)?;
+    let client_ip = std::env::var("CLIENT_IP").ok().filter(|s| !s.is_empty());
+    let destinations = throughput_destinations(
+        use_ci_host_network(),
+        client_ip.as_deref(),
+        gateway_ip.as_deref(),
+    )?;
     let work_dir = tempfile::tempdir()?;
     std::fs::write(work_dir.path().join("config.yaml"), config_yaml)?;
 
@@ -325,8 +366,6 @@ pub async fn clash_process_e2e_throughput(
         child.start_kill().ok();
     })?;
 
-    let client_ip = std::env::var("CLIENT_IP").ok();
-    let destinations = destination_list(gateway_ip.clone());
     let mut last_err = anyhow::anyhow!("no destinations");
     const RUNS: usize = 3;
 
@@ -335,7 +374,7 @@ pub async fn clash_process_e2e_throughput(
         let mut download_samples = Vec::with_capacity(RUNS);
         let mut dest_ok = true;
 
-        for _run in 0..RUNS {
+        for run in 1..=RUNS {
             let listener_clone = echo_listener.clone();
             let pbe = payload_bytes;
             let expected_payload = payload.clone();
@@ -378,6 +417,8 @@ pub async fn clash_process_e2e_throughput(
                 anyhow::Ok(())
             });
 
+            // The outer Docker deadline may cancel this whole future.
+            let echo_task = tokio_util::task::AbortOnDropHandle::new(echo_task);
             let proxy_addr: std::net::SocketAddr =
                 format!("127.0.0.1:{socks_port}").parse().unwrap();
             let mut conn = match tokio::time::timeout(
@@ -389,13 +430,11 @@ pub async fn clash_process_e2e_throughput(
                 Ok(Ok(conn)) => conn,
                 Ok(Err(err)) => {
                     last_err = err.into();
-                    echo_task.abort();
                     dest_ok = false;
                     break;
                 }
                 Err(_) => {
                     last_err = anyhow::anyhow!("socks5_connect timeout");
-                    echo_task.abort();
                     dest_ok = false;
                     break;
                 }
@@ -410,7 +449,6 @@ pub async fn clash_process_e2e_throughput(
                     conn.write_all(&payload[sent..sent + to_send]).await
                 {
                     last_err = err.into();
-                    echo_task.abort();
                     dest_ok = false;
                     break;
                 }
@@ -421,21 +459,16 @@ pub async fn clash_process_e2e_throughput(
             }
             if let Err(err) = conn.flush().await {
                 last_err = err.into();
-                echo_task.abort();
                 dest_ok = false;
                 break;
             }
 
-            let mut sync = [0u8; 1];
-            if let Err(err) = conn.read_exact(&mut sync).await {
-                last_err = err.into();
-                echo_task.abort();
-                dest_ok = false;
-                break;
-            }
-            if sync != [0xACu8] {
-                last_err = anyhow::anyhow!("invalid sync marker: {sync:?}");
-                echo_task.abort();
+            if let Err(err) =
+                wait_upload_receipt(&mut conn, Duration::from_secs(30)).await
+            {
+                last_err = err.context(format!(
+                    "{label} upload {run}/{RUNS} ({payload_bytes} bytes)"
+                ));
                 dest_ok = false;
                 break;
             }
@@ -447,13 +480,11 @@ pub async fn clash_process_e2e_throughput(
             let download_start = std::time::Instant::now();
             if let Err(err) = conn.write_all(&[0xCAu8]).await {
                 last_err = err.into();
-                echo_task.abort();
                 dest_ok = false;
                 break;
             }
             if let Err(err) = conn.flush().await {
                 last_err = err.into();
-                echo_task.abort();
                 dest_ok = false;
                 break;
             }
@@ -467,7 +498,6 @@ pub async fn clash_process_e2e_throughput(
                 {
                     Ok(0) => {
                         last_err = anyhow::anyhow!("premature EOF on download");
-                        echo_task.abort();
                         dest_ok = false;
                         break;
                     }
@@ -476,7 +506,6 @@ pub async fn clash_process_e2e_throughput(
                     }
                     Err(err) => {
                         last_err = err.into();
-                        echo_task.abort();
                         dest_ok = false;
                         break;
                     }
@@ -548,6 +577,35 @@ mod throughput_metrics_tests {
         clash_rs_binary_path, destination_kind, median_mbps, samples_mbps,
         stdev_mbps, throughput_profile_name,
     };
+
+    #[test]
+    fn linux_throughput_selects_only_the_bridge_gateway_or_explicit_client() {
+        let gateway = Some("172.17.0.1");
+        assert_eq!(
+            super::throughput_destinations(true, None, gateway).unwrap(),
+            ["172.17.0.1"]
+        );
+        assert_eq!(
+            super::throughput_destinations(true, Some("192.0.2.1"), gateway)
+                .unwrap(),
+            ["192.0.2.1"]
+        );
+        assert!(super::throughput_destinations(true, None, None).is_err());
+    }
+
+    #[tokio::test]
+    async fn throughput_receipt_detects_stalls_and_wrong_markers() {
+        use tokio::io::AsyncWriteExt;
+        let (mut client, mut server) = tokio::io::duplex(2);
+        let wait = std::time::Duration::from_millis(10);
+        let stalled = super::wait_upload_receipt(&mut client, wait)
+            .await
+            .unwrap_err();
+        assert!(stalled.to_string().contains("timed out"));
+        server.write_all(&[0, 0xAC]).await.unwrap();
+        assert!(super::wait_upload_receipt(&mut client, wait).await.is_err());
+        super::wait_upload_receipt(&mut client, wait).await.unwrap();
+    }
 
     #[test]
     fn throughput_requires_an_explicit_proxy_route() {

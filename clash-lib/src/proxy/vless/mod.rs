@@ -1771,6 +1771,7 @@ mod e2e {
 
     async fn build_xhttp_runner(
         server_config: &str,
+        udp_host_port: Option<u16>,
     ) -> anyhow::Result<DockerTestRunner> {
         let test_config_dir = config_helper::test_config_base_dir();
         let cert = test_config_dir.join("certs/example.org.pem");
@@ -1778,9 +1779,12 @@ mod e2e {
         let mut tmp = tempfile::NamedTempFile::new_in(&test_config_dir)?;
         use std::io::Write as _;
         tmp.write_all(server_config.as_bytes())?;
-        let result = DockerTestRunnerBuilder::new()
-            .image(IMAGE_XRAY)
-            .no_port()
+        let builder = DockerTestRunnerBuilder::new().image(IMAGE_XRAY);
+        let builder = match udp_host_port {
+            Some(port) => builder.loopback_udp_port(port, XRAY_CONTAINER_PORT),
+            None => builder.no_port(),
+        };
+        let result = builder
             .mounts(&[
                 (tmp.path().to_str().unwrap(), "/etc/xray/config.json"),
                 (cert.to_str().unwrap(), "/etc/ssl/v2ray/fullchain.pem"),
@@ -1793,7 +1797,7 @@ mod e2e {
     }
 
     async fn get_xhttp_h2_runner() -> anyhow::Result<DockerTestRunner> {
-        let runner = build_xhttp_runner(VLESS_XHTTP_H2_SERVER_CONFIG).await?;
+        let runner = build_xhttp_runner(VLESS_XHTTP_H2_SERVER_CONFIG, None).await?;
         let readiness_timeout = std::time::Duration::from_secs(20);
         let readiness_deadline = tokio::time::Instant::now() + readiness_timeout;
         let readiness = tokio::time::timeout_at(readiness_deadline, async {
@@ -1867,13 +1871,12 @@ mod e2e {
     }
 
     #[cfg(feature = "xhttp-h3")]
-    async fn xhttp_h3_handshake_probe(server: &str) -> anyhow::Result<()> {
+    async fn xhttp_h3_handshake_probe(host_port: u16) -> anyhow::Result<()> {
         use quinn::{
             ClientConfig, Endpoint, VarInt, crypto::rustls::QuicClientConfig,
         };
 
-        let server_ip = server.parse()?;
-        let server_addr = std::net::SocketAddr::new(server_ip, XRAY_CONTAINER_PORT);
+        let server_addr = std::net::SocketAddr::new(LOCAL_ADDR.parse()?, host_port);
         let tls_probe = TlsClient::new(
             true,
             "example.org".to_owned(),
@@ -1896,7 +1899,7 @@ mod e2e {
 
     #[cfg(feature = "xhttp-h3")]
     async fn wait_xhttp_h3_ready(
-        server: &str,
+        host_port: u16,
         timeout: std::time::Duration,
     ) -> anyhow::Result<()> {
         let deadline = tokio::time::Instant::now() + timeout;
@@ -1912,7 +1915,7 @@ mod e2e {
                 (now + std::time::Duration::from_secs(3)).min(deadline);
             match tokio::time::timeout_at(
                 attempt_deadline,
-                xhttp_h3_handshake_probe(server),
+                xhttp_h3_handshake_probe(host_port),
             )
             .await
             {
@@ -1936,16 +1939,14 @@ mod e2e {
     }
 
     #[cfg(feature = "xhttp-h3")]
-    async fn get_xhttp_h3_runner() -> anyhow::Result<DockerTestRunner> {
-        let runner = build_xhttp_runner(VLESS_XHTTP_H3_SERVER_CONFIG).await?;
+    async fn get_xhttp_h3_runner(
+        host_port: u16,
+    ) -> anyhow::Result<DockerTestRunner> {
+        let runner =
+            build_xhttp_runner(VLESS_XHTTP_H3_SERVER_CONFIG, Some(host_port))
+                .await?;
         let readiness_timeout = std::time::Duration::from_secs(20);
-        let readiness = async {
-            let server = runner
-                .container_ip()
-                .ok_or_else(|| anyhow::anyhow!("xray container has no IP"))?;
-            wait_xhttp_h3_ready(&server, readiness_timeout).await
-        }
-        .await;
+        let readiness = wait_xhttp_h3_ready(host_port, readiness_timeout).await;
         if let Err(readiness_error) = readiness {
             return match runner.cleanup().await {
                 Ok(()) => Err(readiness_error),
@@ -2189,10 +2190,8 @@ rules:
         let socks_port = alloc_port();
         let echo_port = alloc_port();
 
-        let container = get_xhttp_h3_runner().await?;
-        let server = container
-            .container_ip()
-            .ok_or_else(|| anyhow::anyhow!("xray container has no IP"))?;
+        let host_port = alloc_port();
+        let container = get_xhttp_h3_runner(host_port).await?;
         let gateway_ip = container.docker_gateway_ip();
 
         let mmdb = config_helper::test_config_base_dir()
@@ -2227,8 +2226,8 @@ rules:
 "#,
             socks_port = socks_port,
             mmdb = mmdb,
-            server = server,
-            port = XRAY_CONTAINER_PORT,
+            server = LOCAL_ADDR,
+            port = host_port,
             uuid = UUID,
         );
 

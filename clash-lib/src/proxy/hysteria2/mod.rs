@@ -1313,6 +1313,7 @@ mod e2e {
 
     async fn build_hysteria2_runner(
         server_config: &str,
+        host_port: Option<u16>,
     ) -> anyhow::Result<DockerTestRunner> {
         let test_config_dir = config_helper::test_config_base_dir();
         let cert = test_config_dir.join("certs/example.org.pem");
@@ -1321,10 +1322,13 @@ mod e2e {
         let mut tmp = tempfile::NamedTempFile::new_in(&test_config_dir)?;
         tmp.write_all(server_config.as_bytes())?;
 
-        let runner = DockerTestRunnerBuilder::new()
-            .image(IMAGE_HYSTERIA)
+        let builder = DockerTestRunnerBuilder::new().image(IMAGE_HYSTERIA);
+        let builder = match host_port {
+            Some(port) => builder.loopback_udp_port(port, CONTAINER_PORT),
+            None => builder.no_port(),
+        };
+        let runner = builder
             .cmd(&["server"])
-            .no_port()
             .mounts(&[
                 (tmp.path().to_str().unwrap(), "/config.json"),
                 (cert.to_str().unwrap(), "/home/ubuntu/my.crt"),
@@ -1348,7 +1352,7 @@ mod e2e {
             .await
     }
 
-    fn base_config(server: &str, socks_port: u16, extra: &str) -> String {
+    fn base_config(host_port: u16, socks_port: u16, extra: &str) -> String {
         let mmdb = config_helper::test_config_base_dir()
             .join("Country.mmdb")
             .to_str()
@@ -1375,8 +1379,8 @@ rules:
 "#,
             socks_port = socks_port,
             mmdb = mmdb,
-            server = server,
-            port = CONTAINER_PORT,
+            server = LOCAL_ADDR,
+            port = host_port,
             extra = extra,
         )
     }
@@ -1504,7 +1508,7 @@ rules:
     #[tokio::test]
     async fn e2e_network_reset_reauthenticates_hysteria2() -> anyhow::Result<()> {
         initialize();
-        let hysteria = build_hysteria2_runner(HYSTERIA2_SERVER_CONFIG).await?;
+        let hysteria = build_hysteria2_runner(HYSTERIA2_SERVER_CONFIG, None).await?;
         let server = hysteria.container_ip().unwrap_or(LOCAL_ADDR.to_owned());
         let echo = match build_echo_runner().await {
             Ok(echo) => echo,
@@ -1647,11 +1651,12 @@ rules:
         let socks_port = alloc_port();
         let echo_port = alloc_port();
 
-        let container = build_hysteria2_runner(HYSTERIA2_SERVER_CONFIG).await?;
-        let server = container.container_ip().unwrap_or(LOCAL_ADDR.to_owned());
+        let host_port = alloc_port();
+        let container =
+            build_hysteria2_runner(HYSTERIA2_SERVER_CONFIG, Some(host_port)).await?;
         let gateway_ip = container.docker_gateway_ip();
 
-        let config = base_config(&server, socks_port, "");
+        let config = base_config(host_port, socks_port, "");
 
         container
             .run_and_cleanup(async move {
@@ -1677,12 +1682,13 @@ rules:
         let socks_port = alloc_port();
         let echo_port = alloc_port();
 
-        let container = build_hysteria2_runner(HYSTERIA2_SERVER_CONFIG).await?;
+        let host_port = alloc_port();
+        let container =
+            build_hysteria2_runner(HYSTERIA2_SERVER_CONFIG, Some(host_port)).await?;
         container.apply_netem(50, 1.0).await?;
-        let server = container.container_ip().unwrap_or(LOCAL_ADDR.to_owned());
         let gateway_ip = container.docker_gateway_ip();
 
-        let config = base_config(&server, socks_port, "");
+        let config = base_config(host_port, socks_port, "");
 
         container
             .run_and_cleanup(async move {
@@ -1708,15 +1714,18 @@ rules:
         let socks_port = alloc_port();
         let echo_port = alloc_port();
 
-        let container =
-            build_hysteria2_runner(HYSTERIA_SALAMANDER_SERVER_CONFIG).await?;
-        let server = container.container_ip().unwrap_or(LOCAL_ADDR.to_owned());
+        let host_port = alloc_port();
+        let container = build_hysteria2_runner(
+            HYSTERIA_SALAMANDER_SERVER_CONFIG,
+            Some(host_port),
+        )
+        .await?;
         let gateway_ip = container.docker_gateway_ip();
 
         let extra = r#"    obfs: salamander
     obfs-password: salamander-password
 "#;
-        let config = base_config(&server, socks_port, extra);
+        let config = base_config(host_port, socks_port, extra);
 
         container
             .run_and_cleanup(async move {

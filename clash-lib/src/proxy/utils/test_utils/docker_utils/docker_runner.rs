@@ -410,6 +410,21 @@ impl DockerTestRunnerBuilder {
         self
     }
 
+    /// Keep QUIC on the host's loopback route without leaving the container's
+    /// network namespace, where netem applies to eth0.
+    pub fn loopback_udp_port(mut self, host_port: u16, container_port: u16) -> Self {
+        let port = format!("{container_port}/udp");
+        self.exposed_ports = vec![port.clone()];
+        self.host_config.port_bindings = Some(HashMap::from([(
+            port,
+            Some(vec![PortBinding {
+                host_ip: Some(super::consts::LOCAL_ADDR.to_owned()),
+                host_port: Some(host_port.to_string()),
+            }]),
+        )]));
+        self
+    }
+
     pub fn host_network(mut self) -> Self {
         self.exposed_ports = Vec::new();
         self.host_config.network_mode = Some("host".to_owned());
@@ -597,7 +612,20 @@ where
 mod tests {
     use std::{net::SocketAddr, time::Duration};
 
-    use super::{is_image_not_found, wait_tcp_ready};
+    use super::{DockerTestRunnerBuilder, is_image_not_found, wait_tcp_ready};
+
+    #[test]
+    fn loopback_udp_port_replaces_default_ports_without_host_networking() {
+        let builder = DockerTestRunnerBuilder::new().loopback_udp_port(30123, 8443);
+        assert_eq!(builder.exposed_ports, ["8443/udp"]);
+        assert!(builder.host_config.network_mode.is_none());
+        let bindings = builder.host_config.port_bindings.unwrap();
+        assert_eq!(bindings.len(), 1);
+        let published = bindings["8443/udp"].as_ref().unwrap();
+        assert_eq!(published.len(), 1);
+        assert_eq!(published[0].host_ip.as_deref(), Some("127.0.0.1"));
+        assert_eq!(published[0].host_port.as_deref(), Some("30123"));
+    }
 
     #[test]
     fn only_missing_images_trigger_registry_pulls() {
