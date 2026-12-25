@@ -1,5 +1,7 @@
 [default]
 locale = "en"
+# This literal is the rejected near miss in config::def's DNS privacy test.
+extend-ignore-re = ['"use-sytem-hosts"']
 
 [default.extend-words]
 # Explicit Congestion Notification codepoints and names from etherparse.
