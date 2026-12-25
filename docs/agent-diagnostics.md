@@ -22,6 +22,8 @@
 
 在 **DNS → Resolver health → Check health** 手动读取本次被动观测。域名输入框只供原来的 Query 使用。主组、回退组分开显示，策略组和引导组不计入摘要。状态来自内核，客户端时钟只用于解释未知状态下的旧观测。上游返回 NXDOMAIN 也可以说明它正常应答，不能据此保证某个域名能解析。快照不自动刷新。
 
+在 **Flows → AI summary** 选择一组流量。每组按目标、端口和协议区分，只说明累计量级、传输方向和已知结束类别。不能据此推断当前速率，或判定其中一条连接的断开原因。关闭 Include closed 时不分析历史结束类别。
+
 ### 接下来按用户问题推进
 
 | 顺序 | 体验 | 验收标准 |
@@ -89,6 +91,7 @@
 
 - DNS 页按需读取 `GET /dns/health`，只把固定分类放入查询结果，失效时不回放旧摘要。读取失败与 DNS 观测失败分别处理。两秒超时，切换控制器取消旧请求。Chromium 模拟了无请求待机、主组健康与回退故障、过期、未启用、401、403、404、格式错误、超时恢复和切换控制器。9 次主动请求均未携带域名，没有发起主动解析。
 - 在 `clash-dashboard/` 运行 `node --experimental-strip-types --test tests/dnsSummary.test.mjs`，6 项通过。保持 Node 22.23.3 和 pnpm 11.27.0，运行 `pnpm run lint` 与 `pnpm run build`。
+- Flows 复用现有 WebSocket。选择消失、断开、过滤或切换控制器时不保留上一次预览。运行 `node --experimental-strip-types --test tests/flowSummary.test.mjs` 覆盖量级边界、未知结束类别、不一致计数和敏感字段。Chromium 模拟同目标不同端口、重排、断线重连和切换历史范围，无新增 HTTP 请求。
 
 ### codex/ai-diagnostics 历史验证
 
