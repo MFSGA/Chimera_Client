@@ -254,23 +254,19 @@ async fn validate_config(
     let internal: InternalConfig = match definition.try_into() {
         Ok(config) => config,
         Err(error) => {
-            return invalid_config_response(ValidationIssue {
-                code: "config_conversion",
-                node: None,
-                field_path: None,
-                message: error.to_string(),
-            });
+            return invalid_config_response(config_issue(
+                "config_conversion",
+                &error,
+            ));
         }
     };
     let internal = match internal.validate() {
         Ok(config) => config,
         Err(error) => {
-            return invalid_config_response(ValidationIssue {
-                code: "config_validation",
-                node: None,
-                field_path: None,
-                message: error.to_string(),
-            });
+            return invalid_config_response(config_issue(
+                "config_validation",
+                &error,
+            ));
         }
     };
 
@@ -321,15 +317,8 @@ async fn validate_config(
         .map(|outbound| outbound.name.clone())
         .collect::<HashSet<_>>();
     let mut errors = outbounds
-        .iter()
-        .filter_map(|outbound| {
-            outbound.error.as_ref().map(|message| ValidationIssue {
-                code: "outbound_conversion",
-                node: Some(outbound.name.clone()),
-                field_path: None,
-                message: message.clone(),
-            })
-        })
+        .iter_mut()
+        .filter_map(outbound_issue)
         .collect::<Vec<_>>();
     if declared_plain_names.contains(PROXY_GLOBAL) {
         errors.push(ValidationIssue {
@@ -373,6 +362,37 @@ async fn validate_config(
         validation_scope: "offline-config-outbound-connector-and-group-validation",
         errors,
         outbounds,
+    })
+}
+
+// Both outbounds[].error and errors[].message are serialized. Never return
+// the lower-level connector diagnostic, which can contain credentials.
+fn outbound_issue(
+    outbound: &mut OutboundValidationResult,
+) -> Option<ValidationIssue> {
+    let message = outbound.error.as_mut()?;
+    let details = message.to_ascii_lowercase();
+    *message = if details.contains("dns server") {
+        "invalid DNS server"
+    } else if details.contains("uuid") {
+        "invalid UUID"
+    } else if details.contains("reality") {
+        "invalid REALITY configuration"
+    } else if details.contains("private key") || details.contains("public key") {
+        "invalid key material"
+    } else if details.contains("password") || details.contains("credential") {
+        "invalid credentials"
+    } else if details.contains("tls") {
+        "invalid TLS configuration"
+    } else {
+        "outbound validation failed"
+    }
+    .to_owned();
+    Some(ValidationIssue {
+        code: "outbound_conversion",
+        node: Some(outbound.name.clone()),
+        field_path: None,
+        message: message.clone(),
     })
 }
 
@@ -479,27 +499,103 @@ fn validate_proxy_groups(
     issues
 }
 
+fn config_issue(code: &'static str, error: &crate::Error) -> ValidationIssue {
+    // Conversion errors can include complete URIs and DNS selectors. Return
+    // only known field labels, never a fragment copied from the diagnostic.
+    let details = error.to_string().to_ascii_lowercase();
+    let field = [
+        (
+            "proxy-server-nameserver-policy",
+            "dns.proxy-server-nameserver-policy",
+        ),
+        ("nameserver-policy", "dns.nameserver-policy"),
+        ("default-nameserver", "dns.default-nameserver"),
+        ("proxy-server-nameserver", "dns.proxy-server-nameserver"),
+        ("dns nameserver", "dns.nameserver"),
+        ("dns listen", "dns.listen"),
+        ("dns.listen", "dns.listen"),
+        ("dns.fallback-filter", "dns.fallback-filter"),
+        ("dns.fallback-lazy-query", "dns.fallback-lazy-query"),
+        ("dns.", "dns"),
+        ("tun.", "tun"),
+    ]
+    .into_iter()
+    .find_map(|(pattern, field)| details.contains(pattern).then_some(field));
+    let message = if code == "privacy_field" {
+        "unsupported or misspelled DNS or TUN privacy setting"
+    } else if details.contains("invalid domain") {
+        "invalid domain selector"
+    } else if details.contains("invalid interface") {
+        "invalid network interface"
+    } else if details.contains("unsupported scheme") {
+        "unsupported upstream scheme"
+    } else {
+        "invalid configuration"
+    };
+    ValidationIssue {
+        code,
+        node: None,
+        field_path: field.map(str::to_owned),
+        message: message.to_owned(),
+    }
+}
+
 fn parse_config_definition(payload: &str) -> Result<def::Config, ValidationIssue> {
     let mut value: serde_yaml::Value =
         serde_yaml::from_str(payload).map_err(|error| ValidationIssue {
             code: "yaml_syntax",
             node: None,
             field_path: None,
-            message: error.to_string(),
+            message: error.location().map_or_else(
+                || "invalid YAML syntax".to_owned(),
+                |loc| {
+                    format!(
+                        "invalid YAML syntax at line {}, column {}",
+                        loc.line(),
+                        loc.column()
+                    )
+                },
+            ),
         })?;
-    value.apply_merge().map_err(|error| ValidationIssue {
+    value.apply_merge().map_err(|_| ValidationIssue {
         code: "yaml_merge",
         node: None,
         field_path: None,
-        message: error.to_string(),
+        message: "invalid YAML merge or anchor".to_owned(),
     })?;
+    def::Config::validate_privacy_fields(&value)
+        .map_err(|error| config_issue("privacy_field", &error))?;
     serde_path_to_error::deserialize(value.clone()).map_err(|error| {
         let path = error.path().to_string();
+        // Map entries can be private host names, selectors or provider IDs.
+        // Keep schema paths and proxy indices for clients that highlight fields.
+        let field = match path.split('.').next() {
+            Some(section @ ("hosts" | "proxy-providers" | "rule-providers")) => {
+                section
+            }
+            Some("dns") if path.starts_with("dns.fallback-filter.") => path.as_str(),
+            Some("dns" | "tun") => path
+                .match_indices('.')
+                .nth(1)
+                .map_or(path.as_str(), |(index, _)| &path[..index]),
+            _ => path.as_str(),
+        };
+        let detail = error.inner().to_string();
+        let kind = [
+            "unknown field",
+            "unknown variant",
+            "missing field",
+            "duplicate field",
+            "invalid type",
+        ]
+        .into_iter()
+        .find(|kind| detail.starts_with(kind))
+        .unwrap_or("invalid value");
         ValidationIssue {
             code: "config_deserialization",
             node: node_for_config_path(&value, &path),
-            field_path: (!path.is_empty()).then_some(path),
-            message: error.inner().to_string(),
+            field_path: (!field.is_empty()).then(|| field.to_owned()),
+            message: kind.to_owned(),
         }
     })
 }
@@ -587,9 +683,11 @@ async fn update_configs(
     match reload_tx.send((cfg, done)).await {
         Ok(_) => match wait.await {
             Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
-            Ok(Err(err)) => {
-                (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response()
-            }
+            Ok(Err(_)) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "configuration reload failed",
+            )
+                .into_response(),
             Err(_) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "config reload task terminated unexpectedly",
@@ -871,5 +969,104 @@ mod tests {
         assert_eq!(error.field_path.as_deref(), Some("proxies[0].type"));
         assert_eq!(error.code, "config_deserialization");
         assert!(!error.message.is_empty());
+    }
+
+    #[test]
+    fn validation_checks_dns_and_tun_privacy_after_yaml_merge() {
+        for payload in [
+            "dns: {enable: false, fallback-lazy-query: true}",
+            "tun: {enable: false, dns-mode: private-value}",
+            "tun: {dns-hijak: private-value}",
+            "template: &p {nameserver-polcy: private-value}\ndns: {<<: *p}",
+            "dns: {listen: {tpc: private-value}}",
+            "dns: {listen: {doh: {ca-ky: private-value}}}",
+            "dns: {fallback-filter: {geoip-cod: private-value}}",
+            "dns: {fallback-filter: {geosite: [private-value]}}",
+        ] {
+            assert!(payload.parse::<crate::config::def::Config>().is_err());
+            let issue = parse_config_definition(payload)
+                .err()
+                .expect("validation must enforce runtime privacy checks");
+            assert_eq!(issue.code, "privacy_field");
+            assert!(!issue.message.contains("private-value"));
+        }
+        assert!(parse_config_definition("dns: {vendor-extension: true}").is_ok());
+    }
+
+    #[test]
+    fn validation_reports_yaml_location_and_merge_failure_without_values() {
+        for (payload, code) in [
+            ("secret: private-value\ndns: [", "yaml_syntax"),
+            ("dns: {<<: private-value}", "yaml_merge"),
+        ] {
+            let issue = parse_config_definition(payload).err().unwrap();
+            assert_eq!(issue.code, code);
+            assert!(!issue.message.contains("private-value"));
+            if code == "yaml_syntax" {
+                assert!(issue.message.contains("line"));
+                assert!(issue.message.contains("column"));
+            }
+        }
+    }
+
+    #[test]
+    fn validation_redacts_conversion_and_both_outbound_error_fields() {
+        let error = crate::Error::InvalidConfig(
+            "DNS nameserver-policy invalid domain selector: private-value"
+                .to_owned(),
+        );
+        for code in ["config_conversion", "config_validation"] {
+            let issue = super::config_issue(code, &error);
+            assert_eq!(issue.code, code);
+            assert_eq!(issue.field_path.as_deref(), Some("dns.nameserver-policy"));
+            assert!(!issue.message.contains("private-value"));
+        }
+        let mut outbound = super::OutboundValidationResult {
+            name: "edge-a".to_owned(),
+            protocol: "vless".to_owned(),
+            valid: false,
+            error: Some("invalid UUID: private-value".to_owned()),
+        };
+        let issue = super::outbound_issue(&mut outbound).unwrap();
+        assert_eq!(issue.code, "outbound_conversion");
+        assert_eq!(issue.node.as_deref(), Some("edge-a"));
+        assert_eq!(issue.message, "invalid UUID");
+        assert_eq!(outbound.error.as_deref(), Some(issue.message.as_str()));
+    }
+
+    #[test]
+    fn validation_hides_rejected_scalars_and_private_policy_keys() {
+        for (payload, path) in [
+            ("dns: {nameserver: private-value}", "dns.nameserver"),
+            ("hosts: {private-value.example: [bad]}", "hosts"),
+            (
+                "dns: {fallback-filter: {geoip: private-value}}",
+                "dns.fallback-filter.geoip",
+            ),
+            (
+                "dns: {resolver-profiles: {private-value: {servers: [bad], unknown: true}}}",
+                "dns.resolver-profiles",
+            ),
+            (
+                "dns: {nameserver-policy: {private-value.example: {bad: true}}}",
+                "dns.nameserver-policy",
+            ),
+            (
+                "proxies: [{name: edge-a, type: private-value}]",
+                "proxies[0].type",
+            ),
+        ] {
+            let issue = parse_config_definition(payload)
+                .err()
+                .expect("invalid field type");
+            assert_eq!(issue.code, "config_deserialization");
+            assert_eq!(issue.field_path.as_deref(), Some(path));
+            let response = super::invalid_config_response(issue);
+            assert!(
+                !serde_json::to_string(&response.0)
+                    .unwrap()
+                    .contains("private-value")
+            );
+        }
     }
 }

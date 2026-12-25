@@ -9,7 +9,7 @@ use crate::{
         dns::{ThreadSafeDNSResolver, dns_error_response, exchange_with_resolver},
     },
     config::internal::config::DnsHijackRule,
-    session::{Network, Session, Type, find_process_name},
+    session::{Network, Session, Type},
 };
 
 fn should_hijack_tcp_dns(
@@ -119,8 +119,6 @@ pub(crate) async fn handle_inbound_stream(
         return;
     }
 
-    let process_name = find_process_name(source, Some(destination), Network::Tcp);
-
     let sess = Session {
         network: Network::Tcp,
         typ: Type::Tun,
@@ -128,7 +126,6 @@ pub(crate) async fn handle_inbound_stream(
         destination: destination.into(),
         iface: None,
         so_mark,
-        process_name,
         ..Default::default()
     };
 

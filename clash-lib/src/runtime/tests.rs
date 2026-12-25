@@ -2,6 +2,26 @@ use std::sync::Once;
 
 static INIT: Once = Once::new();
 
+fn fake_ip_startup_config(
+    store_fake_ip: bool,
+) -> crate::config::internal::InternalConfig {
+    crate::Config::Str(format!(
+        "ipv6: false\nmode: direct\nmmdb: null\ntun:\n  enable: false\ndns:\n  enable: true\n  ipv6: false\n  enhanced-mode: fake-ip\n  fake-ip-range: 198.18.0.0/16\n  nameserver: ['udp://127.0.0.1:9']\n  default-nameserver: ['udp://127.0.0.1:9']\nprofile:\n  store-selected: false\n  store-fake-ip: {store_fake_ip}\n"
+    ))
+    .try_parse()
+    .unwrap()
+}
+
+fn normal_dns_startup_config(
+    store_fake_ip: bool,
+) -> crate::config::internal::InternalConfig {
+    crate::Config::Str(format!(
+        "ipv6: false\nmode: direct\nmmdb: null\ntun:\n  enable: false\ndns:\n  enable: true\n  ipv6: false\n  enhanced-mode: normal\n  nameserver: ['udp://127.0.0.1:9']\n  default-nameserver: ['udp://127.0.0.1:9']\nprofile:\n  store-selected: false\n  store-fake-ip: {store_fake_ip}\n"
+    ))
+    .try_parse()
+    .unwrap()
+}
+
 pub fn initialize() {
     INIT.call_once(crate::setup_default_crypto_provider);
 }
@@ -53,6 +73,384 @@ async fn cancellation_interrupts_control_task_supervision() {
     assert!(matches!(exit, super::RuntimeExit::Cancelled));
     control.abort();
     let _ = control.await;
+}
+
+#[tokio::test]
+async fn fake_ip_mapping_survives_reload_candidate_with_default_ephemeral_store() {
+    use crate::app::dns::fakeip::{FileStore, IpFamily, Store};
+    use std::time::Duration;
+
+    initialize();
+    let cwd = tempfile::tempdir().unwrap();
+    std::fs::write(
+        cwd.path().join("cache.db"),
+        "ip_to_host:\n  198.18.0.2: stale.example\nhost_to_ip:\n  stale.example: 198.18.0.2\n",
+    )
+    .unwrap();
+    let config = |store_fake_ip: bool| {
+        crate::Config::Str(format!(
+            "ipv6: false\nmode: direct\nmmdb: null\ntun:\n  enable: false\ndns:\n  enable: true\n  ipv6: false\n  enhanced-mode: fake-ip\n  fake-ip-range: 198.18.0.0/16\n  nameserver: ['udp://127.0.0.1:9']\n  default-nameserver: ['udp://127.0.0.1:9']\nprofile:\n  store-fake-ip: {store_fake_ip}\n"
+        ))
+        .try_parse()
+        .unwrap()
+    };
+
+    let active =
+        super::create_components(cwd.path().to_path_buf(), config(false), false)
+            .await
+            .expect("active fake-IP runtime should initialize");
+    assert!(!active.store_fake_ip);
+
+    let ip = "198.18.0.2".parse().unwrap();
+    let mut active_store =
+        FileStore::with_persistence(active.cache_store.clone(), false);
+    assert_eq!(
+        active_store.get_by_ip(ip).await,
+        None,
+        "default store_fake_ip=false must not load persisted mappings"
+    );
+    assert!(
+        active_store
+            .try_assign(ip, "reload.example", IpFamily::V4, Duration::from_secs(60),)
+            .await
+    );
+    assert_eq!(
+        active.cache_store.get_fake_ip("198.18.0.2").await,
+        None,
+        "volatile reassignment must remove the stale persisted owner without persisting the new owner"
+    );
+
+    let candidate = super::factory::create_components_with_cache_store(
+        cwd.path().to_path_buf(),
+        config(true),
+        false,
+        Some(active.cache_store.clone()),
+    )
+    .await
+    .expect("reload candidate should reuse the active cache state");
+    assert!(candidate.store_fake_ip);
+    let mut candidate_store =
+        FileStore::with_persistence(candidate.cache_store.clone(), true);
+    assert_eq!(
+        candidate_store.get_by_ip(ip).await.as_deref(),
+        Some("reload.example"),
+        "candidate resolver must reverse-map an address allocated by the active runtime"
+    );
+    assert_eq!(
+        candidate.cache_store.get_fake_ip("reload.example").await,
+        None,
+        "candidate must not change persisted state before commit"
+    );
+
+    candidate
+        .cache_store
+        .activate_fake_ip_persistence(candidate.store_fake_ip)
+        .await;
+    candidate.cache_store.activate_store_selected();
+    candidate.cache_store.activate_reload_candidate();
+    assert_eq!(
+        candidate
+            .cache_store
+            .get_fake_ip("reload.example")
+            .await
+            .as_deref(),
+        Some("198.18.0.2"),
+        "commit should mirror the shared mappings when persistence is enabled"
+    );
+}
+
+#[tokio::test]
+async fn startup_rejects_unexpired_persisted_fake_ip_outside_current_pool() {
+    initialize();
+    let cwd = tempfile::tempdir().unwrap();
+    std::fs::write(
+        cwd.path().join("cache.db"),
+        "ip_to_host:\n  198.19.0.2: old.example\nhost_to_ip:\n  old.example: 198.19.0.2\nfake_ip_lease_until_ms:\n  198.19.0.2: 4102444800000\n",
+    )
+    .unwrap();
+    let error = match super::create_components(
+        cwd.path().to_path_buf(),
+        fake_ip_startup_config(true),
+        false,
+    )
+    .await
+    {
+        Err(error) => error,
+        Ok(_) => panic!(
+            "startup must reject a live persisted mapping outside the configured pool"
+        ),
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("unexpired or legacy mapping outside the current pool"),
+        "unexpected startup error: {error}"
+    );
+}
+
+#[tokio::test]
+async fn startup_allows_expired_persisted_fake_ip_outside_current_pool() {
+    initialize();
+    let cwd = tempfile::tempdir().unwrap();
+    std::fs::write(
+        cwd.path().join("cache.db"),
+        "ip_to_host:\n  198.19.0.2: expired.example\nhost_to_ip:\n  expired.example: 198.19.0.2\nfake_ip_lease_until_ms:\n  198.19.0.2: 1\n",
+    )
+    .unwrap();
+    let components = super::create_components(
+        cwd.path().to_path_buf(),
+        fake_ip_startup_config(true),
+        false,
+    )
+    .await
+    .expect("an expired mapping should not prevent startup with a new pool");
+    assert!(components.fake_ip_settings.is_some());
+}
+
+#[tokio::test]
+async fn startup_rejects_legacy_fake_ip_without_lease_outside_pool() {
+    initialize();
+    let cwd = tempfile::tempdir().unwrap();
+    std::fs::write(
+        cwd.path().join("cache.db"),
+        "ip_to_host:\n  198.19.0.2: legacy.example\nhost_to_ip:\n  legacy.example: 198.19.0.2\n",
+    )
+    .unwrap();
+
+    let error = match super::create_components(
+        cwd.path().to_path_buf(),
+        fake_ip_startup_config(true),
+        false,
+    )
+    .await
+    {
+        Err(error) => error.to_string(),
+        Ok(_) => panic!(
+            "a legacy mapping without a lease must be treated as potentially live"
+        ),
+    };
+    assert!(error.contains("unexpired or legacy mapping outside the current pool"));
+}
+
+#[tokio::test]
+async fn startup_ignores_persisted_fake_ip_when_persistence_is_disabled() {
+    initialize();
+    let cwd = tempfile::tempdir().unwrap();
+    std::fs::write(
+        cwd.path().join("cache.db"),
+        "ip_to_host:\n  198.19.0.2: old.example\nhost_to_ip:\n  old.example: 198.19.0.2\nfake_ip_lease_until_ms:\n  198.19.0.2: 4102444800000\n",
+    )
+    .unwrap();
+
+    let components = super::create_components(
+        cwd.path().to_path_buf(),
+        fake_ip_startup_config(false),
+        false,
+    )
+    .await
+    .expect("disabled persistence must ignore old on-disk Fake-IP mappings");
+    assert!(components.fake_ip_settings.is_some());
+    assert!(!components.store_fake_ip);
+}
+
+#[tokio::test]
+async fn candidate_rejects_unloaded_legacy_fake_ip_outside_current_pool() {
+    initialize();
+    let cwd = tempfile::tempdir().unwrap();
+    std::fs::write(
+        cwd.path().join("cache.db"),
+        "ip_to_host:\n  198.19.0.2: legacy.example\nhost_to_ip:\n  legacy.example: 198.19.0.2\n",
+    )
+    .unwrap();
+
+    let active = super::create_components(
+        cwd.path().to_path_buf(),
+        fake_ip_startup_config(false),
+        false,
+    )
+    .await
+    .expect("non-persistent startup should ignore legacy disk mappings");
+    assert!(!active.cache_store.fake_ip_persistence_enabled());
+
+    let error = match super::factory::create_components_with_cache_store(
+        cwd.path().to_path_buf(),
+        fake_ip_startup_config(true),
+        false,
+        Some(active.cache_store.clone()),
+    )
+    .await
+    {
+        Err(error) => error.to_string(),
+        Ok(_) => panic!(
+            "enabling persistence must reject an incompatible legacy disk mapping"
+        ),
+    };
+    assert!(error.contains("unexpired or legacy mapping outside the current pool"));
+    assert!(
+        !active.cache_store.fake_ip_persistence_enabled(),
+        "rejected candidate must not change active persistence settings"
+    );
+}
+
+#[tokio::test]
+async fn candidate_keeps_unloaded_legacy_fake_ip_inside_current_pool() {
+    initialize();
+    let cwd = tempfile::tempdir().unwrap();
+    std::fs::write(
+        cwd.path().join("cache.db"),
+        "ip_to_host:\n  198.18.0.20: legacy.example\nhost_to_ip:\n  legacy.example: 198.18.0.20\n",
+    )
+    .unwrap();
+
+    let active = super::create_components(
+        cwd.path().to_path_buf(),
+        fake_ip_startup_config(false),
+        false,
+    )
+    .await
+    .expect("non-persistent startup should ignore legacy disk mappings");
+    let candidate = super::factory::create_components_with_cache_store(
+        cwd.path().to_path_buf(),
+        fake_ip_startup_config(true),
+        false,
+        Some(active.cache_store.clone()),
+    )
+    .await
+    .expect("a compatible legacy mapping should allow persistence to be enabled");
+    assert!(!candidate.cache_store.fake_ip_persistence_enabled());
+
+    candidate
+        .cache_store
+        .activate_fake_ip_persistence(true)
+        .await;
+    assert!(candidate.cache_store.fake_ip_persistence_enabled());
+    assert_eq!(
+        candidate
+            .cache_store
+            .get_fake_ip("legacy.example")
+            .await
+            .as_deref(),
+        Some("198.18.0.20"),
+        "an in-pool legacy mapping should remain available after persistence is enabled"
+    );
+}
+
+#[tokio::test]
+async fn non_fake_ip_reload_does_not_mark_unloaded_cache_as_validated() {
+    initialize();
+    let cwd = tempfile::tempdir().unwrap();
+    std::fs::write(
+        cwd.path().join("cache.db"),
+        "ip_to_host:\n  198.19.0.2: legacy.example\nhost_to_ip:\n  legacy.example: 198.19.0.2\n",
+    )
+    .unwrap();
+
+    let active = super::create_components(
+        cwd.path().to_path_buf(),
+        normal_dns_startup_config(false),
+        false,
+    )
+    .await
+    .expect("normal DNS startup must not load Fake-IP state");
+    assert!(!active.cache_store.persisted_fake_ip_state_loaded());
+
+    let persistence_candidate = super::factory::create_components_with_cache_store(
+        cwd.path().to_path_buf(),
+        normal_dns_startup_config(true),
+        false,
+        Some(active.cache_store.clone()),
+    )
+    .await
+    .expect("enabling persistence without Fake-IP should not affect normal DNS");
+    persistence_candidate
+        .cache_store
+        .activate_fake_ip_persistence(true)
+        .await;
+    persistence_candidate
+        .cache_store
+        .activate_reload_candidate();
+    assert!(
+        persistence_candidate
+            .cache_store
+            .fake_ip_persistence_enabled()
+    );
+    assert!(
+        !persistence_candidate
+            .cache_store
+            .persisted_fake_ip_state_loaded(),
+        "enabling disk writes must not mark ignored mappings as loaded or validated"
+    );
+
+    let fake_ip_candidate = super::factory::create_components_with_cache_store(
+        cwd.path().to_path_buf(),
+        fake_ip_startup_config(true),
+        false,
+        Some(persistence_candidate.cache_store.clone()),
+    )
+    .await;
+    assert!(
+        matches!(fake_ip_candidate, Err(crate::Error::InvalidConfig(message))
+            if message.contains("unexpired or legacy mapping outside the current pool")),
+        "a later Fake-IP candidate must validate the still-unloaded persisted mapping"
+    );
+}
+
+#[test]
+fn reload_rejects_fake_ip_settings_that_invalidate_active_ranges() {
+    let mut disabled = fake_ip_startup_config(false).dns;
+    disabled.enable = false;
+    assert!(super::components::FakeIpRuntimeSettings::from_dns(&disabled).is_none());
+
+    let current = super::components::FakeIpRuntimeSettings {
+        range: "198.18.0.0/16".parse().unwrap(),
+        range6: Some("fd00::/120".parse().unwrap()),
+        reserved_ips: vec!["198.18.0.1".parse().unwrap()],
+    };
+
+    assert!(
+        super::lifecycle::validate_fake_ip_reload_settings(
+            Some(&current),
+            Some(&current),
+        )
+        .is_ok()
+    );
+
+    let changed_range = super::components::FakeIpRuntimeSettings {
+        range: "198.19.0.0/16".parse().unwrap(),
+        ..current.clone()
+    };
+    let changed_range_error = super::lifecycle::validate_fake_ip_reload_settings(
+        Some(&current),
+        Some(&changed_range),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        changed_range_error
+            .contains("wait for issued Fake-IP TTLs/leases to expire")
+    );
+    assert!(changed_range_error.contains("clear client DNS caches"));
+
+    let changed_reservations = super::components::FakeIpRuntimeSettings {
+        reserved_ips: vec!["198.18.0.2".parse().unwrap()],
+        ..current
+    };
+    assert!(
+        super::lifecycle::validate_fake_ip_reload_settings(
+            Some(&current),
+            Some(&changed_reservations),
+        )
+        .is_err()
+    );
+    assert!(
+        super::lifecycle::validate_fake_ip_reload_settings(Some(&current), None)
+            .is_err(),
+        "disabling Fake-IP also invalidates mappings held by active clients"
+    );
+    assert!(
+        super::lifecycle::validate_fake_ip_reload_settings(None, Some(&current))
+            .is_ok()
+    );
 }
 
 #[tokio::test]
@@ -703,6 +1101,304 @@ rules:
         std::fs::read(temp.path().join("provider-cache.yaml")).unwrap(),
         cached
     );
+}
+
+fn provider_geosite() -> Vec<u8> {
+    use crate::common::geodata::geodata_proto::{
+        Domain, GeoSite, GeoSiteList, domain,
+    };
+    use prost::Message as _;
+
+    GeoSiteList {
+        entry: vec![GeoSite {
+            country_code: "LOCAL".into(),
+            domain: vec![Domain {
+                r#type: domain::Type::Full as i32,
+                value: "provider.example".into(),
+                attribute: vec![],
+            }],
+        }],
+    }
+    .encode_to_vec()
+}
+
+async fn check_http_provider_dns_policy(
+    selector: &str,
+    download_site: bool,
+    outbound: &str,
+) {
+    use hickory_proto::{
+        op::Message,
+        rr::{RData, Record, rdata::A},
+    };
+    use std::{net::Ipv4Addr, time::Duration};
+    use tokio::net::UdpSocket;
+
+    initialize();
+    let temp = tempfile::tempdir().unwrap();
+    if !download_site {
+        std::fs::write(temp.path().join("site.dat"), provider_geosite()).unwrap();
+    }
+    std::fs::write(
+        temp.path().join("cache.db"),
+        "selected: {provider-group: saved-node}\n",
+    )
+    .unwrap();
+    let download_suffix = if outbound.is_empty() {
+        String::new()
+    } else {
+        format!("#_clash_outbound={outbound}")
+    };
+
+    let ordinary = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let policy = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let server = httpmock::MockServer::start_async().await;
+    let site = server
+        .mock_async(|when, then| {
+            when.path("/site.dat");
+            then.status(200).body(provider_geosite());
+        })
+        .await;
+    let ip_subscription = server
+        .mock_async(|when, then| {
+            when.path("/bootstrap.yaml");
+            then.status(200)
+                .body("proxies: [{name: bootstrap, type: direct}]");
+        })
+        .await;
+    let subscription = server
+        .mock_async(|when, then| {
+            when.path("/nodes.yaml");
+            then.status(200).body(
+                "proxies:
+  - {name: local-node, type: socks5, server: 127.0.0.1, port: 1080}
+  - {name: saved-node, type: socks5, server: 127.0.0.1, port: 1081}
+",
+            );
+        })
+        .await;
+    let config = crate::Config::Str(format!(
+        r#"ipv6: false
+mmdb: null
+geosite: site.dat
+geosite-download-url: 'http://127.0.0.1:{port}/site.dat{download_suffix}'
+profile:
+  store-selected: true
+tun:
+  enable: false
+dns:
+  enable: true
+  ipv6: false
+  enhanced-mode: normal
+  nameserver: ['udp://{ordinary}']
+  default-nameserver: ['udp://{ordinary}']
+  nameserver-policy:
+    '{selector}': 'udp://{policy}'
+rule-providers:
+  Local:
+    type: inline
+    behavior: domain
+    payload: [provider.example]
+proxy-providers:
+  unused:
+    type: http
+    url: http://127.0.0.1:{port}/unavailable.yaml
+    path: unused.yaml
+    interval: 0
+    health-check:
+      enable: false
+  bootstrap:
+    type: http
+    url: http://127.0.0.1:{port}/bootstrap.yaml
+    path: bootstrap.yaml
+    interval: 3600
+    health-check:
+      enable: false
+      url: http://127.0.0.1:{port}/health
+  remote:
+    type: http
+    url: http://provider.example:{port}/nodes.yaml
+    path: nodes.yaml
+    interval: 3600
+    health-check:
+      enable: false
+proxy-groups:
+  - name: download
+    type: select
+    proxies: [DIRECT]
+  - name: ip-download
+    type: select
+    use: [bootstrap]
+  - name: deny
+    type: select
+    proxies: [REJECT]
+  - name: provider-group
+    type: select
+    use: [remote]
+rules:
+  - MATCH,provider-group
+"#,
+        ordinary = ordinary.local_addr().unwrap(),
+        policy = policy.local_addr().unwrap(),
+        port = server.port(),
+    ))
+    .try_parse()
+    .unwrap();
+
+    let dns_rule_sets = config.dns.rule_set_policy_registry.clone();
+    let answer = tokio::spawn(async move {
+        let mut buf = [0; 4096];
+        let (n, peer) = policy.recv_from(&mut buf).await.unwrap();
+        let query = Message::from_vec(&buf[..n]).unwrap();
+        let name = query.queries[0].name().clone();
+        assert_eq!(name.to_string(), "provider.example.");
+        let mut reply = Message::response(query.metadata.id, query.metadata.op_code);
+        reply.add_queries(query.queries);
+        reply.add_answer(Record::from_rdata(
+            name,
+            60,
+            RData::A(A(Ipv4Addr::LOCALHOST)),
+        ));
+        policy
+            .send_to(&reply.to_vec().unwrap(), peer)
+            .await
+            .unwrap();
+    });
+    let components = tokio::time::timeout(
+        Duration::from_secs(5),
+        super::create_components(temp.path().to_path_buf(), config, true),
+    )
+    .await
+    .expect("GeoSite and provider bootstrap should not deadlock");
+    if matches!(outbound, "deny" | "provider-group") {
+        assert!(
+            matches!(components, Err(crate::Error::InvalidConfig(ref message)) if message.contains("geosite download failed"))
+        );
+        site.assert_calls_async(0).await;
+        subscription.assert_calls_async(0).await;
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(30),
+                ordinary.recv_from(&mut [0; 4096])
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            !answer.is_finished(),
+            "queried the subscription before GeoSite"
+        );
+        answer.abort();
+        return;
+    }
+    let components = components
+        .expect("an uncached HTTP provider should honor DNS policy at startup");
+    tokio::time::timeout(Duration::from_secs(1), answer)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        components
+            .outbound_manager
+            .get_proxy_provider("unused")
+            .is_none()
+    );
+    ip_subscription.assert_async().await;
+    site.assert_calls_async(usize::from(download_site)).await;
+    subscription.assert_async().await;
+    if selector == "rule-set:local" {
+        assert!(std::sync::Arc::ptr_eq(
+            &dns_rule_sets.get().unwrap()["local"],
+            &components.router.get_rule_providers()["Local"],
+        ));
+    }
+    let group = components
+        .outbound_manager
+        .get_outbound("provider-group")
+        .await
+        .unwrap();
+    let proxies = group.try_as_group_handler().unwrap().get_proxies().await;
+    assert_eq!(proxies[0].name(), "local-node");
+    let selector = components
+        .outbound_manager
+        .get_selector_control("provider-group")
+        .unwrap();
+    assert_eq!(selector.current().await, "saved-node");
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(30),
+            ordinary.recv_from(&mut [0; 4096])
+        )
+        .await
+        .is_err(),
+        "subscription lookup leaked to ordinary DNS"
+    );
+}
+
+#[tokio::test]
+async fn http_provider_bootstraps_with_inline_dns_rule_set() {
+    check_http_provider_dns_policy("rule-set:local", false, "").await;
+}
+
+#[tokio::test]
+async fn http_provider_bootstraps_with_geosite_dns_policy() {
+    check_http_provider_dns_policy("geosite:local", false, "").await;
+    check_http_provider_dns_policy("geosite:local", true, "").await;
+}
+
+#[tokio::test]
+async fn http_provider_bootstraps_with_geosite_download_group() {
+    check_http_provider_dns_policy("geosite:local", true, "download").await;
+    check_http_provider_dns_policy("geosite:local", true, "ip-download").await;
+}
+
+#[tokio::test]
+async fn geosite_dns_policy_rejects_blocked_or_circular_downloads() {
+    check_http_provider_dns_policy("geosite:local", true, "deny").await;
+    check_http_provider_dns_policy("geosite:local", true, "provider-group").await;
+}
+
+#[tokio::test]
+async fn geosite_dns_policy_download_respects_named_outbound() {
+    initialize();
+    for target in ["DIRECT", "REJECT"] {
+        let temp = tempfile::tempdir().unwrap();
+        let server = httpmock::MockServer::start_async().await;
+        let site = server
+            .mock_async(|when, then| {
+                when.path("/site.dat");
+                then.status(200).body(provider_geosite());
+            })
+            .await;
+        let config = crate::Config::Str(format!(
+            r#"ipv6: false
+mmdb: null
+geosite: site.dat
+geosite-download-url: '{}#_clash_outbound=download'
+tun:
+  enable: false
+dns:
+  enable: true
+  ipv6: false
+  nameserver: ['udp://127.0.0.1:9']
+  default-nameserver: ['udp://127.0.0.1:9']
+  nameserver-policy:
+    'geosite:local': 'udp://127.0.0.1:9'
+proxy-groups:
+  - name: download
+    type: select
+    proxies: [{target}]
+"#,
+            server.url("/site.dat"),
+        ))
+        .try_parse()
+        .unwrap();
+        let result =
+            super::create_components(temp.path().to_path_buf(), config, true).await;
+        assert_eq!(result.is_ok(), target == "DIRECT", "group target {target}");
+        site.assert_calls_async(usize::from(target == "DIRECT"))
+            .await;
+    }
 }
 
 #[cfg(all(target_os = "macos", feature = "tun"))]

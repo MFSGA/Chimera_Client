@@ -8,7 +8,7 @@ use std::{
     },
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -27,13 +27,29 @@ const TUN_GATEWAY_PREFIX: [u8; 3] = [192, 0, 2];
 /// Real cross-platform TUN test; run explicitly with
 /// `cargo test -p clash-lib --features tun --test tun_fake_ip_real_tests -- --ignored --test-threads=1`.
 /// It requires administrator/root permission and a working platform TUN driver.
+/// On Linux it installs routes for the fake-IP range; use a disposable network namespace.
 #[test]
 #[ignore = "requires administrator/root permission and a working TUN driver"]
 #[serial]
 fn tun_fake_ip_answers_without_upstream_and_routes_direct_and_proxy() {
+    let benchmark_only = std::env::var_os("CHIMERA_TUN_UDP_BENCH_ONLY").is_some();
+    let find_process_mode = std::env::var("CHIMERA_TUN_FIND_PROCESS_MODE")
+        .unwrap_or_else(|_| "strict".to_owned());
+    assert!(
+        ["strict", "always", "off"].contains(&find_process_mode.as_str()),
+        "unsupported CHIMERA_TUN_FIND_PROCESS_MODE={find_process_mode}"
+    );
+
     // This ignored diagnostic test owns process-global logging while it runs.
     unsafe {
-        std::env::set_var("RUST_LOG", "warn,clash_lib=debug");
+        std::env::set_var(
+            "RUST_LOG",
+            if benchmark_only {
+                "off"
+            } else {
+                "warn,clash_lib=debug"
+            },
+        );
     }
 
     let api_port = pick_free_port();
@@ -41,6 +57,7 @@ fn tun_fake_ip_answers_without_upstream_and_routes_direct_and_proxy() {
     let upstream_dns_port = pick_free_port();
     let http_port = pick_free_port();
     let socks_port = pick_free_port();
+    let udp_echo_port = pick_free_port();
 
     let temp_dir = tempfile::tempdir().expect("temp dir");
     let log_path = temp_dir.path().join("tun-fake-ip.log");
@@ -49,6 +66,8 @@ fn tun_fake_ip_answers_without_upstream_and_routes_direct_and_proxy() {
     let upstream_queries = spawn_fixed_a_dns(upstream_dns_port, Ipv4Addr::LOCALHOST);
     spawn_http_echo(http_port);
     let proxy_connects = spawn_recording_socks5_proxy(socks_port, http_port);
+    let udp_echo = benchmark_only.then(|| spawn_udp_echo(udp_echo_port));
+    let log_level = if benchmark_only { "warn" } else { "debug" };
 
     let device_id = unique_device_id();
     let subnet_octet = test_subnet_octet();
@@ -71,7 +90,8 @@ mixed-port: 0
 bind-address: 127.0.0.1
 allow-lan: false
 mode: rule
-log-level: debug
+log-level: {log_level}
+find-process-mode: {find_process_mode}
 external-controller: 127.0.0.1:{api_port}
 secret: clash-rs
 mmdb: null
@@ -127,9 +147,27 @@ rules:
 
     common::wait_port_ready(api_port).expect("api port ready");
     wait_for_dns(dns_port);
+    if !benchmark_only {
+        wait_for_initial_network_sample(api_port);
+    }
 
     let upstream_queries_before_fake_ip = upstream_queries.load(Ordering::SeqCst);
     let direct_fake_ip = query_a(("127.0.0.1", dns_port), DIRECT_DOMAIN);
+    if benchmark_only {
+        let echo_server = udp_echo.as_ref().expect("UDP echo server started");
+        let packets = udp_bench_packet_count();
+        run_tun_udp_benchmark(
+            SocketAddr::new(IpAddr::V4(direct_fake_ip), udp_echo_port),
+            packets,
+        );
+        assert_eq!(
+            echo_server.packets.load(Ordering::SeqCst),
+            packets,
+            "the local UDP echo server must receive every benchmark packet"
+        );
+        runtime.stop();
+        return;
+    }
     let direct_fake_ip_tcp = query_a_tcp(("127.0.0.1", dns_port), DIRECT_DOMAIN);
     let proxy_fake_ip = query_a(("127.0.0.1", dns_port), PROXY_DOMAIN);
     assert_eq!(
@@ -242,6 +280,46 @@ fn pick_free_port() -> u16 {
     }
 }
 
+fn wait_for_initial_network_sample(api_port: u16) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut last_response = String::new();
+    while Instant::now() < deadline {
+        let response = (|| {
+            let mut stream =
+                TcpStream::connect((Ipv4Addr::LOCALHOST, api_port)).ok()?;
+            stream
+                .set_read_timeout(Some(Duration::from_millis(500)))
+                .ok()?;
+            stream
+                .write_all(b"GET /runtime HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer clash-rs\r\nConnection: close\r\n\r\n")
+                .ok()?;
+            let mut response = String::new();
+            stream.read_to_string(&mut response).ok()?;
+            Some(response)
+        })();
+        if let Some(response) = response {
+            last_response = response;
+            if let Some((headers, body)) = last_response.split_once("\r\n\r\n")
+                && headers.starts_with("HTTP/1.1 200")
+                && let Ok(status) = serde_json::from_str::<serde_json::Value>(body)
+            {
+                if status["automaticSupported"].as_bool() == Some(false) {
+                    return;
+                }
+                if status["networkVersion"]
+                    .as_u64()
+                    .is_some_and(|value| value > 0)
+                    && status["lastObservedAtMs"].as_i64().is_some()
+                {
+                    return;
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    panic!("network sampler did not publish an initial path: {last_response}");
+}
+
 fn unique_device_id() -> String {
     let _pid = std::process::id();
     #[cfg(target_os = "macos")]
@@ -325,6 +403,111 @@ impl Drop for RuntimeGuard {
             let _ = handle.join();
         }
     }
+}
+
+struct UdpEchoServer {
+    packets: Arc<AtomicUsize>,
+    running: Arc<AtomicBool>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for UdpEchoServer {
+    fn drop(&mut self) {
+        self.running.store(false, Ordering::Relaxed);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn spawn_udp_echo(port: u16) -> UdpEchoServer {
+    let socket =
+        UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).expect("bind UDP echo server");
+    socket
+        .set_read_timeout(Some(Duration::from_millis(50)))
+        .expect("set UDP echo read timeout");
+    let packets = Arc::new(AtomicUsize::new(0));
+    let worker_packets = packets.clone();
+    let running = Arc::new(AtomicBool::new(true));
+    let worker_running = running.clone();
+    let worker = thread::spawn(move || {
+        let mut buffer = [0u8; 2048];
+        while worker_running.load(Ordering::Relaxed) {
+            match socket.recv_from(&mut buffer) {
+                Ok((length, peer)) => {
+                    worker_packets.fetch_add(1, Ordering::SeqCst);
+                    let _ = socket.send_to(&buffer[..length], peer);
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::TimedOut
+                    ) => {}
+                Err(_) => break,
+            }
+        }
+    });
+
+    UdpEchoServer {
+        packets,
+        running,
+        worker: Some(worker),
+    }
+}
+
+fn udp_bench_packet_count() -> usize {
+    let packets = std::env::var("CHIMERA_TUN_UDP_BENCH_PACKETS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(512);
+    assert!(
+        (1..=10_000).contains(&packets),
+        "CHIMERA_TUN_UDP_BENCH_PACKETS must be between 1 and 10000"
+    );
+    packets
+}
+
+fn run_tun_udp_benchmark(destination: SocketAddr, packet_count: usize) {
+    const PAYLOAD_SIZE: usize = 64;
+
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
+        .expect("bind TUN UDP benchmark client");
+    socket
+        .connect(destination)
+        .expect("connect TUN UDP benchmark client");
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("set TUN UDP benchmark client timeout");
+    let mut payload = [0xC1; PAYLOAD_SIZE];
+    let mut response = [0u8; 2048];
+    let started = Instant::now();
+
+    for sequence in 0..packet_count {
+        payload[..8].copy_from_slice(&(sequence as u64).to_be_bytes());
+        socket
+            .send(&payload)
+            .expect("send TUN UDP benchmark packet");
+        let (length, _) = socket
+            .recv_from(&mut response)
+            .expect("receive TUN UDP benchmark echo");
+        assert_eq!(length, PAYLOAD_SIZE, "UDP echo payload length changed");
+        assert_eq!(
+            &response[..length],
+            &payload,
+            "UDP echo payload changed at sequence {sequence}"
+        );
+    }
+
+    let elapsed = started.elapsed();
+    let mode = std::env::var("CHIMERA_TUN_FIND_PROCESS_MODE")
+        .unwrap_or_else(|_| "strict".to_owned());
+    println!(
+        "TUN_UDP_BENCH mode={mode} packets={packet_count} payload_bytes={PAYLOAD_SIZE} elapsed_ms={} roundtrip_packets_per_second={:.0} average_roundtrip_us={:.1}",
+        elapsed.as_millis(),
+        packet_count as f64 / elapsed.as_secs_f64(),
+        elapsed.as_secs_f64() * 1_000_000.0 / packet_count as f64,
+    );
 }
 
 fn spawn_fixed_a_dns(port: u16, ip: Ipv4Addr) -> Arc<AtomicUsize> {

@@ -236,6 +236,9 @@ pub struct Config {
     /// Either `rule`, `global` or `direct`
     #[serde(default)]
     pub mode: RunMode,
+    /// Process attribution policy. `strict` avoids process lookups unless a
+    /// configured route rule needs process information.
+    pub find_process_mode: FindProcessMode,
 }
 
 impl TryFrom<PathBuf> for Config {
@@ -639,7 +642,43 @@ impl FromStr for Config {
             )
         })?;
 
-        reject_unsupported_mihomo_privacy_fields(&val)?;
+        Self::validate_privacy_fields(&val)?;
+
+        serde_path_to_error::deserialize(val).map_err(|error| {
+            // Serde's default "invalid type" diagnostics may print the
+            // rejected scalar verbatim. Report a safe top-level section but
+            // never expose arbitrary map keys, hostnames, tokens or values.
+            let path = error.path().to_string();
+            let section = path.split(['.', '[']).next().unwrap_or("");
+            let context = match section {
+                "dns" => " in dns",
+                "tun" => " in tun",
+                "profile" => " in profile",
+                "proxies" => " in proxies",
+                "proxy-groups" => " in proxy-groups",
+                "proxy-providers" => " in proxy-providers",
+                "rule-providers" => " in rule-providers",
+                "listeners" => " in listeners",
+                _ => "",
+            };
+            // Preserve safe schema diagnostics for typo recovery while
+            // redacting the unknown field name and rejected scalar itself.
+            let kind = if error.inner().to_string().contains("unknown field") {
+                "unknown field"
+            } else {
+                "invalid type or value"
+            };
+            Error::InvalidConfig(format!(
+                "could not parse config content{context}: {kind} (details omitted for privacy)"
+            ))
+        })
+    }
+}
+
+impl Config {
+    /// Check the merged YAML before deserialization can discard unknown keys.
+    pub(crate) fn validate_privacy_fields(val: &Value) -> Result<(), Error> {
+        reject_unsupported_mihomo_privacy_fields(val)?;
 
         if let Some(tun_fields) = val.get("tun").and_then(Value::as_mapping) {
             for field in tun_fields.keys().filter_map(Value::as_str) {
@@ -708,34 +747,7 @@ impl FromStr for Config {
             }
         }
 
-        serde_path_to_error::deserialize(val).map_err(|error| {
-            // Serde's default "invalid type" diagnostics may print the
-            // rejected scalar verbatim. Report a safe top-level section but
-            // never expose arbitrary map keys, hostnames, tokens or values.
-            let path = error.path().to_string();
-            let section = path.split(['.', '[']).next().unwrap_or("");
-            let context = match section {
-                "dns" => " in dns",
-                "tun" => " in tun",
-                "profile" => " in profile",
-                "proxies" => " in proxies",
-                "proxy-groups" => " in proxy-groups",
-                "proxy-providers" => " in proxy-providers",
-                "rule-providers" => " in rule-providers",
-                "listeners" => " in listeners",
-                _ => "",
-            };
-            // Preserve safe schema diagnostics for typo recovery while
-            // redacting the unknown field name and rejected scalar itself.
-            let kind = if error.inner().to_string().contains("unknown field") {
-                "unknown field"
-            } else {
-                "invalid type or value"
-            };
-            Error::InvalidConfig(format!(
-                "could not parse config content{context}: {kind} (details omitted for privacy)"
-            ))
-        })
+        Ok(())
     }
 }
 
@@ -1129,6 +1141,19 @@ pub enum RunMode {
     Direct,
 }
 
+/// Controls when the router resolves a flow's originating process.
+#[derive(Serialize, Deserialize, Default, Copy, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum FindProcessMode {
+    /// Resolve processes only when route rules (including RuleSets) need them.
+    #[default]
+    Strict,
+    /// Resolve process metadata for every flow.
+    Always,
+    /// Disable process attribution.
+    Off,
+}
+
 impl Display for RunMode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -1141,9 +1166,25 @@ impl Display for RunMode {
 
 #[cfg(test)]
 mod tests {
-    use super::Config;
+    use super::{Config, FindProcessMode};
     #[cfg(feature = "wireguard")]
     use crate::config::internal::proxy::OutboundProxyProtocol;
+
+    #[test]
+    fn find_process_mode_defaults_to_strict_and_accepts_supported_values() {
+        let default: Config = "mode: rule".parse().unwrap();
+        assert_eq!(default.find_process_mode, FindProcessMode::Strict);
+
+        for (value, expected) in [
+            ("strict", FindProcessMode::Strict),
+            ("always", FindProcessMode::Always),
+            ("off", FindProcessMode::Off),
+        ] {
+            let config: Config =
+                format!("find-process-mode: {value}\n").parse().unwrap();
+            assert_eq!(config.find_process_mode, expected);
+        }
+    }
 
     #[test]
     fn dns_listener_typo_must_not_silently_disable_listener() {

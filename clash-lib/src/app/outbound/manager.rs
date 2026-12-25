@@ -79,13 +79,20 @@ use crate::proxy::trojan;
 #[cfg(feature = "wireguard")]
 use crate::proxy::wg;
 
+struct DeferredProxyProvider {
+    provider: ThreadSafeProxyProvider,
+    cached: bool,
+    needs_dns: bool,
+    required: bool,
+}
+
 pub struct OutboundManager {
     /// name -> handler
     /// handlers: HashMap<String, AnyOutboundHandler>,
     /// proxy_names: Vec<String>,
     /// name -> provider
     proxy_providers: HashMap<String, ThreadSafeProxyProvider>,
-    deferred_proxy_providers: Vec<ThreadSafeProxyProvider>,
+    deferred_proxy_providers: Vec<DeferredProxyProvider>,
     proxy_manager: ProxyManager,
     selector_control: HashMap<String, ThreadSafeSelectorControl>,
     cache_store: ThreadSafeCacheFile,
@@ -192,6 +199,7 @@ impl OutboundManager {
                 dns_resolver,
                 protect_provider_dns,
                 defer_http_provider_initialization,
+                &outbound_groups,
             )
             .await?;
 
@@ -610,9 +618,55 @@ impl OutboundManager {
         self.proxy_providers.clone()
     }
 
+    /// A live GeoSite bootstrap can use cached nodes and IP-address
+    /// subscriptions immediately. Drain each provider once, leaving only
+    /// protected reload candidates for the separate post-commit path.
+    pub(crate) async fn initialize_providers_for_geosite(
+        &mut self,
+        geosite_ready: bool,
+    ) -> Result<(), Error> {
+        if self.deferred_proxy_providers.is_empty() {
+            return Ok(());
+        }
+        for pending in std::mem::take(&mut self.deferred_proxy_providers) {
+            if !geosite_ready && (pending.cached || pending.needs_dns) {
+                self.deferred_proxy_providers.push(pending);
+                continue;
+            }
+            let provider = pending.provider.read().await;
+            // A prepared cache is already visible to the selector, but still
+            // needs its health checks and refresh loop activated. A cold fetch
+            // should fail immediately, as it would in ordinary live startup.
+            let result = if pending.cached {
+                provider.activate_after_commit().await
+            } else {
+                provider.initialize().await
+            };
+            if result.is_err() {
+                let name = provider.name();
+                if pending.required {
+                    return Err(Error::Operation(format!(
+                        "failed to initialize HTTP proxy provider {name} during GeoSite bootstrap"
+                    )));
+                }
+                // Preserve ordinary startup semantics for an unused provider.
+                error!(provider = name, "skipping unavailable HTTP proxy provider");
+                self.proxy_providers.remove(name);
+            }
+        }
+        // Selectors were constructed before all provider nodes were visible.
+        // Reapply a saved selection if the downloaded subscription contains it.
+        for (name, selector) in &self.selector_control {
+            if let Some(saved) = self.cache_store.get_selected(name).await {
+                let _ = selector.select(&saved).await;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn activate_deferred_providers_after_commit(&self) {
-        for provider in &self.deferred_proxy_providers {
-            let provider = provider.clone();
+        for pending in &self.deferred_proxy_providers {
+            let provider = pending.provider.clone();
             tokio::spawn(async move {
                 let provider = provider.read().await;
                 if provider.activate_after_commit().await.is_err() {
@@ -1299,7 +1353,8 @@ impl OutboundManager {
         resolver: ThreadSafeDNSResolver,
         protect_provider_dns: bool,
         defer_http_provider_initialization: bool,
-    ) -> Result<Vec<ThreadSafeProxyProvider>, Error> {
+        groups: &[OutboundGroupProtocol],
+    ) -> Result<Vec<DeferredProxyProvider>, Error> {
         let provider_registry = &mut self.proxy_providers;
         let mut deferred_provider_names = HashSet::new();
         let mut deferred_providers = Vec::new();
@@ -1307,12 +1362,18 @@ impl OutboundManager {
             match provider {
                 OutboundProxyProviderDef::Http(http) => {
                     debug!("loading http proxy provider `{}`", name);
+                    let url = http.url.parse::<hyper::Uri>().map_err(|e| {
+                        Error::InvalidConfig(format!(
+                            "invalid http proxy provider `{name}` url: {e}"
+                        ))
+                    })?;
+                    let needs_dns = url.host().is_none_or(|host| {
+                        host.trim_matches(['[', ']'])
+                            .parse::<std::net::IpAddr>()
+                            .is_err()
+                    });
                     let vehicle = Arc::new(http_vehicle::Vehicle::new(
-                        http.url.parse::<hyper::Uri>().map_err(|e| {
-                            Error::InvalidConfig(format!(
-                                "invalid http proxy provider `{name}` url: {e}"
-                            ))
-                        })?,
+                        url,
                         &http.path,
                         Some(&cwd),
                         resolver.clone(),
@@ -1347,7 +1408,7 @@ impl OutboundManager {
                         })?,
                     ));
                     if defer_http_provider_initialization {
-                        provider
+                        let cached = provider
                             .read()
                             .await
                             .prepare_candidate_from_cache()
@@ -1358,7 +1419,16 @@ impl OutboundManager {
                                 ))
                             })?;
                         deferred_provider_names.insert(name.clone());
-                        deferred_providers.push(provider.clone());
+                        deferred_providers.push(DeferredProxyProvider {
+                            provider: provider.clone(),
+                            cached,
+                            needs_dns,
+                            required: groups.iter().any(|group| {
+                                group
+                                    .use_providers()
+                                    .is_some_and(|names| names.contains(&name))
+                            }),
+                        });
                     }
                     provider_registry.insert(name, provider);
                 }

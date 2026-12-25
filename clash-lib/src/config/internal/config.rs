@@ -713,6 +713,7 @@ pub struct General {
     pub bind_address: BindAddress,
     pub controller: Controller,
     pub mode: RunMode,
+    pub find_process_mode: def::FindProcessMode,
     pub log_level: LogLevel,
     pub ipv6: bool,
     pub interface: Option<Interface>,

@@ -5,7 +5,7 @@ use std::{
 
 use tracing::{debug, info, warn};
 
-use super::components::RuntimeComponents;
+use super::components::{FakeIpRuntimeSettings, RuntimeComponents};
 #[cfg(feature = "tun")]
 use super::network::RuntimeNetworkConfig;
 use crate::{
@@ -142,6 +142,15 @@ pub(super) async fn create_components(
     config: InternalConfig,
     activate_network: bool,
 ) -> Result<RuntimeComponents> {
+    create_components_with_cache_store(cwd, config, activate_network, None).await
+}
+
+pub(super) async fn create_components_with_cache_store(
+    cwd: PathBuf,
+    config: InternalConfig,
+    activate_network: bool,
+    inherited_cache_store: Option<profile::ThreadSafeCacheFile>,
+) -> Result<RuntimeComponents> {
     #[cfg(target_os = "macos")]
     validate_protected_candidate_geo_data(&cwd, &config, activate_network)?;
     let ipv6_allowed = !config.tun.enable || config.tun.gateway_v6.is_some();
@@ -176,10 +185,18 @@ pub(super) async fn create_components(
     let network_path_source = crate::proxy::utils::NetworkPathSource::default();
 
     debug!("initializing cache store");
-    let cache_store = profile::ThreadSafeCacheFile::new(
-        cwd.join("cache.db").as_path().to_str().unwrap(),
-        config.profile.store_selected,
-    );
+    let store_fake_ip = config.dns.store_fake_ip;
+    let fake_ip_settings = FakeIpRuntimeSettings::from_dns(&config.dns);
+    let cache_store = match inherited_cache_store {
+        Some(cache_store) => {
+            cache_store.for_reload_candidate(config.profile.store_selected)
+        }
+        None => profile::ThreadSafeCacheFile::new_with_fake_ip_persistence(
+            cwd.join("cache.db").as_path().to_str().unwrap(),
+            config.profile.store_selected,
+            store_fake_ip,
+        ),
+    };
 
     let system_resolver = Arc::new(
         SystemResolver::new_with_ipv6(config.general.ipv6, config.dns.dns_ipv6)
@@ -249,10 +266,8 @@ pub(super) async fn create_components(
         && config.tun.dns_hijack
         && dns_enable;
 
-    // Extract the country MMDB file/url config early so they can be consumed
-    // here, while the actual MMDB loading happens after OutboundManager (like
-    // geodata and asn_mmdb) so it benefits from the fully-populated outbound
-    // registry when downloading the file.
+    // Load both MMDBs after OutboundManager so their downloads can use
+    // the fully populated outbound registry.
     let country_mmdb_file = config.general.mmdb;
     let country_mmdb_download_url = config.general.mmdb_download_url;
 
@@ -293,6 +308,28 @@ pub(super) async fn create_components(
         Vec::new()
     };
 
+    // GeoSite downloads that depend on named egress must wait for the full
+    // outbound registry, including dialer chains and provider-backed groups.
+    let geosite_url = config
+        .general
+        .geosite_download_url
+        .as_deref()
+        .unwrap_or(DEFAULT_GEOSITE_DOWNLOAD_URL);
+    let geosite_cached = config.general.geosite.as_ref().is_some_and(|file| {
+        cwd.join(file).is_file() && !geosite_url.contains("force=true")
+    });
+    let download_needs_outbounds = geosite_url.contains("_clash_outbound=")
+        || config
+            .dns
+            .proxy_server_nameserver
+            .as_ref()
+            .unwrap_or(&config.dns.nameserver)
+            .iter()
+            .chain(&config.dns.default_nameserver)
+            .any(|server| server.proxy.is_some());
+    let bootstrap_geosite = !geosite_policy_codes.is_empty()
+        && (geosite_cached || !download_needs_outbounds);
+
     let dns_resolver = dns::resolver::new_with_network_path_source(
         config.dns,
         Some(cache_store.clone()),
@@ -313,31 +350,94 @@ pub(super) async fn create_components(
         dns_resolver.pause_publication();
     }
 
+    // An uncached HTTP subscription can be the first ordinary DNS query.
+    // Publish policy inputs before constructing any such proxy provider.
+    let mut rule_providers = config.rule_providers;
+    let dns_rule_sets =
+        Router::prepare_dns_rule_sets(&mut rule_providers, &rule_set_policy_names)
+            .await?;
+    if !dns_rule_sets.is_empty() {
+        rule_set_policy_registry
+            .set(dns_rule_sets.clone())
+            .map_err(|_| {
+                Error::InvalidConfig(
+                    "DNS rule-set registry was initialized twice".to_owned(),
+                )
+            })?;
+    }
+    let load_geosite = async || -> Result<Option<GeoDataLookup>> {
+        debug!("initializing geosite");
+        let geodata = if let Some(file) = &config.general.geosite {
+            Some(Arc::new(
+                geodata::GeoData::new(
+                    cwd.join(file),
+                    geosite_url.to_owned(),
+                    client.clone(),
+                )
+                .await?,
+            ) as GeoDataLookup)
+        } else {
+            debug!("geosite not set, skipping");
+            None
+        };
+        install_dns_geosite_policy(
+            &geosite_policy_codes,
+            geodata.as_ref(),
+            &geosite_policy_matchers,
+        )?;
+        Ok(geodata)
+    };
+    let mut early_geodata = if bootstrap_geosite {
+        Some(load_geosite().await?)
+    } else {
+        None
+    };
+
+    // A named GeoSite download may depend on a group that is independent
+    // of the uncached subscriptions. Register their handles first so those
+    // subscriptions can wait for GeoSite without blocking group creation.
+    let wait_for_geosite = !staged_protected_dns
+        && !geosite_policy_codes.is_empty()
+        && !bootstrap_geosite
+        && config.proxy_providers.values().any(|provider| {
+            matches!(
+                provider,
+                crate::config::internal::proxy::OutboundProxyProviderDef::Http(_)
+            )
+        });
     debug!("initializing outbound manager");
-    let outbound_manager = Arc::new(
-        OutboundManager::new_with_network_path_source(
-            plain_outbounds,
-            config
-                .proxy_groups
-                .into_values()
-                .filter_map(|x| match x {
-                    OutboundProxy::ProxyGroup(g) => Some(g),
-                    _ => None,
-                })
-                .collect(),
-            config.proxy_providers,
-            config.proxy_names,
-            dns_resolver.clone(),
-            cache_store.clone(),
-            cwd.to_string_lossy().to_string(),
-            config.general.routing_mask,
-            outbound_registry.clone(),
-            network_path_source.clone(),
-            protect_provider_dns,
-            staged_protected_dns,
-        )
-        .await?,
-    );
+    let mut outbound_manager = OutboundManager::new_with_network_path_source(
+        plain_outbounds,
+        config
+            .proxy_groups
+            .into_values()
+            .filter_map(|x| match x {
+                OutboundProxy::ProxyGroup(g) => Some(g),
+                _ => None,
+            })
+            .collect(),
+        config.proxy_providers,
+        config.proxy_names,
+        dns_resolver.clone(),
+        cache_store.clone(),
+        cwd.to_string_lossy().to_string(),
+        config.general.routing_mask,
+        outbound_registry.clone(),
+        network_path_source.clone(),
+        protect_provider_dns,
+        staged_protected_dns || wait_for_geosite,
+    )
+    .await?;
+    if wait_for_geosite {
+        outbound_manager
+            .initialize_providers_for_geosite(false)
+            .await?;
+        early_geodata = Some(load_geosite().await?);
+        outbound_manager
+            .initialize_providers_for_geosite(true)
+            .await?;
+    }
+    let outbound_manager = Arc::new(outbound_manager);
 
     if let Some(rd) = &rule_dispatch
         && rd
@@ -380,29 +480,10 @@ pub(super) async fn create_components(
         None
     };
 
-    debug!("initializing geosite");
-    let geodata = if let Some(geosite_file) = config.general.geosite {
-        Some(Arc::new(
-            geodata::GeoData::new(
-                cwd.join(&geosite_file),
-                config
-                    .general
-                    .geosite_download_url
-                    .unwrap_or(DEFAULT_GEOSITE_DOWNLOAD_URL.to_string()),
-                client.clone(),
-            )
-            .await?,
-        ) as GeoDataLookup)
-    } else {
-        debug!("geosite not set, skipping");
-        None
+    let geodata = match early_geodata {
+        Some(geodata) => geodata,
+        None => load_geosite().await?,
     };
-
-    install_dns_geosite_policy(
-        &geosite_policy_codes,
-        geodata.as_ref(),
-        &geosite_policy_matchers,
-    )?;
 
     debug!("initializing country asn mmdb");
     let asn_mmdb = if let Some(asn_mmdb_name) = config.general.asn_mmdb {
@@ -426,7 +507,7 @@ pub(super) async fn create_components(
     let router = Arc::new(
         Router::new_with_provider_initialization_and_dns_rule_sets(
             config.rules,
-            config.rule_providers,
+            rule_providers,
             dns_resolver.clone(),
             RouterProviderInitOptions {
                 country_mmdb,
@@ -435,31 +516,10 @@ pub(super) async fn create_components(
                 cwd: cwd.to_string_lossy().to_string(),
                 defer_http_providers: staged_protected_dns,
             },
-            &rule_set_policy_names,
+            dns_rule_sets,
         )
         .await?,
     );
-    if !rule_set_policy_names.is_empty() {
-        let mut resolved = std::collections::HashMap::new();
-        for requested in &rule_set_policy_names {
-            let provider = router
-                .get_rule_providers()
-                .iter()
-                .find(|(name, _)| name.eq_ignore_ascii_case(requested))
-                .map(|(_, provider)| provider)
-                .ok_or_else(|| {
-                    Error::InvalidConfig(format!(
-                        "DNS rule-set {requested} is missing after router initialization"
-                    ))
-                })?;
-            resolved.insert(requested.clone(), provider.clone());
-        }
-        rule_set_policy_registry.set(resolved).map_err(|_| {
-            Error::InvalidConfig(
-                "DNS rule-set registry was initialized twice".to_owned(),
-            )
-        })?;
-    }
 
     if let Some(rd) = &rule_dispatch
         && rd.router.set(Arc::downgrade(&router)).is_err()
@@ -491,11 +551,12 @@ pub(super) async fn create_components(
     let statistics_manager = StatisticsManager::new();
 
     debug!("initializing dispatcher");
-    let dispatcher = Arc::new(Dispatcher::new(
+    let dispatcher = Arc::new(Dispatcher::new_with_process_mode(
         outbound_manager.clone(),
         router.clone(),
         dns_resolver.clone(),
         config.general.mode,
+        config.general.find_process_mode,
         statistics_manager.clone(),
         tcp_buffer_size,
         proxy_resolve_local,
@@ -548,6 +609,8 @@ pub(super) async fn create_components(
     info!("all components initialized");
     Ok(RuntimeComponents {
         cache_store,
+        store_fake_ip,
+        fake_ip_settings,
         dns_resolver,
         control_plane_dns_resolver,
         outbound_manager,
@@ -609,6 +672,7 @@ async fn build_auxiliary_dns_resolver(
             .parse()
             .expect("static fake-ip-range must parse"),
         fake_ip_range6: None,
+        tun_reserved_ips: Vec::new(),
         fake_ip_filter: Vec::new(),
         fake_ip_ttl: 1,
         fake_ip_filter_mode: def::FakeIpFilterMode::Blacklist,

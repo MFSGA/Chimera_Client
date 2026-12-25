@@ -138,7 +138,7 @@
 | `dns.fallback` | `Vec<String>`；现有主/后备竞争、筛选及失败行为不是“所有错误必定回退”；已具备特定场景双失败诊断 | implemented | B（保留待评审） | 删除会破坏；保持 `fallback: [9.9.9.9]` | `dns/config.rs:374`、`resolver/enhanced.rs::ip_exchange`；S00 `fallback_filter_keeps_*`、`main_and_fallback_errors_are_both_reported` |
 | `dns.fallback-filter` | 保留 `geoip`、`geoip-code`（规范化大写）、`ipcidr` 和 `domain`；依赖现有域名/IP 条件 | implemented | B（保留待评审） | 如迁移至 profile 需单独 Decision；旧 `fallback-filter: {geoip: true}` 继续 | `dns/config.rs:444–460`；S00 `fallback_filter_keeps_*`、`dns_config_tests.rs::invalid_fallback_cidr_is_rejected` |
 | `dns.enhanced-mode: fake-ip` | IPv4 Fake-IP A 合成、PTR 反向映射、非 A 保守空答，已建立离线劫持测试 | implemented (IPv4) | A | 不改变默认合成规则；新增复杂记录能力必须 opt-in | `dns/server/handler.rs`、`dns/fakeip/`、`proxy/tun/`；S00 `fake_ip_filter_and_range_*`，已有 Fake-IP/TUN 回归 |
-| `dns.fake-ip-range` | IPv4 CIDR，地址池错误（过小/耗尽）明确报错；映射当前没有安全 LRU 回收策略 | implemented (IPv4) | A | 保留 `fake-ip-range: 198.18.0.0/16`；不可随意复用活跃 IP | `dns/fakeip/mod.rs`；S00 `fake_ip_filter_and_range_*`、`invalid_fake_ip_ranges_fail_runtime_startup` |
+| `dns.fake-ip-range` | IPv4 CIDR；池未满时稳定分配，满后按地址游标查找已到期租约再复用；Fake-IP 与 TUN 网段可重叠，TUN 网关、广播地址及显式 DNS 劫持目标从池中保留 | implemented (IPv4) | A（行为变化，L2 待审） | 地址在最近一次 Fake-IP 答案的 DNS TTL 加 1 秒保护期内不会转给其他域名；若没有到期地址则该新查询失败关闭。客户端若忽略 TTL 超过到期时间，仍可能把旧地址用于新域名。TUN 保留地址占满小池时配置拒绝 | `dns/fakeip/mod.rs`、`config/internal/convert/mod.rs`；Fake-IP 池、租约、持久缓存及 TUN 重叠回归 |
 | `dns.fake-ip-filter` | `Vec<String>`；匹配的域名不使用 Fake-IP，非 A 类型按现有策略转上游；其他非 A 仍保守空答 | implemented subset | A | `fake-ip-filter: ['*.lan']` 保留语义 | `dns/resolver/enhanced.rs::should_fake_ip`、`dns/server/handler.rs`；S00 `fake_ip_filter_and_range_*`、`fake_ip_filter_lets_excluded_domains_use_real_ipv4_dns` |
 | `dns.fake-ip-range6` | 可解析 IPv6 子网；**没有证明实际 Fake-IPv6 分配/应答全链路可用** | partial | B（待评审） | 不得因 YAML 能读就宣称可用；暂保留旧输入形式 | `dns/config.rs:522`、`dns/resolver/enhanced.rs::resolve_v6`；`full_dns_fixture`、`fake_ip_range6_rejects_ipv4_prefix` |
 | `dns.enhanced-mode: redir-host` | enum 可反序列化；**DNS 启用时明确以未实现拒绝** | unsupported at runtime | B（待评审） | 如弃用需决定 KEEP/REJECT，并给迁移：改用 `normal`（非语义等价）或 `fake-ip`（行为不同） | `config/def.rs:348`、`dns/config.rs:401`；S00 `legacy_invalid_values`、`enabled_redir_host_mode_is_rejected_as_unimplemented` |
@@ -162,6 +162,37 @@
 | `dns.fallback-lazy-query` | 固定 Mihomo 源码声明并传入 resolver；Chimera 尚未实现对应语义，当前配置解析会明确拒绝 | C（先实现语义再接受） | 不把字段缺失扩大解释成所有 fallback 功能缺失 | 固定 `ref-mihomo` `config/config.go`、`dns/resolver.go`；Chimera `config/def.rs::reject_unsupported_mihomo_privacy_fields` |
 
 **尚未审定的事实**：Mihomo 字段和行为依据固定 `ref-mihomo` 源码或上传的 v2.0 设计稿进行静态核对，尚未通过 Mihomo 二进制对照运行；本矩阵**不是运行时兼容认证**。`#RULES`、跨 Host/Gateway、多网卡真实 DNS 出口、IPv6 Fake-IP 仍需要专门实验，不能以配置解析成功代替运行时验证。
+
+## 2026-12-19：Fake-IP 地址池与 TUN 重叠兼容
+
+- 基线为远端 `origin/master` `d0ac1d910fda74c94ad6e817e5e625fbbb709de2`。在这个精确基线上分别运行新增回归，旧行为都按预期失败：Fake-IP/TUN 重叠配置被拒绝；池满后新域名返回 `fake-ip pool exhausted`；只有 IP→host 的旧缓存仍被反查为域名；数字样式域名与另一个 Fake-IP 键碰撞时，按域名查找返回空。
+- 转换现在允许 IPv4 Fake-IP 与 TUN 网段重叠，同时把 TUN 网关地址、其定向广播地址（前缀短于 `/31` 时）及明确的 `dns-hijack` IP 目标交给 Fake-IP 池保留。配置会在启动时检查至少还有一个可用租约；IPv6 Fake-IP 与 TUN 的重叠仍拒绝，因为 IPv6 Fake-IP 运行时链路尚未完整验证。
+- 地址池首次填充仍按游标稳定分配；池满后按游标查找已到期租约，才允许新域名接管双向索引。每次返回已有 Fake-IP 都会把租约延长至配置 DNS TTL 加 1 秒；仍在租约期内的地址保持原反向映射，新域名没有其他可用地址时返回 DNS 错误。旧 cache 映射若没有租约记录，会先隔离一个完整 TTL 保护期。启用现有 cache 文件写入时，租约到期时间和映射一起序列化；同一进程内的 FileStore resolver 重建共享租约。客户端若忽略 TTL 超过租约到期时间，旧 Fake-IP 仍可能指向新域名。
+- 独立审查发现旧缓存可能只有 IP→host、缺少匹配的 host→IP 索引；修复前新增回归 **0/1 失败**，表明反向查询会返回旧域名。现 `FileStore::get_by_ip` 校验两侧索引相等及地址族，`exist` 复用同一校验；查找按明确方向读取索引，因此数字样式域名与 Fake-IP 字符串相同也不会混淆。历史单向缓存和数字域名碰撞回归均通过。TUN 配置回归也将网关放在 Fake-IP 可租范围内，验证它确实被排除。
+- 固定 Rust 参考 `origin/master` 的 `ref` gitlink `2f62452678211746348b97e72fee0e78b8dc1b40` 中，`Pool::get` 按游标遍历地址，并在池满时删除旧映射再复用。检查到的该版本 Fake-IP/TUN 路径没有对应的保留地址入口；本地新增的保留语义依据 Chimera TUN 配置，保留网关、定向广播及显式 `dns-hijack` IP。此隔离 worktree 的 `ref/` 子模块目录未初始化；从已有子模块对象库读取了精确 gitlink 源码，没有把它称为子模块远端最新 HEAD，也未运行 Mihomo 二进制。
+- 定向验证：Fake-IP 单测 **18 通过、0 失败、1 忽略**；配置转换单测 **35/35**；DNS 配置集成 **52/52**；默认 feature 核心库全量单测 **1237 通过、0 失败、11 忽略**。`--no-default-features --features tun,ring` 下 Fake-IP 单测 **18 通过、0 失败、1 忽略**，严格 all-targets Clippy 通过；不带 TUN 的 `--no-default-features --features ring` 检查通过。
+- `cargo fmt --all -- --check` 与 `git diff --check` 通过。Cargo 输出了既有 vendor manifest 和无 TUN 构建下两个未使用依赖警告；本轮没有更改这些依赖。
+- 2026-12-19 在候选 HEAD `805026e2999d9ecfb676026f12a89909e04c5415` 补充验证：Fake-IP/FileStore 测试在默认 feature 与 `--no-default-features --features tun,ring` 下各 **20 通过、1 忽略**；Fake-IP DNS handler 两种 feature 组合各 **28/28**；TUN/Fake-IP 配置转换两种组合各 **7/7**；resolver 单地址池复用及退休路径 **3/3**。TUN+Ring strict all-targets Clippy、fmt 与 diff 检查通过。测试均使用离线 fixture，没有创建系统 TUN 或发送 DNS 网络流量；构建仍有既存 vendor manifest 及两项未使用依赖警告。
+- 2026-12-19 TTL 回收复核发现：立即循环复用会在正常客户端缓存 TTL 尚未到期时改变反向映射。修复在 Store 原子分配路径加入 TTL 租约，已有答案每次返回时续租；无过期地址时新域名失败关闭。新增用例覆盖单地址池 TTL 内不误路由、到期后可回收、重复答案续租、resolver 重建共享 FileStore 租约、旧持久映射的 TTL 隔离，以及 lease deadline 序列化/重载。
+- 本轮本地验证：Fake-IP 单测 `CARGO_INCREMENTAL=0 cargo test -p clash-lib --lib --no-default-features --features tun,ring --locked app::dns::fakeip::tests:: -- --test-threads=1` 为 **23 passed / 0 failed / 1 ignored**；profile lease 序列化 **1/1**；EnhancedResolver 单地址池 TTL **1/1**；配置 TTL 到 resolver 构造的集成单测 **1/1**；`dns_config_tests` **52/52**。`cargo check -p clash-lib --no-default-features --features tun,ring --locked`、不带 TUN 的 `--no-default-features --features ring` 检查及 TUN+Ring 严格 all-targets Clippy 均通过。Cargo 仍报告既有 vendor manifest 和 `memory-stats`/`sysinfo` 未使用依赖警告；最终格式、差异检查、签名提交与独立审查待完成。
+- 本轮限制：cache 文件遵循原有周期写入机制，崩溃前尚未落盘的新映射/租约可能丢失；客户端超过 TTL 继续使用旧地址时，仍可能遇到已回收映射。本轮不声称系统级 Fake-IP 安全或零 DNS 泄漏；其他 TLS 后端、跨平台和实机 TUN/NIC 抓包仍待验证。独立 L2 审查最终 SHA 与维护者批准待处理。
+
+### 2026-12-19 Fake-IP 热重载共享状态与持久化边界
+
+- Fake-IP 运行时现在统一使用共享的 `FileStore` 内存映射和租约；即使 `profile.store-fake-ip: false`，同一进程内的成功 resolver/runtime 重建仍保留现有 Fake-IP 地址、反向索引与 TTL 租约。该开关控制的是进程启动时是否加载磁盘 Fake-IP 映射/租约，以及 active runtime 是否把映射/租约镜像到缓存文件；关闭时，旧磁盘映射和租约都不参与本进程分配。
+- Reload candidate 与 active runtime 共用进程内 cache 状态，但 candidate 在发布前不会启用 Fake-IP 磁盘镜像，也不会写 `profile.store-selected`；只有 candidate 的数据面就绪、旧 DNS owner 退休后，才激活对应设置并发布新 runtime。API 集成回归覆盖相同地址池成功重载、失败数据面重载期间 Candidate TTL 不出现在 UDP DNS/Controller DNS、以及失败后原映射和分配游标仍可用。
+- active Fake-IP 下，热重载若改变 `fake-ip-range`、`fake-ip-range6`、TUN/DNS 保留地址，或关闭 Fake-IP，会被拒绝并保留旧 runtime。这样避免旧 Fake-IP 地址按新范围或新保留策略被解释；恢复方式是保留当前池配置，或先等待已发 Fake-IP TTL/租约到期（或清理终端 DNS 缓存）再重启。Fake-IP TTL 可以调整；映射租约续期采用新旧截止时间较晚者，避免缩短 TTL 的 reload 立即回收已发给客户端的地址。
+- 这是同一进程内的状态连续性保证，不代表 `store-fake-ip: false` 可跨进程恢复。启用持久化时映射仍依赖已有缓存定时写盘机制（默认约 10 秒一次，且受 cache flush 开关影响）；进程崩溃、写入中断或用户端忽略 TTL 都可能造成状态缺失。磁盘写入仍沿用现有非原子写入方式。持久化模式现在会在启动时将磁盘中仍有租约或没有租约记录的双向映射，与当前 Fake-IP 地址池和保留地址逐项核对；发现仍可能被客户端使用、但当前配置不能分配的映射时会拒绝启动。无租约的旧格式映射按仍有效处理，可能需要手动清除对应客户端 DNS 缓存并从 cache 文件删除过期映射。`store-fake-ip: false` 不加载磁盘映射，因此不会触发这项拒绝，但也不提供跨进程 Fake-IP 连续性。本轮没有进行实机 TUN、物理网卡/utun 抓包、macOS 系统 resolver 接管或跨进程故障恢复测试。
+- 本轮候选源码最终复验：默认 feature 核心库 **1250 通过、0 失败、11 忽略**；`api_reload_tests` **8/8**；`dns_config_tests` **52/52**；TUN+Ring all-targets 严格 Clippy、无 TUN Ring `cargo check`、格式与 diff 检查通过。无默认 feature 的完整 lib 测试另有 **1 项既有 VLESS/REALITY 用例失败**，因为该用例期望 REALITY 行为但该 feature 组合未启用 REALITY；默认 feature 全量测试覆盖并通过该用例。Cargo 仍输出既有 vendor manifest lint 继承及无 TUN 下 `memory-stats`/`sysinfo` 未使用警告。所有测试使用本地/离线 fixture，没有操作系统 TUN、系统 resolver、物理 NIC 或 utun。
+- 最终审查 follow-up 只调整 range/reserved/disable 热重载拒绝消息及其恢复说明；相应 runtime 单测 **1/1**、API 池变更拒绝集成 **1/1**、TUN+Ring all-targets 严格 Clippy、fmt 与 diff 检查通过。follow-up 签名 SHA 的独立复审随后补录；未推送。
+
+### 2026-12-19 持久 Fake-IP 启动池兼容检查（L2）
+
+- **基线与范围**：分支 `codex/fakeip-tun-compat-origin-20261219`，开发前 HEAD `51d9391e41a8f476fa60f7e3e8b4c9acb190960a`，`origin/master` `d0ac1d910fda74c94ad6e817e5e625fbbb709de2`；固定参考 gitlink 为 `ref=2f62452678211746348b97e72fee0e78b8dc1b40`、`ref-meow=78eda596eda76d3f4df00aa0cb56a8cad4d3b0c9`、`ref-mihomo=100ff73ae769c15562d6e174e88bf0da401ec4e2`。工作区只包含本轮 Fake-IP 启动验证改动。
+- **能力变化**：在创建 FakeDns 时检查缓存中双向索引一致且租约未过期的映射；没有租约字段的旧映射保守视作仍有效。若当前地址池/保留策略无法分配仍有效的映射，启动或 Fake-IP reload candidate 会失败并说明恢复条件。已知过期租约不阻止启动。`store-fake-ip: false` 初始启动时仍不加载磁盘 Fake-IP 状态；之后若切到持久模式，candidate 会在发布前同时核对当前运行时映射与此前未加载的磁盘映射。若持久模式先在非 Fake-IP DNS 配置中启用，未加载状态会继续标记为未校验，直到后续创建 FakeDns 时再检查，避免下次重启才发现缓存与地址池冲突。不改变网络/TUN 状态。
+- **验收用例**：记录持久映射位于池外时拒绝启动、已过期池外映射允许启动、旧格式无租约池外映射拒绝启动、禁用持久化时忽略磁盘映射，以及 false→true Fake-IP candidate 在未分配的旧池外映射仍存在时拒绝发布；还验证非 Fake-IP 配置中先启用持久化、后切 Fake-IP 时仍会检查旧映射。FakeDns 单测另覆盖映射新近落入保留地址时拒绝。
+- **验证结果**：全库回归先发现 reload candidate 把非持久模式的共享内存映射误当作磁盘遗留映射；随后独立审查发现 false→true 切换会保留未加载的池外缓存，且中间先启用非 Fake-IP 模式会绕过首次校验。修正后最终 `clash-lib --lib` **1258 通过、0 失败、11 忽略**；`api_reload_tests` **9/9**、`dns_config_tests` **52/52**。新增启动、候选拒绝/允许、非 Fake-IP 中间重载和保留地址单测通过。`--no-default-features --features tun,ring` cargo check 与 all-targets 严格 Clippy 通过；`--no-default-features --features ring` cargo check 通过；`cargo fmt --all -- --check`、`git diff --check` 通过。Clippy 初次发现测试 helper 参数过多，改为具名配置结构后通过，未增加 lint 例外。构建仍有既有 vendor manifest 警告和无 TUN 组合下 `memory-stats`/`sysinfo` 未使用警告。独立 L2 审查按最终 SHA 执行。本轮集成测试只访问 loopback，不操作系统 TUN、系统 resolver、物理网卡或 utun，不声称系统级 DNS 防泄漏。
+- **限制与恢复**：无租约旧映射的真实有效期无法从 cache 中还原，因此若位于新池外或落入保留地址，可能无限期阻止启动或阻止切换到持久模式。运行中的 candidate 因此失败时，旧 Db 仍驻留在当前进程内，手动修改磁盘文件后直接重试可能被内存状态覆盖；应先停止进程，清理终端 DNS 缓存并从 cache 文件移除对应旧双向映射，再以兼容配置重启后重新加载目标配置。也可继续使用兼容的 Fake-IP 池配置。租约和 cache 仍按原周期写盘机制保存，崩溃前尚未落盘的数据、非原子写入和忽略 DNS TTL 的客户端行为不在本修复范围。没有推送或发布授权。
 
 ## 2026-11-06 macOS DNS 配置拒绝与节点引导失效关闭（L2 待审）
 
@@ -1176,6 +1207,22 @@ S01 准入必须满足：金标准用例在目标 HEAD 实际运行；未知新�
 - Validation: `cargo test -p clash-lib --lib --no-default-features --features tun,ring app::remote_content_manager::providers::proxy_provider::proxy_set_provider::update_reliability_tests:: -- --test-threads=1` passed **30/30**; `cargo test -p clash-lib --lib --no-default-features --features tun,ring app::remote_content_manager::providers::fetcher::tests:: -- --test-threads=1` passed **17/17**; `cargo test -p clash-lib --lib --no-default-features --features tun,ring app::remote_content_manager::providers::tests::deferred_initialization_retry_log_withholds_error_text -- --exact --test-threads=1` passed **1/1**. `cargo test -p clash-lib --lib --features tun,ring runtime::tests::protected_candidate_http_proxy_provider_uses_cache_and_keeps_it_on_refresh_failure -- --exact --test-threads=1` passed **1/1**. Strict TUN+Ring all-target Clippy and rustfmt checks on changed Rust files passed.
 - The runtime regression uses local HTTP fixtures, mocked DNS and in-memory candidate construction; it does not activate a host TUN or alter system DNS. Linux/Windows runtime behavior remains untested. Independent review passed for provider code SHA `redacted-client-snapshot-0153`; owner acceptance and GitHub Verified checks remain pending. This record-only follow-up does not change provider code.
 
+## 2026-12-19: bound Fake-IP allocation to one pool scan (L2 review passed)
+
+- **Baseline**: isolated worktree `codex/fakeip-tun-compat-origin-20261219`, starting HEAD `7a0d81717ef1453fec3652cf35e7841cd1d6908b`, based on `origin/master=d0ac1d910fda74c94ad6e817e5e625fbbb709de2`; seven local commits ahead. Local reference gitlinks: `ref=2f62452678211746348b97e72fee0e78b8dc1b40`, `ref-meow=78eda596eda76d3f4df00aa0cb56a8cad4d3b0c9`, `ref-mihomo=100ff73ae769c15562d6e174e88bf0da401ec4e2`. This is a Chimera Fake-IP allocation optimization, with no reference implementation change.
+- **Reproduced issue**: after `Store::try_assign` had been changed to allocate both unused addresses and expired leases, a saturated pool's first scan and fallback scan attempted the same addresses. New `full_fake_ip_pool_scans_once_per_failed_lookup` failed before the fix: with a one-address `/30` pool the first allocation used one `try_assign`, but a single subsequent failed lookup raised the total to three instead of two.
+- **Change**: removed the transient `pool_full` state and second full pass. Each lookup now attempts each allocatable pool address at most once. Active leases remain protected by `try_assign`; the existing `single_address_pool_fails_closed_until_fake_ip_ttl_expires` test still checks that the old mapping is retained until expiration and then reused. If a lease expires after its address was inspected during a scan, that lookup may still fail; the next lookup scans again and can reclaim it. The count test proves fewer store operations in a saturated one-address case; no wall-clock benchmark or production workload measurement was run.
+- **Validation**: Fake-IP tests with default features: **26 passed, 1 ignored**; with `--no-default-features --features tun,ring`: **26 passed, 1 ignored**. Full `clash-lib --lib --features tun,ring` suite: **1259 passed, 0 failed, 11 ignored**. The full no-default `tun,ring` suite ran **1199 passed, 1 failed, 11 ignored**; the unrelated failure is `proxy::converters::vless::tests::vless_mtls_rejects_reality_combination`, which expected a VLESS combination error but received `VLESS REALITY requires the reality feature` because this minimal profile omits `reality`. Both default and no-default TUN+Ring strict all-target Clippy, `cargo fmt --all -- --check`, and `git diff --check` passed. Existing manifest warnings for missing inherited lints and unused dependencies remain. Independent review returned **PASS** for code commit `3e3d2c59eb241a5d00df5c48e363f87600af0c10`; reviewer inspected the diff but did not rerun tests.
+- **Limits and rollback**: tests use the in-memory store and do not exercise real TUN or host DNS. The optimization bounds the repeated store checks but does not make a full-pool scan constant time; a future indexed free/expired-address structure would need separate design and measurement. Roll back by restoring `pool_full` and the previous two-pass allocator, removing the test-only assignment counter and regression. Maintainer approval remains pending; no push, PR update, merge, host DNS, route, or TUN state was changed.
+
+## 2026-12-19: skip repeated scans while Fake-IP pool remains saturated
+
+- **Baseline**: worktree `codex/fakeip-tun-compat-origin-20261219`, starting from `48496ef9`; local branch is based on `origin/master=d0ac1d910fda74c94ad6e817e5e625fbbb709de2`. This continues the preceding one-scan-per-lookup improvement; no reference submodule changed.
+- **Reproduced issue**: the one-scan fix still performed a complete address scan on every new-domain miss when a small pool was occupied by active leases. The regression test failed before this change because the second miss increased the store-attempt count.
+- **Change**: built-in memory and cache-backed stores now report the earliest active lease deadline and a mutation generation. After a full scan, `FakeDns` remembers pool exhaustion and fails subsequent new-domain misses immediately while the same generation is current and the known deadline has not elapsed (or is indefinite). It rescans after that deadline or a shared cache mutation. The legacy Store default treats a failed assignment as immediately retryable, so an implementation that cannot report deadlines will not cache saturation indefinitely. Removing a mapping does not bypass its active lease; regressions cover deletion through `for_reload_candidate` and reuse after expiry.
+- **Validation**: `cargo test --locked -p clash-lib --lib app::dns::fakeip::tests -- --test-threads=1` passed **28**, failed **0**, ignored **1**; the same test group with `--no-default-features --features tun,ring` also passed **28**, failed **0**, ignored **1**. Strict all-target Clippy passed for both default and `tun,ring` profiles. `cargo fmt --all -- --check` and `git diff --check` passed. The saturation test uses a one-second lease to reduce timing sensitivity; no wall-clock throughput benchmark or production DNS workload was measured.
+- **Limits and rollback**: the first saturation still costs O(pool capacity), and an early lease renewal can cause one harmless rescan at the previously observed deadline. The fast-fail is limited to stores whose generation tracks shared mutations. Roll back this slice by removing `AssignmentResult`, the generation/deadline APIs and state, restoring the previous allocation loop, and reverting the saturation, legacy-store and shared-cache regressions. This is L2 and requires independent review before local signed commit; no push, PR, merge, TUN, or system DNS operation was performed.
+
 ## 2026-12-23 精简候选的 DNS 域名策略
 
 以 v0.29.2 为基线。YAML 的 nameserver-policy 可用一个键将多个普通域名指向单一上游，例如 `'example.com,other.test': 192.0.2.53`。域名经 Hickory 转成小写 ASCII，支持 IDNA 和原有通配符。程序内部配置仍使用独立键。
@@ -1189,3 +1236,42 @@ S01 准入必须满足：金标准用例在目标 HEAD 实际运行；未知新�
 基于 bdb1ddea 整合 15243a62 和 478be15e。默认引导 DNS 必须使用 IP 地址，不允许代理拨号或 DHCP。内部重载拒绝显式空的节点 DNS 列表。节点专用上游只要有一项初始化失败，整组返回错误，避免无提示地改变解析策略。普通上游组仍可使用剩余有效服务器。请在升级前检查各节点 DNS 上游是否可用。
 
 回归入口为 `cargo test --locked -p clash-lib --lib --test dns_config_tests -- bootstrap proxy_server_nameserver`。模拟初始化错误和超时，不代表物理网络出口验证。
+
+## 2026-12-24 本地融合与双上游对照
+
+本地 `master` 起点 `2be59e3918b4bf0f379dd5bdc3620d20e42b8261`，`origin/master` 为 `15e9d6515ce53d8da7f7a32b40821b1bb68ade8b`。本地两个候选分支 `codex/client-98-batches` 和 `codex/client-98-merge-review` 均指向 `d8f5cf4a4e9cf0187b01cf1d3d0d63cb5dbd5151`，完整包含本地起点和其后的 78 个提交。在独立工作树验证这条历史及后续修复（代码截至 `83a4272d`），保留原工作树的未跟踪文件和其他工作树的草稿。候选已包含 VLESS Vision / XUDP、独立的 Hysteria2 与 REALITY 核心、DNS 查询与路由快照、Fake-IP 租约和按需进程识别。
+
+| 对照项目 | 起点 | 候选固定快照 |
+| --- | --- | --- |
+| clash-rs | `39d06a49` | `2f62452678211746348b97e72fee0e78b8dc1b40` |
+| meow-rs | `3bf59376` | `78eda596eda76d3f4df00aa0cb56a8cad4d3b0c9` |
+| Mihomo | `63bd52ec` | `100ff73ae769c15562d6e174e88bf0da401ec4e2` |
+
+### 选择依据与结果
+
+- **Fake-IP 与路由**。对照 meow-rs 的 `crates/meow-tunnel/src/tunnel.rs` 和 clash-rs 路由入口。TCP/UDP 恢复域名时清掉合成的 `resolved_ip`，保留进程归属所需的原目标。回归先复现合成 IP 误命中 CIDR，再验证真实 IP 规则生效。为保护可能仍在使用的租约，启用 Fake-IP 的实例会拒绝通过重载关闭 DNS，即使配置仍写着 Fake-IP 模式。旧实例继续服务，判断时不逐条查询租约。
+- **DNS 回退与拨号**。meow-rs 的 `ip_gated` 分开处理 GeoIP 和 CIDR。修复 Chimera 的 `geoip: false` 仍装入 GeoIP 过滤器的问题，保留 CIDR 匹配。clash-rs 固定快照也存在类似写法，可另查其后续修复 `4126fee1`。对照快照之后的 `fcce5698`，Chimera 已有 `resolve_all` 及同族地址重试，保留现有接口。新增模拟 A / AAAA 多答案、重复地址及禁用 IPv6 的测试，与已有首地址失败后尝试下一地址的回环测试配套。
+- **规则与启动**。缓存替换失败时不发布新规则，首次加载不暴露未接受的规则，刷新失败继续用旧快照并可重试。DNS 和路由复用内联规则集。首次启动先准备订阅解析所需的 GeoSite，指定下载出口时先注册代理组，允许已有缓存和 IP 地址订阅参与引导。回环用例覆盖无缓存、选中节点恢复、指定出口拒绝和循环依赖。受保护候选的延迟激活仍由重载提交控制，未引用订阅返回 404 时保持原有跳过行为。
+- **定时刷新**。启动测试打开 3600 秒刷新后，首次拉取出现两次请求。模拟时钟复现了实际 2 次、预期 1 次。对照 meow-rs 的 `crates/meow-config/src/proxy_provider_refresh.rs`，正常首次加载和有效缓存跳过 Tokio 首次立即触发的 tick。只跳过首个 tick 曾使受保护候选提交后不再及时刷新，现单独覆盖离线预热后激活、过期缓存和初始化失败重试，各保留一次立即刷新。零间隔继续关闭轮询。clash-rs 固定快照的 `providers/fetcher.rs` 有相同定时器写法，尚未在其仓库独立复现。
+- **配置和构建**。Controller 与配置加载复用 YAML 合并后的 DNS / TUN 检查，校验错误码增加 `privacy_field`，隐藏被拒绝的配置值。恢复两个 VLESS 加密回归。最小组合曾在 mTLS + REALITY 用例失败，现按 feature 分别断言缺少能力或组合不兼容，保留运行时拒绝。Nix 的 Rust overlay 与 1.100.1 对齐。两条吞吐工作流补齐独立核心目录触发范围并修正摘要文件路径引用。
+
+### 验证与后续
+
+macOS ARM64，Rust 1.100.1。Cargo 使用本地缓存，关闭增量编译，dev 与 test 的调试信息设为 0。Dashboard 在前端源文件相同的候选工作树中使用 Node 22.23.3、pnpm 11.27.0 执行 lint 和 build，产物供隔离工作树编译使用。
+
+| 复查命令（仓库根目录） | 结果 |
+| --- | --- |
+| `cargo test --workspace --locked --no-fail-fast -j 5 -- --test-threads=4` | 1,988 通过，17 忽略 |
+| `cargo test --locked -p clash-lib --lib --no-default-features --features tun,ring -j 5 -- --test-threads=4` | 1,236 通过，11 忽略 |
+| `cargo test --locked -p clash-lib --lib --all-features -j 5 -- --test-threads=4` | 1,500 通过，11 忽略 |
+| `cargo test --locked -p clash-lib --test lan_proxy_tests --all-features -j 5 -- --test-threads=1` | 3 项通过 |
+| `cargo fmt --all -- --check`、`cargo check --workspace --locked`、`cargo clippy --locked -p clash-lib --all-targets --all-features -- -D warnings` | 通过 |
+| `python3 -B ci/check-feature-forwarding.py`、`ci/check-feature-profiles.sh` | CLI 32 项与核心 28 项的声明检查、6 组编译通过 |
+| `python3 -B -m unittest discover -s tools/tests -p 'test_dns_canary_*.py' -q`、`python3 -B -m unittest discover -s bench -p 'test_format_throughput.py' -q` | 分别通过 150 和 2 项，吞吐脚本使用 Python 3.14 |
+| `actionlint .github/workflows/proxy-throughput{,-release}.yml`、`git diff --check origin/master..HEAD` | 通过 |
+
+用 `nix eval --offline --no-write-lock-file --raw .#devShells.aarch64-darwin.default.drvPath` 及同样的 `devShells.x86_64-linux`、`packages.x86_64-linux` 属性配合 `nix-store -q --references` 核实 Rust 版本。macOS 包求值受现有 Linux 平台声明限制，`nix/package.nix` 的版本仍固定为 0.23.0，发行前需要核对。未完整构建 Nix 包，未跑异平台、特权 TUN、真实 DNS / 网卡、外部代理互操作、Docker 吞吐或 GitHub CI。重叠的测试组合分别计数。
+
+另需单测 `respect-rules: true` 且解析订阅的 DNS 未指定代理时，路由就绪前的启动行为。本轮命名下载出口测试不涵盖这种组合。
+
+下一步对照 meow-rs 后续提交 `ffe2e5bc`，先验证 `fake-ip-filter` 对内联 domain 规则集的匹配、拒绝与重载行为。当前继续明确拒绝尚未支持的引用。按 L2 复核运行时和接口、按 L3 复核工作流，维护者批准、远端 Verified 及 required checks 另行确认。需要回退时先用原始 `2be59e39` 隔离复测，按依赖逆序提交签名回退，保留现有历史和用户文件。

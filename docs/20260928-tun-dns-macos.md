@@ -22,12 +22,14 @@ System DNS 指向一个与 fake-IP 池、TUN 网关子网及 route exclusions �
 
 ## 仍待实现 / 验证
 
-- 外层 Chimera 应用已接入 `MacosDnsController`：通过 `scutil` dynamic-store 的 `State:/Network/Service/chimera-dns/DNS` 添加/删除哨兵 resolver，并由管理器负责停止前恢复和启动时 orphan reconcile。该实现没有改写物理网络服务的持久 DNS 设置。
-- 在目标 Mac 上确认该 resolver 是否优先于物理服务 resolver，以及哨兵超时后 macOS 是否会回退到其他 resolver。未通过此检查前，不能声称已消除 DNS 泄漏。
-- 受保护配置启动时，如果设置哨兵失败或 macOS 管理器未注册 DNS 控制器，会拒绝启动核心。热更新到需要哨兵的目标配置也会先预激活；切换到不再需要哨兵的配置时，只要存在 ownership 记录，就会在提交配置或启动替换核心前恢复并读回原 resolver，失败则阻止不受保护的目标配置继续生效。
+> 状态边界（2026-12-19）：下列 manager、Tauri 与 Xcode extension 条目包含外层 `Chimera` 工作区的历史集成记录，本轮没有检查那个仓库的当前源码或产物。它们不能单独证明当前 `Chimera_Client` checkout 已实现 system resolver ownership；本 Client 源码与本次 Mac 实测以本节前两条为准。
+
+- 系统 DNS owner 与启停事务属于外层桌面/服务应用集成，不在 `Chimera_Client` 的 Rust 源码内。截至本记录末尾的源码基线 `HEAD=fe2b5199`，受跟踪 Client 源码中找不到 `MacosDnsController` 或写入 `State:/Network/Service/chimera-dns/DNS` 的实现；Client 侧有 `127.0.0.1:1053` DNS bridge listener，但它本身不建立 macOS system resolver ownership。外层管理器的行为需在对应应用仓库单独复核。
+- 2026-12-19 在专用 Mac 上的受控 apply/restore 试验中，dynamic-store key 可写入，但该合成 key 没有出现在 `scutil --dns` resolver 列表中。当前证据不支持“此 key 已接管系统 DNS”；细节与恢复验证见下方记录。未完成 resolver 顺序和回退的有效接管验证前，不能声称已消除 DNS 泄漏。
+- 外层应用关于受保护配置启动拒绝、热更新预激活、关停恢复及 orphan reconcile 的记录，不等同于本 Client checkout 已包含这些系统 DNS 控制行为；需在相应外层应用仓库核对代码和事务测试。
 - 管理器的停止、shutdown 和隔离恢复若无法确认 DNS 哨兵已移除，会中止后续停核/完成状态发布并保留 ownership 记录。服务外层现在会等待控制事务结束，并以封顶指数退避持续重试 manager shutdown；恢复与停核成功前不会主动拆除服务。平台持续失败时，受控关停会一直等待，保证运行时仍有机会接管哨兵 DNS 查询。该逻辑不代表 macOS 一定选择哨兵 resolver，也不等于已经实机证明无 DNS 泄漏。
 - `scutil` resolver 顺序与回退行为仍需实机证明。Apple 支持 DNS Proxy Network Extension 接管设备 UDP/TCP 53，但系统同时只能启用一个 DNS Proxy。Chimera 已有可构建的 Xcode extension target 和 Rust loopback DNS bridge；Tauri 现在配置了 bundle 嵌入路径，但产物仍未签名或激活，宿主也尚未配置所需 entitlement/profile，活动 DNS Proxy 的冲突处理仍待实现。
-- Client 现会为启用网络服务的接口安装虚拟 DNS 地址的作用域 host route，并在改写系统 resolver 前读回路由；仍需在目标 Mac 抓包确认 resolver 的 UDP/TCP 53 报文本身实际进入 utun。
+- 旧方案要求为启用网络服务接口安装虚拟 DNS 地址的作用域 host route，并在外层应用改写 system resolver 前读回路由；但截至 Client 候选基线 `fe2b5199`，当前 Client 路由代码只安装配置路由与 scoped split-default routes，不安装该虚拟 DNS host route，也不改写 system resolver（见 `clash-lib/src/proxy/tun/routes/macos.rs` 与 `clash-lib/src/app/network.rs`）。仍需在对应外层应用仓库核对接管实现，并在目标 Mac 抓包验证系统 resolver 的 UDP/TCP 53 是否实际进入 utun。
 - 在目标 Mac 验证 IPv6 fake-IP 子网确实进入 utun，且 fake AAAA 连接经过 TUN 与域名规则分流；未完成实机抓包前，这仍是代码路径与定向测试结果，不是全系统 IPv6 接管证据。
 - `fake-ip-filter`、hosts、自定义 DoH/DoT/DoQ、浏览器内置安全 DNS、mDNS/Bonjour 不属于本轮 UDP/TCP 53 的完整覆盖范围。
 - `DnsRunner` 在 macOS、TUN 启用 DNS 劫持且 DNS 服务启用时，额外开受管 `127.0.0.1:1053` UDP/TCP listener，和用户现有 `dns.listen` 并行；现有同端口 loopback/wildcard listener 会复用，其他端口冲突会导致 DNS listener readiness 失败，阻止核心报告启动成功。该端口仅监听 loopback。
@@ -185,20 +187,22 @@ System DNS 指向一个与 fake-IP 池、TUN 网关子网及 route exclusions �
 - 影响：原来允许的 TUN + Fake-IP + XHTTP split-downlink 域名或 HTTP/1.1 节点域名现在会被拒绝。可暂时使用受控 IP literal secondary endpoint（保留 TLS SNI / 证书校验设置），或者在**未启用上述隐私敏感组合**时保留旧行为。此拒绝不等于端到端 DNS 隔离认证。
 - 实际验证边界：这只是静态/热重载和离线单测的 fail-closed 防线；代理 provider 动态下发的节点和其它仍调用系统 `lookup_host` 的模块（包括 AnyTLS inbound fallback）不一定受此特定校验保护；Network Extension DNS Proxy、浏览器 DoH/DoT、自定义系统 service-scoped resolver、跨网卡 IPv4/IPv6、睡眠/断线/切网及真实抓包仍未完成，不能声称全系统零泄漏。
 
-### macOS 系统级 DNS 受控验收矩阵（尚未执行）
+### macOS 系统级 DNS 受控验收矩阵（部分验证）
 
-> 以下是**授权的独立 macOS 测试机**验收计划，不是本轮运行日志。不得在用户日常网络或与其它代理实例共用的宿主机自动执行网络设置或特权抓包。
+> 以下矩阵仍有未完成项。不得在用户日常网络或与其它代理实例共用的宿主机自动执行网络设置或特权抓包。
 
 | 场景 | 必须核实的事实 | 当前可用证据 / 缺口 |
 | --- | --- | --- |
-| 系统 resolver 正常请求 | `scutil --dns` 中活动 service-scoped resolver 的顺序、接口与 DNS 服务器；向专用测试域名 A/AAAA/TXT 发请求，证明是否进入 Chimera DNS listener 或 utun | 目前只有 listener/TUN 内部单测；service-scoped ownership 无证据 |
+| 系统 resolver 正常请求 | `scutil --dns` 中活动 service-scoped resolver 的顺序、接口与 DNS 服务器；向专用测试域名 A/AAAA/TXT 发请求，证明是否进入 Chimera DNS listener 或 utun | 受控 apply/restore 中，合成 `chimera-dns` key 未进入 resolver 列表；未发 DNS 请求或抓包，实际 service-scoped ownership/查询路径仍未验证 |
 | UDP/TCP 53 与 IPv4/IPv6 | 在物理 NIC 和 utun 同时抓包，只比较专用 canary QNAME 的出现位置；包括 UDP 截断转 TCP、TCP 多问题拒绝和 IPv6 | 目前无受权 NIC 抓包；不应将局部 TUN 劫持称为物理 NIC 禁止出站 |
-| XHTTP H2 split / H1 reconnect | 有意配置域名 secondary endpoint，TUN+Fake-IP 加载应在启动前拒绝；IP literal 保留行为。模拟动态 Provider / 非 TUN 时单独检查 | 配置校验与离线测试覆盖静态/热重载；Provider 仍有缺口 |
+| XHTTP H2 split / H1 reconnect | 有意配置域名 secondary endpoint，TUN+Fake-IP 加载应在启动前拒绝；IP literal 保留行为。模拟动态 Provider / 非 TUN 时单独检查 | 静态配置、热重载和 Proxy Provider 更新均有校验与离线回归；真实 DNS、NIC/utun 包路径仍未验证 |
 | 网络切换 / Wi-Fi → 其它物理 NIC / 睡眠恢复 | 触发系统 DNS resolver 变化、上游断线、DNS 超时并记录是否重新建立受控 ownership；验证失败时没有退回 service DNS | 现有 network epoch/重置只验证内部 DNS 连接，不是 OS 级 ownership |
 | TUN 关闭 / DNS Proxy Extension 丢失授权 | 用专用 canary QNAME 验证系统入口是否依旧受控；如果严格防泄漏能力不可用，受保护请求必须拒绝，不可静默调用系统 resolver | 没有安装/启用 DNS Proxy Extension，也没有可证明的 fail-closed OS 接管事务 |
 | 真实及受限出站 | 区分业务明确允许的 DIRECT、代理节点 bootstrap、显式 `fake-ip-filter` 和非受保护流量；只断言指定 canary 的未授权明文泄漏 | 需要维护者明确保护域集合及合法例外，不能泛称物理 NIC 不能有任何 DNS |
 
 - 执行策略：先取得测试机所有者的明确许可，记录活动服务的原始配置以便回滚；用测试专用、不包含真实订阅或用户域名的 canary；通过系统**只读**检查与有权限的专用抓包并行关联，记录不含私有 QNAME 的摘要。没有 DNS Proxy Extension 或等效受管控制面时，验证结论只能是“覆盖不完整”，不能写“零泄漏”。
+- **2026-12-19 受控 apply/restore**：按测试机所有者授权，在专用 Mac `apple` 上确认测试 key 原先不存在、TCP/UDP 53 无监听；启动只绑定 `127.0.0.1:53` 的临时 UDP/TCP listener，将 `State:/Network/Service/chimera-dns/DNS` 的 `ServerAddresses` 临时设为 `127.0.0.1`。应用后 `scutil --dns` 仍是 8 个 resolver / 4 个 nameserver，且没有 loopback nameserver 条目，说明这个合成 service key 在本次主机状态下没有进入 resolver 列表。未发 DNS 请求或 canary。删除 key 并停止 listener 后，key 确认为不存在、53 端口监听数为 0，`scutil --dns` 快照哈希与测试前一致。自动脚本在最后的 `lsof` 空结果检查处因 `lsof` 的无匹配退出码返回 1；随后独立只读复核确认系统状态已完整恢复。没有调用 `networksetup`、改动持久 DNS、路由或 TUN。
+- **结论边界**：本测试只证明临时写入的合成 key 未出现在当时的 `scutil --dns` resolver 列表；没有实际查询、客户端控制器执行或物理 NIC/utun 抓包，不能判定真实 DNS 包的去向，也不能宣称无泄漏。严格 fail-closed 约束继续保留，Network Extension DNS Proxy 迁移仍未获授权。
 - 本地验收（macOS arm64，`--no-default-features --features tun,ring --locked`）：`cargo test -p clash-lib --lib -j 6` 843 passed / 0 failed / 11 ignored；`cargo test -p clash-lib --test dns_config_tests -j 6` 30 passed / 0 failed；`cargo clippy -p clash-lib --all-targets -j 6 -- -D warnings`、`cargo check -p clash-rs --no-default-features --features standard,aws-lc-rs --locked`、`cargo fmt --all -- --check`、`git diff --check` 通过。无 TUN 组合编译通过，但过滤特定 TUN 测试实际运行 0 项，不计作行为验收。离线测试先证实旧实现错误接受需系统 DNS 的 XHTTP secondary hostname，再验证配置转换、`extra.download-settings` 优先级、内部热重载的拒绝和 IP-literal/普通主节点的保留。
 
 ## 2026-11-06 AnyTLS 入站 fallback 系统 DNS 隔离（L2 待审）
@@ -249,6 +253,14 @@ System DNS 指向一个与 fake-IP 池、TUN 网关子网及 route exclusions �
 - 收包循环现在用 `FuturesUnordered` 并发处理 TUN DNS：最多 8 个活动请求、最多 32 个排队请求。队列满时有效请求得到 `SERVFAIL`；TUN 输入关闭后，未完成的 DNS futures 随处理循环退出而取消。普通 UDP 仍走原有 dispatcher 队列，DNS 上游、Fake-IP 与路由策略未改变。
 - 内存通道定向回归覆盖慢 DNS 与普通 UDP 并发、队列上限/`SERVFAIL`、输入关闭时取消和既有 TUN UDP/DNS 行为：`cargo test -p clash-lib --lib --no-default-features --features tun,ring proxy::tun::datagram::tests -- --nocapture` 为 12 passed / 0 failed / 0 ignored。`cargo check -p clash-lib --no-default-features --features tun,ring --locked`、严格 all-target Clippy、`cargo fmt --all -- --check`、`git diff --check` 通过。
 - 独立 Reviewer 对最终代码与记录给出 `APPROVE_WITH_EVIDENCE`，没有未解决发现。没有启动真实 TUN、创建系统 socket、修改宿主机 DNS/路由或运行 Docker；实际 TUN 下的 p95/p99、丢包率、CPU/RSS 与吞吐收益仍需后续隔离 client-server 实测。当前单测证明收包循环不再串行等待一个 DNS 查询，不能据此宣称真实网络性能改善幅度。
+
+## 2026-12-19 专用 Mac `scutil` resolver apply/restore 复核（无 DNS 查询）
+
+- 基线：Client 候选 `fe2b5199548a861357abdb29c80e5790f00eebdf`，其父级本地 `origin/master` 为 `d0ac1d910fda74c94ad6e817e5e625fbbb709de2`；本次 `git ls-remote origin refs/heads/master` 与该 SHA 一致。参考 gitlink：`ref/2f62452678211746348b97e72fee0e78b8dc1b40`、`ref-meow/78eda596eda76d3f4df00aa0cb56a8cad4d3b0c9`、`ref-mihomo/100ff73ae769c15562d6e174e88bf0da401ec4e2`。本轮只读审计 Client 源码，没有修改三个参考仓库。
+- 测试前只读确认：macOS 27.0，目标 dynamic-store key 不存在，TCP 与 UDP 53 均无监听；系统 resolver 快照已保存用于恢复比对。
+- 在得到的单次授权范围内，以 root 启动仅绑定 `127.0.0.1:53` 的临时 TCP/UDP listener，写入 `State:/Network/Service/chimera-dns/DNS`，等待 dynamic store 更新并检查 `scutil --dns`。key 内能读回 `127.0.0.1`，但 `scutil --dns` 中没有对应 resolver（`test_resolver_order=absent`）；因此该合成服务 key 单独不足以令 macOS 将其作为有效 resolver。没有发起 `dig`、canary 或其它 DNS 查询，也没有抓包。
+- 随后删除 key、停止 listener；key 确认为不存在，TCP/UDP 53 均释放，前后 `scutil --dns` 快照逐字相同。没有改写持久网络服务 DNS、路由、TUN、Network Extension 或代理状态。
+- 结论边界：这是对该 macOS 版本和该合成 service key 的一次 apply/restore 观察，不证明所有 resolver 配置路径都无效，也没有测试 resolver 超时回退、物理 NIC/utun 包路径、IPv6、网络切换或 DNS Proxy Extension。当前 Client 源码审计同时确认系统 resolver ownership 实现在 Client 仓库之外；不能把本测试或 loopback bridge 当作系统级防泄漏证据。
 
 ## 2026-12-23 TUN 下的 DNS 与普通 UDP 转发
 
