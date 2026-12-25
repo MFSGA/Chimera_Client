@@ -184,3 +184,28 @@ panic。现在这种情况下返回 Unsupported。保留外部已安装的 provi
 cargo test --offline --locked -p clash-lib --lib --no-default-features --features trojan -- proxy::transport::tls::tests:: proxy::trojan:: proxy::converters::trojan:: --test-threads=1
 cargo test --offline --locked -p clash-lib --lib --all-features -- proxy::hysteria2:: proxy::converters::hysteria2:: proxy::utils::proxy_connector::direct_connector::tests:: proxy::transport::xhttp::tests:: proxy::transport::grpc::tests:: proxy::converters::trojan:: proxy::trojan:: proxy::transport::shadow_tls:: proxy::shadowsocks:: proxy::transport::simple_obfs:: proxy::converters::shadowsocks:: proxy::transport::tls::tests:: s03c_pinned_dot s03c_encrypted_dns_rejects s03c_doh_ip_host --test-threads=1
 ```
+
+### v0.31.0 弱网载荷与 Salamander 连续收包
+
+基线 `8a90ecb5` 的 [Linux 复测](https://github.com/MFSGA/Chimera_Client/actions/runs/51722113410)
+通过 15/19 组，原 6 组保留，新增 9 组有效双向样本，HY2 断网重连通过。仍有三组
+netem 超时和一组 Salamander 断开。HY2 普通弱网首轮已用约 81 秒，Trojan 等待回执
+30 秒超时，SS 首轮未完成。三个用例原本需要在 120 秒内三轮双向各传 32 MiB，
+忽略握手等开销仍需平均至少 13.42 Mbps。参考本机另一个 clash-rs 检出
+`2f624526`，仅将这三组改为每轮每方向 2 MiB。保留 50 ms、1% 丢包、超时、三轮
+数据完整性与真实路由检查。普通用例仍用 32 MiB。载荷不同时不直接比较测速结果。
+
+Salamander 参照固定的 clash-rs `39d06a49` 改为原地去盐，更新长度与单包 stride，
+保留 Chimera 的单包连接器和原始缓冲区容量。旧实现重写 Quinn 重复使用的接收切片。
+新回环用例在旧代码上首包 stride 为 72，预期 64，修复后连续五个不同大小的包通过。
+以下为本机验证，Linux 容器实际结果以同一候选的 Release 作业为准。
+
+```sh
+cargo test -p clash-lib --lib --offline --locked --all-features proxy::hysteria2::salamander::tests::consecutive_datagrams_reuse_quinn_receive_buffer -- --exact
+cargo test -p clash-lib --lib --locked --offline --no-default-features --features hysteria,aws-lc-rs -- proxy::hysteria2:: --test-threads=1
+cargo test -p clash-lib --lib --locked --offline --all-features -- proxy::hysteria2:: proxy::converters::hysteria2:: proxy::transport::xhttp::tests:: proxy::converters::trojan:: proxy::trojan:: proxy::transport::shadow_tls:: proxy::shadowsocks:: proxy::transport::simple_obfs:: proxy::converters::shadowsocks:: --test-threads=1
+RUSTFLAGS="--cfg tokio_unstable --cfg docker_test --cfg throughput_test" cargo test --locked --offline -p clash-lib --lib --all-features -- throughput_metrics_tests docker_runner::tests xhttp_tls_readiness_retry consecutive_datagrams_reuse_quinn_receive_buffer --test-threads=1
+```
+
+分别通过 1、34、130 和 11 项，存在重复覆盖。可独立撤回弱网载荷或 Salamander
+改动。若仍有超时，需核对实际收发字节和回执所在阶段。未在本机运行 Docker。
