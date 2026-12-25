@@ -16,3 +16,9 @@ pub const IMAGE_WG: &str = "lscr.io/linuxserver/wireguard:1.0.20210914-legacy";
 
 #[cfg(all(docker_test, throughput_test))]
 pub const IMAGE_NETEM: &str = "nicolaka/netshoot:latest";
+
+/// Only for netem (50 ms delay, 1% loss). Three bidirectional 32 MiB runs
+/// would need over 13 Mbps to fit the 120 s Docker deadline. A smaller payload
+/// changes the share of startup costs, so 32 MiB results are not comparable.
+#[cfg(all(docker_test, throughput_test))]
+pub const E2E_NETEM_PAYLOAD_BYTES: usize = 2 * 1024 * 1024;

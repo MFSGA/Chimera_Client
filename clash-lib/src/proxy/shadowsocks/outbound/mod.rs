@@ -1493,7 +1493,7 @@ rules:
                     socks_port,
                     echo_port,
                     gateway_ip,
-                    E2E_PAYLOAD_BYTES,
+                    E2E_NETEM_PAYLOAD_BYTES,
                 )
                 .await
                 .map(|_| ())
