@@ -57,7 +57,37 @@ impl chimera_dns::DnsMessageExchanger for DnsMessageExchanger {
                 }
             }
         }
-        exchange_with_resolver(&self.resolver, message, true).await
+        // A failed candidate can be cancelled before a late publication
+        // notification is observed. Never start an upstream exchange for it.
+        if self.cancellation_token.is_cancelled() {
+            return Err(chimera_dns::DNSError::QueryFailed(
+                "cancelled DNS listener cannot query upstream".to_owned(),
+            ));
+        }
+        exchange_until_cancelled(
+            &self.cancellation_token,
+            exchange_with_resolver(&self.resolver, message, true),
+        )
+        .await
+    }
+}
+
+// Dropping the exchange future on cancellation prevents a discarded DNS
+// candidate from continuing to drive an in-flight resolver operation. This
+// does not retract packets already sent by the upstream transport.
+async fn exchange_until_cancelled<F>(
+    token: &tokio_util::sync::CancellationToken,
+    exchange: F,
+) -> Result<Message, chimera_dns::DNSError>
+where
+    F: std::future::Future<Output = Result<Message, chimera_dns::DNSError>>,
+{
+    tokio::select! {
+        biased;
+        _ = token.cancelled() => Err(chimera_dns::DNSError::QueryFailed(
+            "cancelled DNS listener cannot finish upstream exchange".to_owned(),
+        )),
+        result = exchange => result,
     }
 }
 
@@ -473,6 +503,343 @@ mod tests {
                 .unwrap()
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn cancelled_candidate_must_not_query_upstream_even_if_published_later() {
+        use hickory_proto::{
+            op::{Message, Query},
+            rr::{Name, RecordType},
+        };
+        let mut resolver = crate::app::dns::MockClashResolver::new();
+        resolver.expect_ipv6().return_const(false);
+        resolver.expect_fake_ip_enabled().return_const(false);
+        resolver.expect_fake_ip_v6_enabled().return_const(false);
+        resolver.expect_exchange().never();
+        let resolver: ThreadSafeDNSResolver = Arc::new(resolver);
+        let temp = tempfile::tempdir().unwrap();
+        let token = tokio_util::sync::CancellationToken::new();
+        let runner = DnsRunner::new(
+            false,
+            DNSListenAddr::default(),
+            resolver.clone(),
+            temp.path(),
+            Some(token.clone()),
+        );
+        runner.pause_publication();
+        token.cancel();
+        // A late publication must not revive a discarded candidate.
+        runner.publish();
+        let exchanger = DnsMessageExchanger {
+            resolver,
+            publication: runner.publication.subscribe(),
+            cancellation_token: token,
+        };
+        let mut message = Message::query();
+        message.add_query(Query::query(
+            Name::from_ascii("cancelled.invalid.").unwrap(),
+            RecordType::A,
+        ));
+        assert!(
+            chimera_dns::DnsMessageExchanger::exchange(&exchanger, &message)
+                .await
+                .is_err(),
+            "cancelled candidate must not perform DNS exchange after late publication"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancellation_drops_in_flight_dns_exchange_without_answer() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct DropWitness(std::sync::Arc<AtomicBool>);
+        impl Drop for DropWitness {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let token = tokio_util::sync::CancellationToken::new();
+        let entered = std::sync::Arc::new(tokio::sync::Notify::new());
+        let dropped = std::sync::Arc::new(AtomicBool::new(false));
+        let started = entered.notified();
+        tokio::pin!(started);
+        started.as_mut().enable();
+
+        let exchange = {
+            let entered = entered.clone();
+            let dropped = dropped.clone();
+            async move {
+                let _witness = DropWitness(dropped);
+                entered.notify_one();
+                std::future::pending::<Result<Message, chimera_dns::DNSError>>()
+                    .await
+            }
+        };
+        let cancellation = token.clone();
+        let task = tokio::spawn(async move {
+            exchange_until_cancelled(&cancellation, exchange).await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), started)
+            .await
+            .expect("upstream exchange started");
+        assert!(!task.is_finished(), "exchange must be in flight");
+        token.cancel();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), task)
+            .await
+            .expect("cancelled exchange must finish")
+            .expect("exchange task must not panic");
+        assert!(
+            result.is_err(),
+            "cancelled exchange must not return DNS answer"
+        );
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "upstream future must be dropped"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_exchange_must_win_over_simultaneously_ready_answer() {
+        // A completed upstream future and cancellation can both be ready in
+        // the same scheduler turn. A discarded candidate must never deliver
+        // that answer to a DNS client, regardless of poll order.
+        let token = tokio_util::sync::CancellationToken::new();
+        token.cancel();
+        let polled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let witness = polled.clone();
+        let result = exchange_until_cancelled(&token, async move {
+            witness.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(Message::query())
+        })
+        .await;
+        assert!(
+            result.is_err(),
+            "cancelled candidate delivered a ready DNS answer"
+        );
+        assert!(
+            !polled.load(std::sync::atomic::Ordering::SeqCst),
+            "already-cancelled candidate polled its upstream exchange"
+        );
+    }
+
+    #[tokio::test]
+    async fn ready_unpublished_dns_listener_blocks_then_publishes_udp_and_tcp() {
+        use hickory_proto::{
+            op::{Message, Query},
+            rr::{Name, RecordType},
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // This is an actual loopback listener test: readiness must mean both
+        // sockets are bound, not merely that a runner task was scheduled.
+        let (reserved_tcp, reserved_udp, addr) =
+            super::super::test_support::reserve_loopback_tcp_udp_sockets()
+                .await
+                .expect("reserve loopback DNS port");
+        drop(reserved_tcp);
+        drop(reserved_udp);
+
+        let mut mock = crate::app::dns::MockClashResolver::new();
+        mock.expect_ipv6().return_const(false);
+        mock.expect_fake_ip_enabled().return_const(false);
+        mock.expect_fake_ip_v6_enabled().return_const(false);
+        mock.expect_exchange()
+            .times(2)
+            .returning(|message| Ok(message.clone()));
+        let resolver: ThreadSafeDNSResolver = Arc::new(mock);
+        let temp = tempfile::tempdir().expect("temp dir");
+        let runner = DnsRunner::new(
+            true,
+            DNSListenAddr {
+                udp: Some(addr),
+                tcp: Some(addr),
+                ..Default::default()
+            },
+            resolver,
+            temp.path(),
+            None,
+        );
+        runner.pause_publication();
+        runner.run_async();
+        runner.wait_ready().await.expect("both DNS listeners ready");
+
+        let mut request = Message::query();
+        request.add_query(Query::query(
+            Name::from_ascii("unpublished.invalid.").unwrap(),
+            RecordType::A,
+        ));
+        let packet = request.to_vec().unwrap();
+
+        let udp = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("UDP probe socket");
+        udp.send_to(&packet, addr)
+            .await
+            .expect("send UDP DNS query");
+        let mut tcp = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("TCP listener bound at readiness");
+        tcp.write_all(&(packet.len() as u16).to_be_bytes())
+            .await
+            .expect("TCP length prefix");
+        tcp.write_all(&packet).await.expect("TCP DNS query");
+
+        let mut udp_buf = [0_u8; 512];
+        let mut tcp_buf = [0_u8; 2];
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(100),
+                udp.recv(&mut udp_buf),
+            )
+            .await
+            .is_err(),
+            "unpublished UDP DNS answered before commit"
+        );
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(100),
+                tcp.read_exact(&mut tcp_buf),
+            )
+            .await
+            .is_err(),
+            "unpublished TCP DNS answered before commit"
+        );
+
+        // Publication must release both already queued queries, rather than
+        // requiring clients to retry after the runtime commits.
+        runner.publish();
+        let (udp_len, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            udp.recv_from(&mut udp_buf),
+        )
+        .await
+        .expect("queued UDP query must resume on publication")
+        .expect("UDP DNS response");
+        let udp_answer =
+            Message::from_vec(&udp_buf[..udp_len]).expect("valid UDP DNS response");
+        assert_eq!(udp_answer.id, request.id);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            tcp.read_exact(&mut tcp_buf),
+        )
+        .await
+        .expect("queued TCP query must resume on publication")
+        .expect("TCP DNS length prefix");
+        let tcp_len = u16::from_be_bytes(tcp_buf) as usize;
+        let mut tcp_answer_buf = vec![0; tcp_len];
+        tcp.read_exact(&mut tcp_answer_buf)
+            .await
+            .expect("TCP DNS response");
+        let tcp_answer =
+            Message::from_vec(&tcp_answer_buf).expect("valid TCP DNS response");
+        assert_eq!(tcp_answer.id, request.id);
+
+        runner.shutdown();
+        runner.join().await.expect("cancel published DNS listener");
+        drop(tcp);
+        drop(udp);
+        let rebound_tcp = tokio::net::TcpListener::bind(addr)
+            .await
+            .expect("cancelled TCP listener must release port");
+        let rebound_udp = tokio::net::UdpSocket::bind(addr)
+            .await
+            .expect("cancelled UDP listener must release port");
+        drop(rebound_tcp);
+        drop(rebound_udp);
+    }
+
+    #[tokio::test]
+    async fn cancelled_unpublished_listener_releases_both_sockets_without_upstream()
+    {
+        let (tcp, udp, addr) =
+            super::super::test_support::reserve_loopback_tcp_udp_sockets()
+                .await
+                .expect("reserve loopback DNS port");
+        drop(tcp);
+        drop(udp);
+        let mut mock = crate::app::dns::MockClashResolver::new();
+        mock.expect_ipv6().return_const(false);
+        mock.expect_fake_ip_enabled().return_const(false);
+        mock.expect_fake_ip_v6_enabled().return_const(false);
+        mock.expect_exchange().times(0);
+        let resolver: ThreadSafeDNSResolver = Arc::new(mock);
+        let temp = tempfile::tempdir().expect("temp dir");
+        let runner = DnsRunner::new(
+            true,
+            DNSListenAddr {
+                udp: Some(addr),
+                tcp: Some(addr),
+                ..Default::default()
+            },
+            resolver,
+            temp.path(),
+            None,
+        );
+        runner.pause_publication();
+        runner.run_async();
+        runner.wait_ready().await.expect("both DNS sockets ready");
+        use hickory_proto::{
+            op::{Message, Query},
+            rr::{Name, RecordType},
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut request = Message::query();
+        request.add_query(Query::query(
+            Name::from_ascii("discarded.invalid.").unwrap(),
+            RecordType::A,
+        ));
+        let packet = request.to_vec().unwrap();
+        let udp_client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        udp_client.send_to(&packet, addr).await.unwrap();
+        let mut tcp_client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        tcp_client
+            .write_all(&(packet.len() as u16).to_be_bytes())
+            .await
+            .unwrap();
+        tcp_client.write_all(&packet).await.unwrap();
+        let mut udp_buf = [0_u8; 512];
+        let mut tcp_buf = [0_u8; 2];
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(100),
+                udp_client.recv(&mut udp_buf)
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(100),
+                tcp_client.read_exact(&mut tcp_buf)
+            )
+            .await
+            .is_err()
+        );
+        // Simulate the stale publication notification after failed reload.
+        // Even with the gate open, a discarded candidate must never resolve.
+        runner.shutdown();
+        runner.publish();
+        runner.join().await.expect("cancel candidate");
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(100),
+                udp_client.recv(&mut udp_buf)
+            )
+            .await
+            .is_err(),
+            "discarded candidate answered queued UDP query"
+        );
+        drop(tcp_client);
+        drop(udp_client);
+        let rebound_tcp = tokio::net::TcpListener::bind(addr)
+            .await
+            .expect("discarded TCP socket released");
+        let rebound_udp = tokio::net::UdpSocket::bind(addr)
+            .await
+            .expect("discarded UDP socket released");
+        drop(rebound_tcp);
+        drop(rebound_udp);
     }
 
     #[tokio::test]
