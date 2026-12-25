@@ -20,6 +20,17 @@
 | ---- | -------- | ---- | ------------------------------------ | ---- |
 | LESSON-20261025-001 | 2026-10-25 | CI / 发布 | [Release run 40272290504](https://github.com/MFSGA/Chimera_Client/actions/runs/40272290504) | 已修工作流；新发布尚未触发 |
 | LESSON-20261224-001 | 2026-12-24 | Shadowsocks 首包 | [Linux 吞吐 51714635324](https://github.com/MFSGA/Chimera_Client/actions/runs/51714635324) | 本地回归通过，待 Linux 实测 |
+| LESSON-20261225-001 | 2026-12-25 | macOS 入站启动 | [0.32.0 的重复启动分支](https://github.com/MFSGA/Chimera_Client/blob/9de420faa20df7bcaae160709f87481da7295ae9/clash-lib/src/runtime/components.rs#L383-L389) | 本地回归通过 |
+
+### LESSON-20261225-001  macOS 未启用 tun 时重复绑定入站
+
+在 `92bb2fbf`，macOS arm64、Rust 1.99.1，固定参考版本 clash-rs `39d06a49`、
+Mihomo `63bd52ec`、meow-rs `3bf59376`。执行
+`cargo test --locked -p clash-lib --no-default-features --features port,ring --test api_smoke_tests test_dashboard_controller_response_shapes -- --exact`
+时启动失败。加 `RUST_LOG=debug` 可见同一个随机端口启动了两次 SOCKS TCP
+监听。原因是 `wait_initial_ready` 中 macOS 和 macOS 无 tun 两个条件同时成立。
+保留统一的 macOS 启动分支后，同命令只启动一次并通过。调整启动顺序时要同时跑
+有无 tun 的监听与重载用例，随机换端口无法修复同一实例内的重复绑定。
 
 ### LESSON-20261224-001  大首包不能只看写入返回值
 

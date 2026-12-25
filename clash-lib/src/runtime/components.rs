@@ -380,12 +380,8 @@ impl RuntimeComponents {
             None,
         );
 
+        // macOS defers inbound startup until DNS and any TUN are ready.
         #[cfg(target_os = "macos")]
-        {
-            self.inbound_manager.run_async();
-        }
-
-        #[cfg(all(target_os = "macos", not(feature = "tun")))]
         self.inbound_manager.run_async();
 
         if let Err(error) = self.inbound_manager.wait_ready().await {
