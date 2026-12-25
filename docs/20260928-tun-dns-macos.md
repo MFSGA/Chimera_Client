@@ -128,6 +128,104 @@ System DNS 指向一个与 fake-IP 池、TUN 网关子网及 route exclusions �
 - macOS 实机运行 `tun_fake_ip_answers_without_upstream_and_routes_direct_and_proxy`：通过（1 passed）。命令为 `cargo test -p clash-lib --features tun --test tun_fake_ip_real_tests --no-run` 后，以 root 执行生成的集成测试二进制并带 `--ignored --nocapture --test-threads=1`。本轮先检查到主机已有 root 运行的 `clash-rs`/`utun1989`；测试用了独立的 `utun4` 及动态网段，测试退出后复查只剩原有 utun 与路由，未修改系统 DNS 或默认路由。
 - `cargo test -p clash-lib --lib --features tun a_query_returns_fake_ip_without_forwarding_to_upstream`：1 passed；`cargo check -p clash-lib --features tun` 和 `cargo check -p clash-lib --no-default-features`、`cargo fmt --all -- --check` 与 `git diff --check` 通过。当前 Rust 工具链只安装了 `aarch64-apple-darwin` 目标，因此 Linux/Windows 的实机执行与交叉编译尚未验证；Windows DNS 设置和三端系统路由接入仍需各自平台验证。
 
+## 2026-11-05 Mihomo 兼容配置与代理目标 DNS 隐私约束（第一阶段）
+
+- 本轮基于 `origin/master` `redacted-client-snapshot-0957` 的独立 Worktree；对应本地 Mihomo 参考 gitlink `63bd52e`（本轮 Worktree 未初始化参考子模块，仅核对源工作区中的同一参考检出）。不改主工作区、子模块及 macOS 网络设置。
+- 对齐 Mihomo 配置语义：`dns.respect-rules: true` 必须有非空、可用的 `dns.proxy-server-nameserver`，避免节点 DNS 依赖通过需要该节点的规则路由而自循环；`dns.fake-ip-filter-mode: blacklist` 兼容既有过滤语义，`whitelist` / `rule` 尚未实现，解析时明确拒绝而非忽略。`tun.strict-route: true` 尚无等价 macOS 路由与防泄漏实施，明确报错；省略该项或 `false` 保持原行为。不要把 `strict-route: false` 解读为具备物理网卡封锁能力。
+- `tun.enable + dns.enable + enhanced-mode: fake-ip` 下禁止 `experimental.proxy-resolve-local: true`：该开关会把已按代理规则选定的目标域名转换为真实 IP 并触发本地 DNS 查询。保护逻辑在内部 `Config::validate`，同时覆盖 YAML 解析、内部配置和热重载；仅针对代理**目标**域名，代理服务器本身的地址解析及 DIRECT 解析仍分别遵循原有策略。
+- 保留的调用链：本地 DNS 入口 / TUN hijack → `exchange_with_resolver` 生成 Fake-IP → TUN 捕获合成地址连接 → Dispatcher 恢复域名 → 选择策略 → PROXY 携域名拨号；缺失映射继续 fail-closed。新增不触发任何本地 resolver 的代理目标测试，并用配置测试覆盖上述拒绝路径。
+- **未完成的系统级防泄漏保证**：macOS service-scoped resolver 未必经过 utun；当前没有已证明运行的系统 DNS Proxy Extension 激活与 ownership 事务、物理 NIC 出口阻断或 DNS 抓包证据。浏览器自有 DoH/DoT、其他系统扩展、QUIC DNS、代理节点 DNS、`fake-ip-filter` 明确例外和 DIRECT 仍可能发生各自合法或未受控的解析。不能用本轮单测或 `route-all` 宣称全系统零泄漏。
+- **本轮实际验证**：`cargo test -p clash-lib --lib --no-default-features --features tun,ring --locked -j 6`：812 passed、0 failed、11 ignored；`cargo test -p clash-lib --test dns_config_tests --no-default-features --features tun,ring --locked -j 6`：17 passed；`cargo clippy -p clash-lib --all-targets --no-default-features --features tun,ring --locked -j 6 -- -D warnings`、`cargo fmt --all -- --check` 与 `git diff --check` 通过。关闭 `tun` 的整库单测有 779 passed、7 failed、9 ignored：7 项现有测试直接启用 TUN fixture，却触发原本已有的无 `tun` Feature 配置拒绝门禁；本轮没有降低该门禁。相同无 TUN 组合下针对 `mihomo_` 的 9 项及新增的代理目标远端解析测试 1 项通过。未执行真实 TUN、系统 resolver 或物理网卡抓包；尚未验证 Linux/Windows 原生运行。
+- **下一阶段验收条件**：在授权的专用 macOS 测试环境以受管 DNS Proxy Extension 或等效系统 DNS 控制面接管系统查询；对 IPv4/IPv6、UDP/TCP 53、路由切换、睡眠恢复、proxy 故障/断线、TUN 关闭、非 A/AAAA DNS 问题进行隔离抓包并核验物理 NIC 上不存在受保护的 QNAME 或明文目标解析请求。失败应阻断受保护流量而不是回退系统 DNS / DIRECT。Mihomo 的 `fake-ip-filter-mode: rule`、`tun.strict-route` 在实现并验证前继续拒绝或维持明确不可用状态。
+
+## 2026-11-05 Mihomo fake-ip-filter-mode: whitelist 兼容切片
+
+- 在独立 `codex/macos-tun-fakeip-dns-privacy` 分支上继续；基线 `0c36e2e`，`master=redacted-client-snapshot-1539`，`origin/master=redacted-client-snapshot-0957`（未执行同步或重写历史），固定本地 Mihomo gitlink `63bd52e`。参考 `ref-mihomo/component/fakeip/skipper.go` 中 `ShouldSkipped` 的白名单反转语义及 `constant/dns.go` 中 `FilterMode.UnmarshalText` 大小写不敏感输入；参考子模块保持只读。
+- 实现 `dns.fake-ip-filter-mode: whitelist`，沿原始配置 → `app::dns::Config` → `FakeDns::should_skip` → resolver Fake-IP/真实上游的链路传递配置。黑名单仍是缺省模式且保持原行为；白名单仅对匹配 `fake-ip-filter` 的域名分配 Fake-IP，其他域名**会使用真实 DNS**，严格无泄漏配置不要选择此模式，除非完整审计所有未列出的代理域名。空白名单不会分配 Fake-IP。`rule` 模式仍明确拒绝，不假装支持 GeoSite/RuleSet 特殊条目。
+- 新增配置大小写兼容测试、白名单空集/大小写/通配符匹配测试、带模拟上游的解析器测试（保护域名不触发上游查询，未受保护域名触发真实查询）、原始配置→运行时模式转发金标准。额外增加对 `geosite:`、`rule-set:` 和 `RULE-SET,`/`GEOSITE,`/`MATCH,` 等 Mihomo 高级 `fake-ip-filter` 条目的明确拒绝；否则它们可能作为字面主机名被跳过，在 whitelist 下使未匹配域名走真实 DNS。当前原有 `fake-ip-range6` 的真实运行路径及系统 DNS/TUN 抓包不在本切片覆盖范围。
+- 本轮验证：`cargo test -p clash-lib --lib --no-default-features --features tun,ring --locked -j 6`：816 passed / 0 failed / 11 ignored；`cargo test -p clash-lib --test dns_config_tests --no-default-features --features tun,ring --locked`：17 passed；`cargo test -p clash-lib --lib --no-default-features --features ring --locked whitelist`：3 passed；无 TUN 的内部配置拒绝测试 1 passed；`cargo check -p clash-rs --no-default-features --features standard,aws-lc-rs --locked`、`cargo clippy -p clash-lib --all-targets --no-default-features --features tun,ring --locked -j 6 -- -D warnings`、`cargo fmt --all -- --check` 与 `git diff --check` 均通过。原始→内部配置的白名单金标准及高级 filter 错误测试均通过。
+- 已知独立金标准冲突：`dns_legacy_golden_tests` 全部执行为 12 passed / 1 failed；失败的是 `s00_respect_rules_and_legacy_proxy_modifier_are_preserved`，在本轮修改前的 `0c36e2e` 中已经与 `dns.respect-rules` 必须存在 `proxy-server-nameserver` 的校验不一致。不能把该失败当成 whitelist 回归，也不能静默更新金标准测试；需要独立的兼容性决策和修正。
+- 后续开发应优先检查尚未合入的 `codex/macos-mihomo-privacy-field-guard-20261105` (2c7fd34)，避免重复工作；仍需评估代理服务器 DNS 引导回退和 macOS 系统级失效关闭。无授权不修改机器网络、不推送。
+
+## 2026-11-06 Mihomo proxy-server-nameserver-policy（普通域名子集）
+
+- 独立开发起点是本地 `e8e9fcce761d8e6cb233c45cd1cf91dd77fd212f`，固定 Mihomo 参考 gitlink `63bd52ec794b7051569b76ede2f6cdbf4c091fda`。源码对照 `config/config.go::parseNameServerPolicy` 与 `dns/resolver.go` 的专用节点解析器。参考目录保持只读。没有同步、合并、推送或修改 macOS 宿主网络。
+- 允许有序普通域名选择器、逗号分隔多个域名、单值或多值 DNS 上游、大小写不敏感；连接节点域名优先使用选中策略，否则使用独立 `proxy-server-nameserver`。专用解析器/策略失败时不自动切换到主 DNS 或 fallback；内部配置也不能绕过专用节点 DNS 必填检查。Network path reset 覆盖策略客户端。
+- 本阶段明确拒绝尚无等价行为的 `geosite:` / `rule-set:`、`system` DNS 上游及策略内部 `#proxy`。匹配依赖 Chimera 现有域名 trie；并不等价于 Mihomo 完整 RuleSet、GeoSite 和特殊出站语义。对实际 macOS 系统物理网卡的 DNS 零泄漏仍没有运行时抓包证明。
+- 增加定向 YAML/运行时/模拟上游测试：规则顺序、多个上游、大小写、策略命中和未命中、专用 DNS 错误 fail-closed、网络路径重建和内部配置校验。另将相同的有序节点策略挂入 DNS 传输层实际使用的独立 `outbound_resolver`，测试该调用入口命中策略和未命中走专用默认解析器；内部 Config 热更新即使直接输入 `geosite:` 也会拒绝。`dns_legacy_golden_tests::s00_respect_rules_and_legacy_proxy_modifier_are_preserved` 仍有先前的 `respect-rules` 校验差异，需要单独兼容性决策，不能藉本次改动无依据更新测试。
+- 验收待补：默认/全功能和无 TUN 组合、Linux/Windows、真实 DNS 节点和 macOS TUN/NIC 出口、L2 独立 Reviewer 和维护者批准，均不得由单纯配置解析或模拟上游测试替代。
+
+## 2026-11-06 Mihomo direct-nameserver-follow-policy 与原有金标准冲突（L2 待审）
+
+- 基线：隔离分支 `codex/macos-tun-fakeip-dns-privacy` HEAD `a734515f5e33027013cc0bb3652272ed49a120e3`；`master=redacted-client-snapshot-1539`，`origin/master=redacted-client-snapshot-0957`；固定 Mihomo gitlink `63bd52ec794b7051569b76ede2f6cdbf4c091fda`。参考 `ref-mihomo/config/config.go::parseDNS`、`ref-mihomo/dns/resolver.go` 的 DirectResolver 及 `DirectFollowPolicy`，只读不修改参考目录。
+- 新增 `dns.direct-nameserver-follow-policy: bool`，默认 false；通过原始 YAML → 运行时 Config → `EnhancedResolver::new` 的 DIRECT 解析器创建 → Dispatcher 选用 DIRECT 解析器。配置为 true 时，DIRECT 解析器与主解析器共享已编译的 `nameserver-policy`（同一组客户端），规则匹配时走指定 DNS 上游，匹配失败不转主 DNS。未命中使用 `direct-nameserver`；此时专用上游故障也不回退普通 DNS，以免 QNAME 越过显式 DIRECT 策略边界。false 保留原先的 direct→main fallback，以兼容旧 Chimera 行为；未配置 `direct-nameserver` 时与 Mihomo 一样没有专用 DirectResolver，此字段不会改变主解析器。
+- 同时修复主 DNS `nameserver-policy` 构造和 QNAME 匹配的大小写问题（之前混合大小写可绕开策略）；DIRECT 共享同一组策略客户端也获此修复。因共享策略也共享客户端，将其网络切换重置的所有权留在主解析器；DIRECT 子解析器只重置自己独有的传输，避免同一策略客户端重置两次。新增解析配置、模式开关、匹配/未匹配、多上游失败不回退、混合大小写策略、共享策略重置、调用链测试；无真实 DNS、NIC 或 TUN 外网请求。
+- **保留的 S00 金标准冲突**：`dns_legacy_golden_tests::s00_respect_rules_and_legacy_proxy_modifier_are_preserved` 仍要求 `respect-rules: true` 无 `proxy-server-nameserver` 可通过，但固定 Mihomo `parseDNS` 必须要求节点引导 DNS。选择安全语义后，该旧金标准不再符合当前兼容约束；不能为了绿色测试放宽安全校验、禁用测试或擅自更改历史金标准。本轮新增独立正反配置测试证明：缺少时明确拒绝，补上专用节点 DNS 后 `#proxy=PROXY` 保留。旧用例改版需独立 L2 兼容性决策及维护者批准，测试缺口继续如实报告。
+- 本阶段（TUN + Ring）核心单测 834 passed / 0 failed / 11 ignored，DNS 配置集成 26 passed / 0 failed；严格 Clippy、无 Dashboard CLI 编译、Rust 格式和 diff 检查通过。无 TUN 的完整库测试为 800 passed / 7 failed / 9 ignored：7 项均为既有 `config::internal::convert::tests` 的 TUN 正例在关闭 TUN feature 下得到预期的配置拒绝，但旧测试仍要求成功；本轮新增的无 TUN `direct_follow_policy` 两项及共享重置一项通过。旧 S00 金标准仍为 12 passed / 1 failed（缺少节点引导 DNS 的 `respect-rules` 用例），需维护者独立决定迁移；未修改这些历史测试。
+- 仍需专用 macOS 受权网络测试环境完成 DNS 出口抓包、切换网络服务、IPv6、DIRECT 和代理节点上游故障、TUN 关闭等边界验证；无法据单测证明系统级 DNS 零泄漏。
+
+## 2026-11-06 Mihomo nameserver-policy 普通域名子集安全增强（L2 待审）
+
+- 基线：本地 `9dfd4b327eb6a67f1adfc84796473c518face9cb`；固定 Mihomo gitlink `63bd52ec794b7051569b76ede2f6cdbf4c091fda` 的 `config/config.go::parseNameServerPolicy`。参考 Go 实现会将逗号分隔的域名键拆开，对 `geosite:` 和 `rule-set:` 建立专用 Matcher；Chimera 仍没有这两个 Matcher，不能让输入静默落为字面 domain trie。
+- 原始配置 `dns.nameserver-policy` 现在支持普通域名逗号拆分，保持每条规则**仅单个**上游字符串的既有格式；任何 `geosite:`/`rule-set:` 子键明确报错（即使混在逗号列表中），重复域名键拒绝以避免 HashMap 不确定覆盖；普通域名键在转换时转小写。内部配置与热更新也拒绝高级选择器和未拆分逗号键，避免绕过 YAML 的防泄漏校验。完整 GeoSite/RuleSet、多上游数组与 Mihomo 有序规则优先级尚未实现。
+- 测试按“旧实现失败 → 修复后通过”增加逗号匹配、GeoSite/RuleSet 显式拒绝、重复键检测及内部配置无法绕过用例；旧版单个字符串上游 S00 金标准定向测试仍通过。TUN + Ring 核心单测 835 passed / 0 failed / 11 ignored，DNS 配置集成 29 passed，严格 Clippy、无 Dashboard CLI 编译、fmt 与 diff 检查通过。旧版 DNS 金标准全套仍为 12 passed / 1 failed（历史 `respect-rules` 夹具冲突），未修改旧测试。没有对真实 macOS 系统 DNS、NIC、TUN 或代理出站进行操作。
+
+## 2026-11-06 Mihomo fake-ip-ttl 合成应答语义（L2 待审）
+
+- 基线本地 `36ad858c18b633d547b7d02c7356b82998f00e9a`；对照固定只读 Mihomo `ref-mihomo/config/config.go`、`dns/enhancer.go`、`dns/middleware.go::withFakeIP`：默认 TTL 1 秒，值低于 1 秒向上规范化；仅对真正合成的 Fake-IP A/AAAA DNS 答案应用该 TTL。
+- 从原始 YAML `dns.fake-ip-ttl` 到内部 DNS 配置、解析器和共享 DNS handler 接通，影响普通 DNS server、TUN UDP/TCP hijack 与 DNS API 共用的应答函数。仍未支持运行时完整 Fake IPv6/TUN 抓包认证，不可据此宣称全系统 DNS 零泄漏。
+- Fake-IP 排除域名 A/AAAA 的响应继续使用真实上游 DNS 原始 RRset（包含实际 TTL），**不能**将合成 Fake-IP TTL 写入真实记录；带有 hosts 改写的路径也需后续独立验收。PTR 仍保留现有独立 TTL，不因 fake-ip-ttl 改变。
+- 原 Chimera 合成 Fake-IP TTL 默认 60 秒；本轮默认改为 Mihomo 一致的 1 秒，属于向后兼容的可观察行为变化，需 L2 审查；如必须保留 60 秒，可显式设置 `fake-ip-ttl: 60`。定向测试覆盖默认、0/负数钳制、自定义 45 秒、合成 A/AAAA、过滤排除真实 TTL 与真实配置构造；实际系统 DNS 和物理 NIC 未测试。
+
+## 2026-11-06 XHTTP 二次连接系统 DNS 旁路保护（L2 待审）
+
+- 本地起点 `4cdac10187ebb2075f56b24e63d6ed10ab7156ca`，隔离分支 `codex/macos-tun-fakeip-dns-privacy`；本地 `master=redacted-client-snapshot-1539`、`origin/master=redacted-client-snapshot-0957`。固定参考 Mihomo gitlink `63bd52ec794b7051569b76ede2f6cdbf4c091fda` 未变更。
+- 源码路径：`proxy/transport/xhttp/mod.rs::connect_endpoint_stream` 对 HTTP/2 `download-settings` 独立下行和 HTTP/1.1 后续 upload reconnect 直接调用 `tokio::net::lookup_host`，并没有接收专用 `proxy-server-nameserver` 的解析器。macOS 的 service-scoped DNS 查询不一定经过 utun，`dns-hijack: true` 无法证明对此路径生效；只要 secondary endpoint 是域名，就可能触发系统 resolver。
+- 在 `tun.enable && dns.enable && enhanced-mode: fake-ip` 时，内部配置 `Config::validate` 拒绝需要系统 DNS 的 XHTTP HTTP/1.1 hostname 重连、HTTP/2 非 IP 字面量的有效 `download-settings` 终端；包括 `xhttp-opts.extra.download-settings` 优先于顶层 download-settings 和隐式继承主节点域名的情形。只输出选项名，不回显可能敏感的 endpoint。普通 HTTP/2 代理节点使用已有专用节点解析，不会因此被拒；`download-settings` 指向 IP literal 仍可用。HTTP/3 已使用包含解析器/connector 的单独连接路径，此门禁不机械应用于 HTTP/3。
+- 影响：原来允许的 TUN + Fake-IP + XHTTP split-downlink 域名或 HTTP/1.1 节点域名现在会被拒绝。可暂时使用受控 IP literal secondary endpoint（保留 TLS SNI / 证书校验设置），或者在**未启用上述隐私敏感组合**时保留旧行为。此拒绝不等于端到端 DNS 隔离认证。
+- 实际验证边界：这只是静态/热重载和离线单测的 fail-closed 防线；代理 provider 动态下发的节点和其它仍调用系统 `lookup_host` 的模块（包括 AnyTLS inbound fallback）不一定受此特定校验保护；Network Extension DNS Proxy、浏览器 DoH/DoT、自定义系统 service-scoped resolver、跨网卡 IPv4/IPv6、睡眠/断线/切网及真实抓包仍未完成，不能声称全系统零泄漏。
+
+### macOS 系统级 DNS 受控验收矩阵（尚未执行）
+
+> 以下是**授权的独立 macOS 测试机**验收计划，不是本轮运行日志。不得在用户日常网络或与其它代理实例共用的宿主机自动执行网络设置或特权抓包。
+
+| 场景 | 必须核实的事实 | 当前可用证据 / 缺口 |
+| --- | --- | --- |
+| 系统 resolver 正常请求 | `scutil --dns` 中活动 service-scoped resolver 的顺序、接口与 DNS 服务器；向专用测试域名 A/AAAA/TXT 发请求，证明是否进入 Chimera DNS listener 或 utun | 目前只有 listener/TUN 内部单测；service-scoped ownership 无证据 |
+| UDP/TCP 53 与 IPv4/IPv6 | 在物理 NIC 和 utun 同时抓包，只比较专用 canary QNAME 的出现位置；包括 UDP 截断转 TCP、TCP 多问题拒绝和 IPv6 | 目前无受权 NIC 抓包；不应将局部 TUN 劫持称为物理 NIC 禁止出站 |
+| XHTTP H2 split / H1 reconnect | 有意配置域名 secondary endpoint，TUN+Fake-IP 加载应在启动前拒绝；IP literal 保留行为。模拟动态 Provider / 非 TUN 时单独检查 | 配置校验与离线测试覆盖静态/热重载；Provider 仍有缺口 |
+| 网络切换 / Wi-Fi → 其它物理 NIC / 睡眠恢复 | 触发系统 DNS resolver 变化、上游断线、DNS 超时并记录是否重新建立受控 ownership；验证失败时没有退回 service DNS | 现有 network epoch/重置只验证内部 DNS 连接，不是 OS 级 ownership |
+| TUN 关闭 / DNS Proxy Extension 丢失授权 | 用专用 canary QNAME 验证系统入口是否依旧受控；如果严格防泄漏能力不可用，受保护请求必须拒绝，不可静默调用系统 resolver | 没有安装/启用 DNS Proxy Extension，也没有可证明的 fail-closed OS 接管事务 |
+| 真实及受限出站 | 区分业务明确允许的 DIRECT、代理节点 bootstrap、显式 `fake-ip-filter` 和非受保护流量；只断言指定 canary 的未授权明文泄漏 | 需要维护者明确保护域集合及合法例外，不能泛称物理 NIC 不能有任何 DNS |
+
+- 执行策略：先取得测试机所有者的明确许可，记录活动服务的原始配置以便回滚；用测试专用、不包含真实订阅或用户域名的 canary；通过系统**只读**检查与有权限的专用抓包并行关联，记录不含私有 QNAME 的摘要。没有 DNS Proxy Extension 或等效受管控制面时，验证结论只能是“覆盖不完整”，不能写“零泄漏”。
+- 本地验收（macOS arm64，`--no-default-features --features tun,ring --locked`）：`cargo test -p clash-lib --lib -j 6` 843 passed / 0 failed / 11 ignored；`cargo test -p clash-lib --test dns_config_tests -j 6` 30 passed / 0 failed；`cargo clippy -p clash-lib --all-targets -j 6 -- -D warnings`、`cargo check -p clash-rs --no-default-features --features standard,aws-lc-rs --locked`、`cargo fmt --all -- --check`、`git diff --check` 通过。无 TUN 组合编译通过，但过滤特定 TUN 测试实际运行 0 项，不计作行为验收。离线测试先证实旧实现错误接受需系统 DNS 的 XHTTP secondary hostname，再验证配置转换、`extra.download-settings` 优先级、内部热重载的拒绝和 IP-literal/普通主节点的保留。
+
+## 2026-11-06 AnyTLS 入站 fallback 系统 DNS 隔离（L2 待审）
+
+- 基线：`codex/macos-tun-fakeip-dns-privacy`，本切片前 `HEAD=bb172c82f2737e3e003da6e979a37e352b469eff`，本地 `master=redacted-client-snapshot-1539`、`origin/master=redacted-client-snapshot-0957`。只读参考为主检出 `ref-mihomo` 固定 `63bd52ec794b7051569b76ede2f6cdbf4c091fda`；本隔离工作树中子模块未检出，未更改 gitlink。固定 Mihomo `config/config.go::RawDNS` / `parseDNS` 用于 DNS 字段与失败路径对照；AnyTLS inbound camouflage fallback 是 Chimera 本地特定路径，本切片不声称存在同名 Mihomo 等价字段。
+- 发现 `proxy/anytls/inbound/handler.rs::connect_fallback_backend` 在 AnyTLS 身份验证失败时调用 `tokio::net::lookup_host(fallback_addr)`，即使 TUN + Fake-IP 已启用，也不使用 Chimera 的受管 DNS 引导。macOS service-scoped resolver 可能通过物理 NIC 发出域名查询，不能以 TUN hijack 推断已保护。
+- 在 `config/internal/config.rs::Config::validate` 为 `feature=anytls` 的 AnyTLS 入站增加保护：仅当 `tun.enable && dns.enable && enhanced-mode: fake-ip` 且配置了 `fallback` 时，要求值为可解析的 IP 字面量 `SocketAddr`（IPv4 `192.0.2.53:443`、IPv6 `[2001:db8::53]:443`）。域名或未明确端口的地址 fail-closed，报错不包含 hostname/密码；没有 fallback、未启用 TUN 或 DNS 的旧行为保持不变。此门禁同样覆盖内部配置热重载。
+- 测试先在原有调用链下写拒绝域名的否定测试，新增 `fake_ip_tun_rejects_anytls_fallback_system_dns_hostname`、`fake_ip_tun_allows_anytls_ip_literal_fallback_and_non_tun_hostname`、`anytls_inbound_fallback_cannot_bypass_gate_by_internal_reload`。无实际 TUN、系统网络、权限提升或 NIC 抓包。迁移方式：敏感组合的 AnyTLS fallback 改用受控 IP:port（IPv6 必须方括号），或取消 fallback；不能把放宽 TUN 隐私设置视为等价的防泄漏方案。
+- **限制**：静态配置拒绝不等于 OS DNS ownership / 全局防泄漏；动态 provider、其它系统解析器、DIRECT/代理节点 DNS、浏览器 DoH/DoT、切网、睡眠、IPv6 及真实物理 NIC 仍需独立授权测试。此行为变更需要 L2 独立 Reviewer 与维护者批准，不自动推送/合并。
+
+## 2026-11-06 AnyTLS 入站 fallback 的系统 DNS 旁路（L2 待审）
+
+- 开发起点 `bb172c82f2737e3e003da6e979a37e352b469eff`；`clash-lib/src/proxy/anytls/inbound/handler.rs::connect_fallback_backend` 在 TLS 客户端认证失败后，对 `fallback` 字段调用 `tokio::net::lookup_host`，绕过 Chimera 自己的 DNS resolver。macOS 的 service-scoped resolver 并不保证经过 utun，因此在 TUN + Fake-IP 的严格隐私场景下可能发生未受控 DNS 外发。
+- 新的内部 `Config::validate` 校验在 `tun.enable && dns.enable && enhance_mode=fake-ip` 时拒绝 AnyTLS inbound `fallback` 非 `SocketAddr` 的值，只允许不需要系统解析的 `IPv4:port` 或 `[IPv6]:port`；`fallback` 未设置或 TUN 关闭时保留原有配置行为。配置错误不输出实际 fallback 地址。此改动限制原先允许的 hostname fallback，部署者可将该回退终端改为静态 IP 地址并自行确保 TLS/服务端兼容。
+- 使用 `tun,ring,anytls` 特性组合的离线测试先确认旧配置错误地允许 hostname fallback，再覆盖普通加载、IPv4/IPv6 字面量、非 TUN 兼容及 Internal 热重载无法绕过。最终 `cargo test -p clash-lib --lib --no-default-features --features tun,ring,anytls --locked -j 6` 为 883 passed / 0 failed / 11 ignored；`cargo test -p clash-lib --test dns_config_tests --no-default-features --features tun,ring,anytls --locked -j 6` 为 30 passed；`cargo clippy -p clash-lib --all-targets --no-default-features --features tun,ring,anytls --locked -j 6 -- -D warnings`、fmt、diff 检查通过。无真实 AnyTLS 认证失败的外网请求或 macOS DNS/NIC 抓包。
+- 此门禁仅涵盖代码可确认的 AnyTLS 入站伪装回退。不代表对所有通过 libc/getaddrinfo、浏览器 DoH、网络扩展、XHTTP 动态节点以及未识别的系统 DNS 路径均已控制；macOS DNS Proxy Extension 的服务级接管、可审计的出口保护和物理 NIC 的独立抓包仍未实现。
+
+## 2026-11-06 XHTTP 动态 Provider 解析路径的防旁路校验（L2 待审）
+
+- 开发起点 `76b27f3ee53f13e8b00b10af7d43d405969f9712`；固定 `ref-mihomo` gitlink 未变更。本地隔离分支 `codex/macos-tun-fakeip-dns-privacy`，没有同步远端、合并或操作宿主机网络。
+- 补齐 `ProxySetProvider` 的**运行时更新入口**。之前 YAML 静态 `Config::validate` 可以阻止 XHTTP HTTP/2 独立下载和 HTTP/1.1 重连中的系统 DNS 域名，但是 HTTP/file Provider 后续从远端或文件更新新 VLESS/XHTTP 节点时会直接执行 `OutboundProxyProtocol::try_from` → `OutboundManager::load_provider_outbound`，不会再经过静态 Config 校验。此旁路可重新引入 `tokio::net::lookup_host` 触发的 macOS service-scoped DNS。
+- `runtime::factory` 只在 `tun.enable && dns.enable && dns.enhance_mode=fake-ip` 时将隐私保护标志传入 `OutboundManager`，由 Http/File ProxySetProvider 的解析闭包应用与静态配置**相同**的 XHTTP secondary 域名拒绝逻辑。若任意新节点违反此保护，整次 Provider 更新报错、保留上次已生效的节点集合、内容 revision 和本地缓存；不得只过滤掉危险节点再悄悄发布部分更新。错误不输出敏感的 hostname。IP 字面量 downlink 与未启用此保护的旧行为保持可用。
+- 测试使用完全离线的 `MockProviderVehicle` 和临时缓存，覆盖：初始安全代理、动态加载危险 H2 secondary hostname、混合安全 SOCKS + 危险 H1 reconnect 的原子拒绝、旧 revision/cache 保留、IP 字面量 XHTTP 和非严格模式下的域名兼容。没有真实订阅、DNS 查询或物理 NIC 出站。
+- TUN + Ring 本地回归：`cargo test -p clash-lib --lib --no-default-features --features tun,ring --locked -j 6` 847 passed / 0 failed / 11 ignored；`cargo test -p clash-lib --test dns_config_tests --no-default-features --features tun,ring --locked -j 6` 30 passed；严格 Clippy、无 Dashboard CLI 编译、fmt 与 diff 检查通过。没有证据支持“整个 macOS 系统的 DNS 已被接管”或“物理网卡零泄漏”。
+- 剩余风险：DNS Proxy Extension ownership、macOS service-scoped resolver、浏览器内置 DoH/DoT、其它可能调用系统 resolver 的传输，以及独立授权测试机上的 IPv4/IPv6 NIC 与 utun 双边抓包未解决。动态 Provider 筛选基于此时的 TUN + Fake-IP 运行配置；运行时模式切换应通过重新构造 Provider 或显式重新校验完成，不能依赖旧标志代替真正的系统级 DNS 保护。
+- `tun,ring,anytls` 组合的最后回归：`cargo test -p clash-lib --lib --no-default-features --features tun,ring,anytls --locked -j 6` 887 passed / 0 failed / 11 ignored；DNS 配置 30 passed；严格 Clippy 通过。额外执行旧 S00 `dns_legacy_golden_tests` 全套仍为 12 passed / 1 failed，唯一失败仍是历史 `respect-rules` 未指定节点引导 DNS 的夹具冲突，未修改测试、未标为新回归。静态配置与动态 Provider 均按同一规则执行，但仍需后续 L2 独立代码审查及测试机系统级 DNS 出口验证。
+
 ## 2026-12-23 TUN 下的 DNS 与普通 UDP 转发
 
 从精简候选 ae0c035a 整合 08f8771a、834411b0 和 422c4faf。开启 TUN DNS 劫持时，慢查询不再独占收包循环。最多同时处理 8 个查询，另有 32 个等待位置。查询排满时尽量返回 SERVFAIL。DNS 回复和普通 UDP 转发各自最多暂存 32 项，普通 UDP 保持入队顺序，超出容量时丢弃新包。输入关闭时取消积压任务，避免等待已阻塞的 DNS 输出。

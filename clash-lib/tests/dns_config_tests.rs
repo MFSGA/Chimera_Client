@@ -321,9 +321,7 @@ fn nameserver_policy_compound_selectors_fail_closed_at_yaml_conversion() {
             ));
             let error = parse_error(yaml);
             assert!(
-                error
-                    .to_string()
-                    .contains("selector uses unsupported syntax"),
+                error.to_string().contains("nameserver-policy"),
                 "unsupported DNS selector {selector:?} must be rejected even with enable={enabled}: {error}"
             );
         }
@@ -348,27 +346,23 @@ fn nameserver_policy_comma_selectors_reach_internal_runtime() {
 }
 
 #[test]
-fn fake_ip_ttl_not_implemented_must_not_be_silently_ignored() {
-    // Mihomo's fake-ip-ttl influences DNS response TTL; Chimera does not
-    // implement that runtime behavior. A parsed-but-ignored key is unsafe.
-    for field in ["fake-ip-ttl", "fake_ip_ttl"] {
-        for enabled in [true, false] {
-            let yaml = base_config(&format!(
-                "  enable: {enabled}\n  enhanced-mode: fake-ip\n  nameserver: [1.1.1.1]\n  default-nameserver: [1.1.1.1]\n  {field}: 42\n"
-            ));
-            let error = parse_error(yaml);
-            assert!(
-                error.to_string().contains(field),
-                "explicit {field} must return a diagnostic even when dns.enable={enabled}: {error}"
-            );
-            assert!(
-                !error.to_string().contains("42"),
-                "error must not leak a user-supplied configuration value"
-            );
-        }
+fn fake_ip_ttl_is_applied_and_misspelling_is_rejected() {
+    // The feature branch implements Mihomo's synthetic Fake-IP TTL.
+    // Preserve the runtime value; reject a near-miss alias instead.
+    for enabled in [true, false] {
+        let yaml = base_config(&format!(
+            "  enable: {enabled}\n  enhanced-mode: fake-ip\n  nameserver: [1.1.1.1]\n  default-nameserver: [1.1.1.1]\n  fake-ip-ttl: 42\n"
+        ));
+        let dns = parse_dns(&yaml);
+        assert_eq!(dns.fake_ip_ttl, 42);
+        let typo = base_config(&format!(
+            "  enable: {enabled}\n  enhanced-mode: fake-ip\n  nameserver: [1.1.1.1]\n  default-nameserver: [1.1.1.1]\n  fake_ip_ttl: 42\n"
+        ));
+        let error = parse_error(typo).to_string();
+        assert!(error.contains("fake_ip_ttl"), "{error}");
+        assert!(!error.contains("42"), "{error}");
     }
 
-    // Preserve the existing, supported pool configuration syntax.
     let existing = base_config(
         "  enable: true\n  enhanced-mode: fake-ip\n  nameserver: [1.1.1.1]\n  default-nameserver: [1.1.1.1]\n  fake-ip-range: 198.18.0.1/16\n",
     );
@@ -379,14 +373,141 @@ fn fake_ip_ttl_not_implemented_must_not_be_silently_ignored() {
 }
 
 #[test]
+fn invalid_upstream_diagnostics_do_not_echo_private_uri_parts() {
+    for server in [
+        "udp://[private-upstream-token-4839",
+        "private-upstream-token-4839://1.1.1.1",
+    ] {
+        let yaml = base_config(&format!(
+            "  enable: true\n  nameserver: ['{server}']\n  default-nameserver: [223.5.5.5]\n"
+        ));
+        let error = parse_error(yaml).to_string();
+        assert!(
+            error.contains("nameserver") || error.contains("dns server"),
+            "{error}"
+        );
+        assert!(
+            !error.contains("private-upstream-token-4839"),
+            "upstream URI diagnostic leaked a private token"
+        );
+    }
+}
+
+#[test]
+fn policy_selector_diagnostics_reject_without_exposing_private_qname() {
+    let private_selector = "geosite:private-dns-secret.example";
+    let yaml = base_config(&format!(
+        "  enable: true\n  nameserver: [1.1.1.1]\n  default-nameserver: [223.5.5.5]\n  nameserver-policy:\n    '{private_selector}': 9.9.9.9\n"
+    ));
+    let error = parse_error(yaml).to_string();
+    assert!(error.contains("nameserver-policy"), "{error}");
+    assert!(
+        !error.contains("private-dns-secret.example"),
+        "policy error leaked private QNAME"
+    );
+
+    let node_yaml = base_config(&format!(
+        "  enable: true\n  nameserver: [1.1.1.1]\n  proxy-server-nameserver: [8.8.8.8]\n  proxy-server-nameserver-policy:\n    '{private_selector}': 9.9.9.9\n"
+    ));
+    let error = parse_error(node_yaml).to_string();
+    assert!(error.contains("proxy-server-nameserver-policy"), "{error}");
+    assert!(
+        !error.contains("private-dns-secret.example"),
+        "YAML node-policy error leaked private QNAME"
+    );
+
+    let valid_yaml = base_config(
+        "  enable: true\n  nameserver: [1.1.1.1]\n  default-nameserver: [223.5.5.5]\n  proxy-server-nameserver: [8.8.8.8]\n",
+    );
+    let mut internal = Config::Str(valid_yaml).try_parse().unwrap();
+    let server = internal.dns.nameserver[0].clone();
+    internal
+        .dns
+        .nameserver_policy
+        .insert(private_selector.into(), server.clone());
+    let error = match Config::Internal(internal).try_parse() {
+        Ok(_) => panic!("unsafe internal selector unexpectedly accepted"),
+        Err(error) => error.to_string(),
+    };
+    assert!(error.contains("nameserver-policy"), "{error}");
+    assert!(
+        !error.contains("private-dns-secret.example"),
+        "internal policy error leaked private QNAME"
+    );
+
+    let mut internal = Config::Str(base_config(
+        "  enable: true\n  nameserver: [1.1.1.1]\n  default-nameserver: [223.5.5.5]\n  proxy-server-nameserver: [8.8.8.8]\n"
+    )).try_parse().unwrap();
+    internal
+        .dns
+        .proxy_server_nameserver_policy
+        .push((private_selector.into(), vec![server]));
+    let error = match Config::Internal(internal).try_parse() {
+        Ok(_) => panic!("unsafe node-policy selector unexpectedly accepted"),
+        Err(error) => error.to_string(),
+    };
+    assert!(error.contains("proxy-server-nameserver-policy"), "{error}");
+    assert!(
+        !error.contains("private-dns-secret.example"),
+        "node-policy error leaked private QNAME"
+    );
+}
+
+#[test]
+fn unsupported_fake_ip_filter_rejects_without_echoing_private_selector() {
+    // Mihomo rule/RuleSet/GeoSite expressions are not compatible with the
+    // current literal trie. Reject them without exposing private DNS names
+    // in a config diagnostic (which may be logged during startup/reload).
+    for selector in [
+        "rule-set:private-secret.example",
+        "geosite:private-secret.example",
+        "domain-suffix,private-secret.example",
+    ] {
+        for enabled in [true, false] {
+            let yaml = base_config(&format!(
+                "  enable: {enabled}\n  nameserver: [1.1.1.1]\n  fake-ip-filter: ['{selector}']\n"
+            ));
+            let error = parse_error(yaml).to_string();
+            assert!(
+                error.contains("dns.fake-ip-filter")
+                    && error.contains("unsupported"),
+                "unsupported filter must fail explicitly: {error}"
+            );
+            assert!(
+                !error.contains("private-secret.example"),
+                "privacy diagnostics must not echo secret domain names"
+            );
+        }
+    }
+}
+
+#[test]
+fn malformed_fake_ip_filter_patterns_reject_without_echoing_selector() {
+    for selector in [
+        " private.example",
+        "part*.private.example",
+        "node.+.private.example",
+        "private..example",
+        "private.example.",
+    ] {
+        let yaml = base_config(&format!(
+            "  enable: true\n  nameserver: [1.1.1.1]\n  fake-ip-filter: ['{selector}']\n"
+        ));
+        let error = parse_error(yaml).to_string();
+        assert!(
+            error.contains("dns.fake-ip-filter") && error.contains("invalid"),
+            "malformed Fake-IP pattern must fail validation: {error}"
+        );
+        assert!(
+            !error.contains(selector.trim()),
+            "Fake-IP pattern diagnostic exposed the configured domain: {error}"
+        );
+    }
+}
+
+#[test]
 fn unimplemented_mihomo_dns_privacy_controls_must_fail_closed() {
     for (field, value) in [
-        ("fake-ip-filter-mode", "whitelist"),
-        (
-            "proxy-server-nameserver-policy",
-            "{example.com: 192.0.2.53}",
-        ),
-        ("direct-nameserver-follow-policy", "true"),
         ("fake_ip_filter_mode", "whitelist"),
         (
             "proxy_server_nameserver_policy",
@@ -417,16 +538,14 @@ fn unimplemented_mihomo_dns_privacy_controls_must_fail_closed() {
 
     // Validation must happen after expanding YAML merge keys.
     let merged = format!(
-        "x-dns-privacy: &privacy\n  proxy-server-nameserver-policy:\n    example.com: 192.0.2.53\n{}",
+        "x-dns-privacy: &privacy\n  use-system-hosts: true\n{}",
         base_config(
             "  <<: *privacy\n  enable: false\n  nameserver: [1.1.1.1]\n  default-nameserver: [1.1.1.1]\n"
         )
     );
     assert!(
-        parse_error(merged)
-            .to_string()
-            .contains("proxy-server-nameserver-policy"),
-        "merged privacy controls must be rejected"
+        parse_error(merged).to_string().contains("use-system-hosts"),
+        "merged unsupported privacy controls must be rejected"
     );
 
     let unrelated_vendor_setting = base_config(
@@ -556,6 +675,473 @@ fn proxy_server_nameserver_cannot_fall_back_when_all_entries_are_skipped() {
             && err.to_string().contains("no usable entries"),
         "proxy bootstrap must not quietly revert to main DNS: {err}"
     );
+}
+
+#[test]
+fn fake_ip_tun_proxy_bootstrap_rejects_proxy_routing_and_dhcp() {
+    // Mihomo's ProxyServerNameserver uses parseNameServer(..., respectRules=false).
+    // A proxy-selected bootstrap could recursively require the very node it resolves.
+    // DHCP discovers a service-scoped resolver, outside the TUN DNS hijack contract.
+    for (upstream, reason) in [
+        ("'udp://9.9.9.9#proxy=PROXY'", "#proxy"),
+        ("'dhcp://en0'", "DHCP"),
+    ] {
+        let yaml = base_config(&format!(
+            "  enable: true\n  enhanced-mode: fake-ip\n  nameserver: [1.1.1.1]\n  default-nameserver: [223.5.5.5]\n  proxy-server-nameserver: [{upstream}]\n"
+        ))
+        .replacen("dns:\n", "tun:\n  enable: true\ndns:\n", 1).replacen("ipv6: true\n", "ipv6: false\n", 1);
+        let error = parse_error(yaml).to_string();
+        assert!(
+            error.contains("proxy-server-nameserver") && error.contains(reason),
+            "{upstream} must fail closed: {error}"
+        );
+    }
+}
+
+#[test]
+fn fake_ip_tun_node_policy_rejects_dhcp_service_scoped_resolver() {
+    let yaml = base_config(
+        "  enable: true\n  enhanced-mode: fake-ip\n  nameserver: [1.1.1.1]\n  default-nameserver: [223.5.5.5]\n  proxy-server-nameserver: [9.9.9.9]\n  proxy-server-nameserver-policy:\n    'node.example': 'dhcp://en0'\n"
+    ).replacen("dns:\n", "tun:\n  enable: true\ndns:\n", 1).replacen("ipv6: true\n", "ipv6: false\n", 1);
+    let error = parse_error(yaml).to_string();
+    assert!(
+        error.contains("proxy-server-nameserver-policy") && error.contains("DHCP"),
+        "{error}"
+    );
+}
+
+#[cfg(all(target_os = "macos", feature = "tun"))]
+#[test]
+fn macos_fake_ip_tun_rejects_dhcp_in_all_dns_egress_pools() {
+    // ref-mihomo parses dhcp://, but Chimera's DHCP discovery sends a
+    // physical-interface request and does not guarantee service-scoped DNS
+    // egress through the TUN. Until runtime capture proves isolation, refuse
+    // to accept these upstreams in macOS TUN + Fake-IP.
+    for (scope, body) in [
+        ("nameserver", "  nameserver: ['dhcp://en0']\n"),
+        (
+            "fallback",
+            "  nameserver: [1.1.1.1]\n  fallback: ['dhcp://en0']\n",
+        ),
+        (
+            "direct-nameserver",
+            "  nameserver: [1.1.1.1]\n  direct-nameserver: ['dhcp://en0']\n",
+        ),
+        (
+            "nameserver-policy",
+            "  nameserver: [1.1.1.1]\n  nameserver-policy:\n    'internal.example': 'dhcp://en0'\n",
+        ),
+    ] {
+        let yaml = base_config(&format!(
+            "  enable: true\n  enhanced-mode: fake-ip\n  default-nameserver: [223.5.5.5]\n{body}"
+        ))
+        .replacen("dns:\n", "tun:\n  enable: true\ndns:\n", 1).replacen("ipv6: true\n", "ipv6: false\n", 1);
+        let error = parse_error(yaml).to_string();
+        assert!(
+            error.contains(&format!("dns.{scope}")) && error.contains("DHCP"),
+            "{scope} must not silently discover service-scoped DNS: {error}"
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_non_tun_dhcp_nameserver_remains_compatible() {
+    // Deliberately retain all legacy DHCP-upstream forms outside the narrow
+    // high-privacy TUN + Fake-IP mode, without actually probing DHCP.
+    for (scope, body) in [
+        ("nameserver", "  nameserver: ['dhcp://en0']\n"),
+        (
+            "fallback",
+            "  nameserver: [1.1.1.1]\n  fallback: ['dhcp://en0']\n",
+        ),
+        (
+            "direct-nameserver",
+            "  nameserver: [1.1.1.1]\n  direct-nameserver: ['dhcp://en0']\n",
+        ),
+        (
+            "nameserver-policy",
+            "  nameserver: [1.1.1.1]\n  nameserver-policy:\n    'internal.example': 'dhcp://en0'\n",
+        ),
+    ] {
+        let yaml = base_config(&format!(
+            "  enable: true\n  enhanced-mode: fake-ip\n  default-nameserver: [223.5.5.5]\n{body}"
+        ));
+        let dns = parse_dns(&yaml);
+        let net = match scope {
+            "nameserver" => &dns.nameserver[0].net,
+            "fallback" => &dns.fallback[0].net,
+            "direct-nameserver" => &dns.direct_nameserver.as_ref().unwrap()[0].net,
+            "nameserver-policy" => &dns.nameserver_policy["internal.example"].net,
+            _ => unreachable!(),
+        };
+        assert_eq!(*net, DNSNetMode::Dhcp, "legacy {scope} must still parse");
+    }
+}
+
+#[cfg(all(target_os = "macos", feature = "tun"))]
+#[test]
+fn macos_tun_normal_dns_mode_keeps_dhcp_legacy_compatibility() {
+    let yaml = base_config(
+        "  enable: true\n  enhanced-mode: normal\n  nameserver: ['dhcp://en0']\n  default-nameserver: [223.5.5.5]\n",
+    )
+    .replacen("dns:\n", "tun:\n  enable: true\ndns:\n", 1).replacen("ipv6: true\n", "ipv6: false\n", 1);
+    let dns = parse_dns(&yaml);
+    assert_eq!(dns.nameserver[0].net, DNSNetMode::Dhcp);
+}
+
+#[test]
+fn non_tun_proxy_bootstrap_preserves_legacy_proxy_modifier() {
+    let dns = parse_dns(&base_config(
+        "  enable: true\n  nameserver: [1.1.1.1]\n  default-nameserver: [223.5.5.5]\n  proxy-server-nameserver: ['udp://9.9.9.9#proxy=PROXY']\n",
+    ));
+    assert_eq!(
+        dns.proxy_server_nameserver.unwrap()[0].proxy.as_deref(),
+        Some("PROXY")
+    );
+}
+
+#[test]
+fn mihomo_proxy_server_nameserver_policy_preserves_scalar_and_multiple_upstreams() {
+    let yaml = base_config(
+        r#"
+  enable: true
+  nameserver: [1.1.1.1]
+  default-nameserver: [223.5.5.5]
+  proxy-server-nameserver: [8.8.8.8]
+  proxy-server-nameserver-policy:
+    "Node-A.Example": "tls://9.9.9.9:853"
+    "node-b.example": ["1.1.1.1", "1.0.0.1"]
+"#,
+    );
+    let dns = parse_dns(&yaml);
+    assert_eq!(
+        dns.proxy_server_nameserver_policy.len(),
+        2,
+        "per-node policy should be built, not silently ignored",
+    );
+    let entries = &dns.proxy_server_nameserver_policy;
+    assert_eq!(entries[0].0, "node-a.example");
+    assert_eq!(entries[0].1.len(), 1);
+    assert_eq!(entries[1].0, "node-b.example");
+    assert_eq!(entries[1].1.len(), 2);
+}
+
+#[test]
+fn mihomo_proxy_server_policy_requires_dedicated_bootstrap_nameservers() {
+    let yaml = base_config(
+        r#"
+  enable: true
+  nameserver: [1.1.1.1]
+  default-nameserver: [223.5.5.5]
+  proxy-server-nameserver-policy:
+    "node-a.example": "9.9.9.9"
+"#,
+    );
+    let error = parse_error(yaml).to_string();
+    assert!(
+        error.contains("proxy-server-nameserver"),
+        "per-node policy without a dedicated default cannot use main DNS: {error}"
+    );
+}
+
+#[test]
+fn mihomo_unsupported_proxy_server_policy_sources_are_rejected() {
+    for domain in ["geosite:gfw", "rule-set:proxy-nodes"] {
+        let yaml = base_config(&format!(
+            "  enable: true\n  nameserver: [1.1.1.1]\n  proxy-server-nameserver: [8.8.8.8]\n  proxy-server-nameserver-policy:\n    '{domain}': 9.9.9.9\n"
+        ));
+        let error = parse_error(yaml).to_string();
+        assert!(
+            error.contains("proxy-server-nameserver-policy"),
+            "unsupported selector must be explicitly rejected: {error}"
+        );
+    }
+}
+
+#[test]
+fn mihomo_proxy_server_policy_rejects_whitespace_and_malformed_wildcards() {
+    for selector in [
+        " node.example",
+        "node.example ",
+        "node.example, second.example",
+        "node.example other.example",
+        "partial*.node.example",
+        "node.+.example",
+    ] {
+        let yaml = base_config(&format!(
+            "  enable: true\n  nameserver: [1.1.1.1]\n  proxy-server-nameserver: [8.8.8.8]\n  proxy-server-nameserver-policy:\n    '{selector}': 9.9.9.9\n"
+        ));
+        let error = parse_error(yaml).to_string();
+        assert!(
+            error.contains("proxy-server-nameserver-policy"),
+            "selector {selector:?} was not explicitly rejected: {error}"
+        );
+    }
+}
+
+#[test]
+fn mihomo_proxy_server_policy_expands_comma_separated_domains_in_order() {
+    let yaml = base_config(
+        r#"
+  enable: true
+  nameserver: [1.1.1.1]
+  proxy-server-nameserver: [8.8.8.8]
+  proxy-server-nameserver-policy:
+    "node-a.example,node-b.example": ["9.9.9.9", "149.112.112.112"]
+    "node-c.example": "1.0.0.1"
+"#,
+    );
+    let policies = parse_dns(&yaml).proxy_server_nameserver_policy;
+    let names: Vec<&str> =
+        policies.iter().map(|(domain, _)| domain.as_str()).collect();
+    assert_eq!(
+        names,
+        ["node-a.example", "node-b.example", "node-c.example"]
+    );
+    assert_eq!(policies[0].1.len(), 2);
+    assert_eq!(policies[1].1.len(), 2);
+}
+
+#[test]
+fn mihomo_proxy_server_policy_never_silently_skips_system_upstream() {
+    let yaml = base_config(
+        r#"
+  enable: true
+  nameserver: [1.1.1.1]
+  proxy-server-nameserver: [8.8.8.8]
+  proxy-server-nameserver-policy:
+    "proxy.example": ["system", "9.9.9.9"]
+"#,
+    );
+    let error = parse_error(yaml).to_string();
+    assert!(
+        error.contains("proxy-server-nameserver-policy") && error.contains("system"),
+        "system upstream is not implemented and must not be silently dropped: {error}"
+    );
+}
+
+#[test]
+fn mihomo_proxy_server_policy_rejects_explicit_outbound_modifier_until_routable() {
+    // The dedicated node bootstrap client registry currently contains no
+    // user proxy handlers, so an accepted #proxy= reference could not honor
+    // Mihomo's explicit outbound selection semantics.
+    let yaml = base_config(
+        r#"
+  enable: true
+  nameserver: [1.1.1.1]
+  proxy-server-nameserver: [8.8.8.8]
+  proxy-server-nameserver-policy:
+    "proxy.example": "tls://9.9.9.9:853#proxy=PROXY"
+"#,
+    );
+    let error = parse_error(yaml).to_string();
+    assert!(
+        error.contains("proxy-server-nameserver-policy") && error.contains("#proxy"),
+        "unimplemented explicit DNS dialer must not be silently accepted: {error}"
+    );
+}
+
+#[test]
+fn mihomo_direct_nameserver_follow_policy_parses_explicit_values() {
+    let body = r#"
+  enable: true
+  nameserver: [1.1.1.1]
+  default-nameserver: [223.5.5.5]
+  direct-nameserver: [192.0.2.53]
+  nameserver-policy:
+    "protected.example": 9.9.9.9
+"#;
+    let without_flag = parse_dns(&base_config(body));
+    assert!(!without_flag.direct_nameserver_follow_policy);
+    assert_eq!(without_flag.nameserver_policy.len(), 1);
+    assert_eq!(
+        without_flag.direct_nameserver.as_ref().unwrap()[0]
+            .host
+            .to_string(),
+        "192.0.2.53"
+    );
+
+    for (value, expected) in [("true", true), ("false", false)] {
+        let yaml = base_config(&format!(
+            "{body}  direct-nameserver-follow-policy: {value}\n"
+        ));
+        let parsed = parse_dns(&yaml);
+        assert_eq!(parsed.direct_nameserver_follow_policy, expected);
+        assert_eq!(parsed.nameserver_policy.len(), 1);
+    }
+}
+
+#[test]
+fn mihomo_respect_rules_requires_dedicated_proxy_bootstrap() {
+    let bad = base_config(
+        "  enable: true\n  nameserver: ['udp://1.1.1.1#proxy=PROXY']\n  respect-rules: true\n",
+    );
+    let error = parse_error(bad).to_string();
+    assert!(
+        error.contains("dns.respect-rules")
+            && error.contains("proxy-server-nameserver"),
+        "{error}"
+    );
+
+    let good = base_config(
+        "  enable: true\n  nameserver: ['udp://1.1.1.1#proxy=PROXY']\n  respect-rules: true\n  proxy-server-nameserver: [9.9.9.9]\n",
+    );
+    let dns = parse_dns(&good);
+    assert!(dns.respect_rules);
+    assert_eq!(dns.nameserver[0].proxy.as_deref(), Some("PROXY"));
+    assert_eq!(dns.proxy_server_nameserver.as_ref().unwrap().len(), 1);
+}
+
+#[test]
+fn dns_listener_privacy_typos_fail_before_any_listener_is_started() {
+    for (detail, body) in [
+        ("listen.tpc", "  listen:\n    tpc: 127.0.0.1:5353\n"),
+        (
+            "listen.doh.ca-kye",
+            "  listen:\n    doh:\n      addr: 127.0.0.1:5353\n      ca-kye: secret.example\n",
+        ),
+    ] {
+        let yaml =
+            base_config(&format!("  enable: true\n  nameserver: [1.1.1.1]\n{body}"));
+        let error = parse_error(yaml).to_string();
+        assert!(
+            error.contains(&format!("dns.{detail}")) && error.contains("unknown"),
+            "invalid listener {detail} must abort startup: {error}"
+        );
+        assert!(!error.contains("secret.example"), "{error}");
+    }
+}
+
+#[test]
+fn tun_fake_ip_privacy_field_typos_fail_before_runtime() {
+    for (section, field, value) in [
+        ("dns", "nameserver-polcy", "secret.example"),
+        ("dns", "fake-ip-filtre-mode", "whitelist"),
+        ("tun", "dns-hijak", "true"),
+        ("tun", "strict-rout", "true"),
+    ] {
+        let dns_extension = if section == "dns" {
+            format!("  {field}: {value}\n")
+        } else {
+            String::new()
+        };
+        let tun_extension = if section == "tun" {
+            format!("  {field}: {value}\n")
+        } else {
+            String::new()
+        };
+        let yaml = format!(
+            "dns:\n  enable: true\n  enhanced-mode: fake-ip\n  nameserver: [1.1.1.1]\n{dns_extension}tun:\n  enable: false\n{tun_extension}"
+        );
+        let error = parse_error(yaml).to_string();
+        assert!(
+            error.contains(&format!("{section}.{field}"))
+                && error.contains("unknown"),
+            "privacy typo must stop runtime before DNS starts: {error}"
+        );
+        assert!(
+            !error.contains("secret.example"),
+            "DNS policy value must not appear in diagnostic"
+        );
+    }
+}
+
+#[test]
+fn mihomo_nameserver_policy_rejects_unsafe_whitespace_and_wildcards() {
+    for selector in [
+        " example.com",
+        "example.com ",
+        "one.example, two.example",
+        "example.com bad.test",
+        "prefix*.example.com",
+        "example.+.com",
+    ] {
+        let yaml = base_config(&format!(
+            "  enable: true\n  nameserver: [1.1.1.1]\n  nameserver-policy:\n    '{selector}': 9.9.9.9\n"
+        ));
+        let error = parse_error(yaml).to_string();
+        assert!(
+            error.contains("nameserver-policy"),
+            "selector {selector:?} was not explicitly rejected: {error}"
+        );
+    }
+}
+
+#[test]
+fn mihomo_nameserver_policy_multiple_domains_split_without_silent_literal_match() {
+    let yaml = base_config(
+        r#"
+  enable: true
+  nameserver: [1.1.1.1]
+  nameserver-policy:
+    "one.example,two.example": 9.9.9.9
+    "*.other.example": 149.112.112.112
+"#,
+    );
+    let dns = parse_dns(&yaml);
+    assert_eq!(dns.nameserver_policy.len(), 3);
+    assert!(dns.nameserver_policy.contains_key("one.example"));
+    assert!(dns.nameserver_policy.contains_key("two.example"));
+    assert!(dns.nameserver_policy.contains_key("*.other.example"));
+    assert!(
+        !dns.nameserver_policy
+            .contains_key("one.example,two.example")
+    );
+}
+
+#[test]
+fn mihomo_nameserver_policy_rejects_unsupported_geosite_and_ruleset_selectors() {
+    for domain in [
+        "geosite:gfw",
+        "GEOSITE:private",
+        "rule-set:protected",
+        "example.com,rule-set:protected",
+    ] {
+        let yaml = base_config(&format!(
+            "  enable: true\n  nameserver: [1.1.1.1]\n  nameserver-policy:\n    '{domain}': 9.9.9.9\n"
+        ));
+        let error = parse_error(yaml).to_string();
+        assert!(
+            error.contains("nameserver-policy")
+                && error.contains("unsupported")
+                && !error.contains(domain),
+            "unsupported Mihomo policy selectors must be rejected without exposing their domain: {error}",
+        );
+    }
+}
+
+#[test]
+fn mihomo_nameserver_policy_rejects_case_insensitive_duplicate_selectors() {
+    let yaml = base_config(
+        r#"
+  enable: true
+  nameserver: [1.1.1.1]
+  nameserver-policy:
+    "Primary.Example,secondary.example": 9.9.9.9
+    "primary.example": 149.112.112.112
+"#,
+    );
+    let error = parse_error(yaml).to_string();
+    assert!(
+        error.contains("nameserver-policy") && error.contains("repeats domain"),
+        "ambiguous overlapping policy keys must not have HashMap-dependent precedence: {error}"
+    );
+}
+
+#[test]
+fn mihomo_fake_ip_ttl_defaults_to_one_and_clamps_nonpositive_values() {
+    let base = r#"
+  enable: true
+  enhanced-mode: fake-ip
+  nameserver: [1.1.1.1]
+  default-nameserver: [223.5.5.5]
+"#;
+    assert_eq!(parse_dns(&base_config(base)).fake_ip_ttl, 1);
+    for (raw, expected) in [("0", 1), ("-17", 1), ("45", 45)] {
+        let yaml = base_config(&format!("{base}  fake-ip-ttl: {raw}\n"));
+        assert_eq!(parse_dns(&yaml).fake_ip_ttl, expected, "{raw}");
+    }
 }
 
 #[test]

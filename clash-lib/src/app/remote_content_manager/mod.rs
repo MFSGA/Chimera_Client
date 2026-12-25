@@ -111,6 +111,26 @@ impl ProxyManager {
         }
     }
 
+    /// A candidate DNS policy must not start probes over an IP literal or
+    /// DIRECT outbound merely because no hostname lookup is necessary.
+    pub(crate) fn permits_background_egress(&self) -> bool {
+        self.dns_resolver.permits_background_egress()
+    }
+
+    pub(crate) async fn replace_provider_dns_domains(
+        &self,
+        provider: &str,
+        proxies: &[AnyOutboundHandler],
+    ) -> anyhow::Result<()> {
+        let domains = proxies
+            .iter()
+            .filter_map(|proxy| proxy.server_name().map(str::to_owned))
+            .collect();
+        self.dns_resolver
+            .replace_proxy_provider_dns_domains(provider, domains)
+            .await
+    }
+
     pub async fn alive(&self, name: &str) -> bool {
         self.proxy_state
             .read()
