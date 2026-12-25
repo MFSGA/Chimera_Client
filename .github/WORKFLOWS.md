@@ -23,6 +23,12 @@
 
 仓库没有通用 AI 自动合并入口；Dependabot 专用 workflow 的凭据与权限不能授给未审查的 AI 任务。
 
+### 日常检查和全量构建
+
+普通 PR 在 Linux、Windows 和 Intel Mac 做质量检查，按 `ci/compile-targets.json` 中未标记 `extended` 的 6 个目标执行 Clippy 和测试，跳过发行打包及二进制上传。将仓库 Actions 变量 `CI_FULL_MATRIX` 设为 `true` 后，新 PR 运行会恢复原来的 12 个目标、原生 ARM Mac 质量检查及打包。Windows ARM64 仍按 `no-test` 跳过目标测试。
+
+`master` 推送也使用 Intel Mac 做日常质量检查，手动构建、版本标签和正式候选使用 ARM Mac。以上构建均保留 12 个目标，包括两种原生 Mac 包。ARM Mac 排队仍可能影响完整构建。
+
 ### 手动发布正式版
 
 入口为 **Actions → Release → Run workflow**，工作流分支选 `master`。只从经过审查的默认分支加载发布逻辑。候选代码在独立的构建和测试作业中运行，发布作业不执行候选二进制。手动运行记录的 `head_sha` 属于工作流分支，候选的实际 SHA 见 Prepare 摘要、各作业的固定 checkout、归档名和两份 macOS 的 BUILD-INFO。

@@ -57,13 +57,17 @@ jobs:
         env:
           # Historical tags may predate ci/compile-targets.json.
           RELEASE_MATRIX: ${{ inputs.compile_targets }}
+          REDUCED_PR: ${{ github.event_name == 'pull_request' && vars.CI_FULL_MATRIX != 'true' }}
         run: |
           set -euo pipefail
           if [[ -n "$RELEASE_MATRIX" ]]; then
             echo "matrix=$RELEASE_MATRIX" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          matrix=$(jq -ce 'map(del(.extended))' ci/compile-targets.json)
+          matrix=$(jq -ce --argjson reduced "$REDUCED_PR" '
+            map(select(($reduced and .extended) | not) | del(.extended))
+            | if length == 0 then error("empty compile matrix") else . end
+          ' ci/compile-targets.json)
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
       - uses: ./.github/actions/setup-dashboard
         with:
@@ -84,7 +88,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-15]
+        # Keep native ARM64 checks for release candidates, tags and manual builds.
+        os:
+          - ubuntu-latest
+          - windows-latest
+          - ${{ (inputs.candidate_sha || github.event_name == 'workflow_dispatch' || github.ref_type == 'tag' || vars.CI_FULL_MATRIX == 'true') && 'macos-15' || 'macos-15-intel' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -148,6 +156,8 @@ jobs:
   compile:
     name: ${{ matrix.release-name || matrix.target || 'Unknown' }}
     needs: [dashboard, quality]
+    env:
+      BUILD_BINARIES: ${{ github.event_name != 'pull_request' || vars.CI_FULL_MATRIX == 'true' }}
     runs-on: ${{ matrix.os || 'ubuntu-latest' }}
     strategy:
       fail-fast: false
@@ -251,6 +261,7 @@ jobs:
           RUSTFLAGS: ${{ matrix.rustflags || '--cfg tokio_unstable' }}
 
       - name: Cargo build
+        if: env.BUILD_BINARIES == 'true'
         uses: clechasseur/rs-cargo@2a8aa939121c79dd2b4305ed6bf83bc400ce1036 # v4
         with:
           tool: ${{ matrix.tool }}
@@ -262,7 +273,7 @@ jobs:
 
       - name: Package macOS release archive
         id: package_macos
-        if: ${{ contains(matrix.target, 'apple-darwin') }}
+        if: ${{ env.BUILD_BINARIES == 'true' && contains(matrix.target, 'apple-darwin') }}
         run: |
           set -euo pipefail
           version="$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json, sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "clash-rs"))')"
@@ -285,7 +296,7 @@ jobs:
 
       - name: Rename binary
         id: rename_binary
-        if: ${{ !contains(matrix.target, 'apple-darwin') }}
+        if: ${{ env.BUILD_BINARIES == 'true' && !contains(matrix.target, 'apple-darwin') }}
         run: |
           binary="${PACKAGE}-${{ matrix.release-name || matrix.target }}${{ matrix.postfix }}"
           mv "target/${{ matrix.target }}/release/clash-rs${{ matrix.postfix }}" "${binary}"
@@ -293,7 +304,7 @@ jobs:
 
       - name: Upload binaries
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        if: ${{ !matrix.no-release }}
+        if: ${{ env.BUILD_BINARIES == 'true' && !matrix.no-release }}
         with:
           name: binary-${{ inputs.candidate_sha && format('{0}-', inputs.candidate_sha) || '' }}${{ matrix.release-name || matrix.target }}
           path: ${{ steps.package_macos.outputs.archive || steps.rename_binary.outputs.binary }}
