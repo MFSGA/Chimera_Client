@@ -1,4 +1,6 @@
 import { useState } from 'react';
+import { useApiSettingsRevision } from '@/hooks/useApiSettingsRevision';
+import { ResolverHealth } from './ResolverHealth';
 import { queryDNS } from '@/lib/api/dns';
 import { Search } from 'lucide-react';
 import type { DNSQueryResult } from '@/lib/api/types/dns';
@@ -18,6 +20,11 @@ function getTypeBadgeStyle(typeNum: number): { background: string; color: string
 }
 
 export function DNS() {
+  const revision = useApiSettingsRevision();
+  return <DnsPage key={revision} />;
+}
+
+function DnsPage() {
   const [hostname, setHostname] = useState('');
   const [type, setType] = useState('A');
   const [result, setResult] = useState<DNSQueryResult | null>(null);
@@ -90,6 +97,8 @@ export function DNS() {
           {loading ? 'Querying…' : 'Query'}
         </button>
       </div>
+
+      <ResolverHealth />
 
       {/* Error */}
       {error && (
