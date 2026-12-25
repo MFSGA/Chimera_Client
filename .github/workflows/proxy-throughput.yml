@@ -62,7 +62,7 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: throughput-${{ runner.os }}
+          key: throughput-release-${{ runner.os }}
 
       - name: Install system dependencies
         run: |
@@ -72,18 +72,10 @@ jobs:
       - name: Set up Dashboard
         uses: ./.github/actions/setup-dashboard
 
-      # Build the binary that the tests will spawn as a subprocess.
-      # clash-bin's `standard` feature (enabled by default) governs which
-      # protocol features are compiled into the binary.  Add new protocol
-      # features to `standard` in clash-bin/Cargo.toml when they are needed
-      # for e2e tests.
-      #
-      # The test step below uses `--all-features` to build clash-lib's test
-      # binary.  Our clash-lib does NOT define a `telemetry` feature (see
-      # the ref repo for the upstream version that has one), so there is no
-      # risk of deadlock from OpenTelemetry/console_subscriber threads here.
+      # The test harness spawns the sibling CLI from the same Cargo profile.
+      # Keep default CLI features and enable all features on the harness only.
       - name: Build clash-rs binary (release)
-        run: cargo build --locked --bin clash-rs
+        run: cargo build --release --locked --bin clash-rs
 
       - name: Print environment info
         run: |
@@ -103,6 +95,10 @@ jobs:
       # Pull docker images in advance so test startup is faster
       - name: Pull docker images
         run: |
+          docker pull teddysun/shadowsocks-rust:alpine-1.22.0
+          docker pull gists/simple-obfs:latest
+          docker pull ghcr.io/ihciah/shadow-tls:latest
+          docker pull ghcr.io/sagernet/sing-box:v1.13.8
           docker pull v2fly/v2fly-core:v4.45.2
           docker pull teddysun/xray:26.3.27
           docker pull alpine:3.20
@@ -116,7 +112,7 @@ jobs:
         run: |
           set -o pipefail
           RUSTFLAGS="--cfg tokio_unstable --cfg docker_test --cfg throughput_test" \
-          cargo test -p clash-lib --locked --all-features \
+          cargo test -p clash-lib --lib --release --locked --all-features \
             proxy::vless::tests:: \
             -- --test-threads=1 --nocapture 2>&1 | tee vless-e2e-test.log
 
@@ -139,7 +135,7 @@ jobs:
           set -o pipefail
           echo "Results will be written to: ${THROUGHPUT_RESULTS_FILE}"
           RUSTFLAGS="--cfg tokio_unstable --cfg docker_test --cfg throughput_test" \
-          cargo test -p clash-lib --locked --all-features \
+          cargo test -p clash-lib --lib --release --locked --all-features \
             e2e_throughput \
             -- --test-threads=4 --nocapture 2>&1 | tee throughput-test.log
 
@@ -150,18 +146,20 @@ jobs:
         run: |
           set -o pipefail
           RUSTFLAGS="--cfg tokio_unstable --cfg docker_test --cfg throughput_test" \
-          cargo test -p clash-lib --locked --all-features \
+          cargo test -p clash-lib --lib --release --locked --all-features \
             proxy::hysteria2::e2e::e2e_network_reset_reauthenticates_hysteria2 \
             -- --exact --nocapture 2>&1 | tee network-reset-test.log
 
-      - name: Require executed release tests and nonempty throughput measurements
-        if: inputs.candidate_sha != ''
+      - name: Require executed tests and nonempty throughput measurements
         run: |
           set -euo pipefail
           for log in vless-e2e-test.log throughput-test.log network-reset-test.log; do
             grep -Eq 'test result: ok[.] [1-9][0-9]* passed' "$log"
           done
-          jq -se 'length > 0 and all(.[]; (.runs > 0 and .total_bytes > 0))' "$THROUGHPUT_RESULTS_FILE"
+          jq -se 'length > 0 and all(.[];
+            (.runs | type == "number" and . > 0) and
+            (.total_bytes | type == "number" and . > 0)
+          )' "$THROUGHPUT_RESULTS_FILE"
 
       - name: Format results as Markdown
         if: always()
