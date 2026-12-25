@@ -265,3 +265,46 @@ rules:
         "API listener should be closed after runtime shutdown"
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+#[serial_test::serial]
+async fn connections_stream_is_retired_when_controller_reloads_at_same_address() {
+    let (_clash, api_port) = start_client();
+    let (mut socket, _) = connect_async(format!(
+        "ws://127.0.0.1:{api_port}/ws/connections?token=clash-rs&interval=100"
+    ))
+    .await
+    .unwrap();
+    let first = tokio::time::timeout(Duration::from_secs(3), socket.next())
+        .await
+        .unwrap();
+    assert!(matches!(first, Some(Ok(Message::Text(_)))));
+
+    let url = format!("http://127.0.0.1:{api_port}/configs");
+    let payload = format!(
+        "external-controller: 127.0.0.1:{api_port}\nsecret: replacement\nmmdb: null\nrules: [\"MATCH,DIRECT\"]\n"
+    );
+    let request = hyper::Request::put(&url)
+        .header(http::header::AUTHORIZATION, "Bearer clash-rs")
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .body(http_body_util::Full::new(bytes::Bytes::from(
+            serde_json::json!({"payload": payload}).to_string(),
+        )))
+        .unwrap();
+    let response = common::send_http_request(url.parse().unwrap(), request)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), http::StatusCode::NO_CONTENT);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(Ok(frame)) = socket.next().await {
+            if matches!(frame, Message::Close(_)) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("old controller kept streaming obsolete connections");
+    let current =
+        first_json_message(api_port, "/ws/connections?token=replacement").await;
+    assert!(current["connections"].is_array());
+}

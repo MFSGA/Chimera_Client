@@ -457,7 +457,10 @@ impl Runner for ApiRunner {
                 .route("/logs", get(handlers::logs::handle))
                 .route("/memory", get(handlers::memory::handle))
                 .route("/restart", post(handlers::restart::handle))
-                .nest("/ws", websocket::routes(app_state.clone()))
+                .nest(
+                    "/ws",
+                    websocket::routes(app_state.clone(), cancellation_token.clone()),
+                )
                 .nest(
                     "/connections",
                     handlers::connection::routes(statistics_manager.clone()),

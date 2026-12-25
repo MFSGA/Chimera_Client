@@ -9,7 +9,7 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream, UdpSocket},
-    sync::mpsc,
+    sync::{mpsc, oneshot},
 };
 
 mod common;
@@ -361,15 +361,18 @@ async fn ref_compat_connections_report_proxy_chain_names() {
         .await
         .expect("failed to bind local HTTP target");
     let target_addr = target.local_addr().unwrap();
+    let (received, wait_received) = oneshot::channel();
+    let (release, wait_release) = oneshot::channel();
     let target_task = tokio::spawn(async move {
         let (mut stream, _) = target.accept().await.unwrap();
         let mut request = [0u8; 1024];
-        let _ = stream.read(&mut request).await.unwrap();
+        assert!(stream.read(&mut request).await.unwrap() > 0);
         stream
             .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n")
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        received.send(()).unwrap();
+        wait_release.await.unwrap();
         stream.write_all(b"ok").await.unwrap();
         stream.shutdown().await.unwrap();
     });
@@ -396,6 +399,10 @@ async fn ref_compat_connections_report_proxy_chain_names() {
         assert!(response.ends_with(b"ok"));
     });
 
+    tokio::time::timeout(Duration::from_secs(5), wait_received)
+        .await
+        .expect("target never received the request")
+        .unwrap();
     let connection = first_connection(api_port).await;
     assert_eq!(
         connection["chains"],
@@ -404,6 +411,17 @@ async fn ref_compat_connections_report_proxy_chain_names() {
     assert!(connection["metadata"]["sourcePort"].is_u64());
     assert!(connection["metadata"]["destinationPort"].is_u64());
 
+    // The dashboard starts with a selected connection, without fetching
+    // the recent decision list or guessing by destination.
+    let id = connection["id"].as_str().expect("missing connection ID");
+    let decision =
+        get_api_json(api_port, &format!("/runtime/network/path-decision/{id}"))
+            .await;
+    assert_eq!(decision["flowId"], id);
+    assert_eq!(decision["outcome"], "connected");
+    assert_eq!(decision["route"]["rule"], "Match");
+    assert_eq!(decision["route"]["outbound"], "selector");
+    release.send(()).unwrap();
     request_task.await.expect("proxy request task failed");
     target_task.await.expect("HTTP target task failed");
 }

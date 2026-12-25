@@ -12,7 +12,10 @@ interface MessageState<T> {
   message: T | null;
 }
 
-export function useWebSocket<T = unknown>(url: string | null): UseWebSocketReturn<T> {
+export function useWebSocket<T = unknown>(
+  url: string | null,
+  { clearOnDisconnect = false } = {},
+): UseWebSocketReturn<T> {
   const [messageState, setMessageState] = useState<MessageState<T>>({
     url: null,
     message: null,
@@ -69,6 +72,7 @@ export function useWebSocket<T = unknown>(url: string | null): UseWebSocketRetur
       currentSocket.onclose = () => {
         if (!active || socket !== currentSocket) return;
         socket = null;
+        if (clearOnDisconnect) setMessageState({ url, message: null });
         setReadyState('CLOSED');
         scheduleReconnect();
       };
@@ -85,7 +89,7 @@ export function useWebSocket<T = unknown>(url: string | null): UseWebSocketRetur
       socket = null;
       previousSocket?.close();
     };
-  }, [url]);
+  }, [url, clearOnDisconnect]);
 
   return {
     lastMessage: messageState.url === url ? messageState.message : null,

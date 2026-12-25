@@ -11,6 +11,7 @@ use axum::{
     routing::get,
 };
 use serde_json::json;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 use crate::app::api::{
@@ -21,9 +22,15 @@ use crate::app::api::{
     },
 };
 
-pub fn routes(state: Arc<AppState>) -> Router<Arc<AppState>> {
+pub fn routes(
+    state: Arc<AppState>,
+    shutdown: CancellationToken,
+) -> Router<Arc<AppState>> {
     Router::new()
-        .route("/connections", get(connections))
+        .route(
+            "/connections",
+            get(connections).layer(axum::Extension(shutdown)),
+        )
         .route("/traffic", get(traffic))
         .route("/memory", get(memory))
         .route("/logs", get(log))
@@ -33,6 +40,7 @@ pub fn routes(state: Arc<AppState>) -> Router<Arc<AppState>> {
 
 pub async fn connections(
     ws: WebSocketUpgrade,
+    axum::Extension(shutdown): axum::Extension<CancellationToken>,
     State(state): State<Arc<AppState>>,
     query: Query<GetConnectionsQuery>,
 ) -> impl IntoResponse {
@@ -66,7 +74,11 @@ pub async fn connections(
     };
 
     ws.on_failed_upgrade(|err| warn!("ws upgrade error: {}", err))
-        .on_upgrade(async move |socket| callback(socket).await)
+        .on_upgrade(async move |socket| {
+            // Upgraded sockets outlive the HTTP listener on reload. Retire
+            // this stream with its controller and statistics manager.
+            shutdown.run_until_cancelled(callback(socket)).await;
+        })
 }
 
 pub async fn traffic(

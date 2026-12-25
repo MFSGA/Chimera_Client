@@ -16,6 +16,7 @@ and the Dashboard TypeScript build.
 | Proxy and provider delay | `/proxies/{name}/delay`, `/providers/proxies/{provider}/{proxy}/healthcheck` | `{ delay, overall }` | `api_delay_tests`, `api_provider_tests` |
 | Proxy and rule providers | `/providers/proxies`, `/providers/rules` and their detail routes | `ProxyProvider`, `RuleProvider` | `api_smoke_tests`, `api_provider_tests` |
 | Rules and connections | `GET /rules`, `GET /connections` | `Rule[]`, `ConnectionsData`, `Connection` | `api_smoke_tests`, `connection_chain_tests` |
+| Explain route for a selected connection | `GET /runtime/network/path-decision/{flow_id}` | `NetworkPathDecisionRecord` | `connection_chain_tests`, `api_smoke_tests` |
 | DNS lookup | `GET /dns/query` | `DNSQueryResult` | DNS handler tests |
 | Live traffic, connections, logs, and flows | `/ws/traffic`, `/ws/connections`, `/ws/logs`, `/ws/flows` | `TrafficData`, `ConnectionsData`, `LogEntry`, `FlowRecord` | WebSocket contract tests, log WebSocket integration test, logging and flow handler tests |
 
@@ -38,6 +39,21 @@ When changing a Controller response or Dashboard API method, update the
 matching TypeScript model and add or adjust the focused contract assertion in
 the same change. Preserve the existing route and field names unless a separate
 compatibility change is intended.
+
+## Explain route in Connections
+
+Expand a connection to request its recorded decision once. The ID comes from
+the live connection list. The response must contain the same `flowId`.
+The logical outbound can be a selector even if the final hop is DIRECT.
+The interface is optional. A connected socket alone cannot establish that
+the application received a response.
+
+Switching rows or changing controller settings discards the previous result.
+Reload retires the old connections WebSocket. The Dashboard waits for the
+new stream's first frame before allowing another selection at the same URL.
+A missing or expired decision leaves the connection visible without an
+explanation. The UI omits raw errors and makes no fallback request for the
+full history. The request times out after two seconds.
 
 ## TUN status in GET /configs
 
