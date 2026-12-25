@@ -12,6 +12,7 @@ pub(crate) use xhttp::quinn_datagram::ConnectorUdpSocket;
 
 use crate::{app::flow::NetworkPathId, proxy::utils::NetworkPoolContext};
 
+#[cfg(feature = "shadowsocks")]
 pub mod shadow_tls;
 pub mod simple_obfs;
 pub mod sip003;
@@ -35,6 +36,7 @@ pub use xhttp::{
 };
 
 #[allow(unused_imports)]
+#[cfg(feature = "shadowsocks")]
 pub use shadow_tls::Shadowtls;
 #[allow(unused_imports)]
 pub use simple_obfs::{

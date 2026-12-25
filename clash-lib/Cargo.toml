@@ -76,6 +76,9 @@ time = { version = "=0.3", features = ["macros", "local-offset"] }
 
 rustls = { version = "0.23", default-features = false }
 rustls-pemfile = "2"
+# ShadowTLS v3 needs a ClientHello session ID callback. Keep the fork local
+# to this plugin so other TLS consumers still use the crates.io implementation.
+rustls-shadow-tls = { package = "rustls", git = "https://github.com/oxi-proxy/rustls.git", rev = "194ced9447541db91eccf7d87eb50825f1648196", default-features = false, features = ["std", "logging", "tls12"], optional = true }
 rcgen = { version = "0.14", optional = true }
 
 uuid = { version = "1", features = [
@@ -177,6 +180,7 @@ aws-lc-rs = [
     "tls",
     "dep:aws-lc-rs",
     "rustls/aws-lc-rs",
+    "rustls-shadow-tls?/aws-lc-rs",
     "quinn-proto?/rustls-aws-lc-rs",
     "hickory-net/https-aws-lc-rs",
     "chimera-dns/aws-lc-rs",
@@ -189,6 +193,7 @@ aws-lc-rs = [
 ring = [
     "tls",
     "rustls/ring",
+    "rustls-shadow-tls?/ring",
     "quinn-proto?/ring",
     "hickory-net/https-ring",
     "chimera-dns/ring",
@@ -198,7 +203,7 @@ ring = [
 ws = ["tokio-tungstenite"]
 
 anytls = ["tls", "dep:rcgen"]
-shadowsocks = ["dep:shadowsocks", "dep:blake3"]
+shadowsocks = ["dep:shadowsocks", "dep:blake3", "dep:rustls-shadow-tls"]
 wireguard = ["dep:async-recursion", "dep:boringtun", "dep:smoltcp"]
 trojan = ["tls"]
 hysteria = [

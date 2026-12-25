@@ -377,6 +377,12 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for VerifiedStream<S> {
         buf: &[u8],
     ) -> std::task::Poll<Result<usize, std::io::Error>> {
         let this = self.get_mut();
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        // Each TLS record must fit the payload plus the V3 authentication tag.
+        const MAX_PAYLOAD: usize = (1 << 14) - HMAC_SIZE;
+        let buf = &buf[..buf.len().min(MAX_PAYLOAD)];
         loop {
             match this.write_state {
                 WriteState::BuildingData => {
@@ -458,7 +464,7 @@ fn verify_appdata(
     hmac: &mut Hmac,
     sep: bool,
 ) -> bool {
-    if header[1] != TLS_MAJOR || header[2] != TLS_MINOR.0 {
+    if data.len() < HMAC_SIZE || header[1] != TLS_MAJOR || header[2] != TLS_MINOR.0 {
         return false;
     }
     hmac.update(&data[HMAC_SIZE..]);
