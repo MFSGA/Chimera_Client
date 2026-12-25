@@ -3,14 +3,16 @@ use std::collections::HashMap;
 #[cfg(feature = "ws")]
 use crate::proxy::transport::V2rayWsClient;
 #[cfg(feature = "tls")]
-use crate::proxy::transport::{Shadowtls, SimpleOBFSMode};
+use crate::proxy::transport::{Shadowtls, SimpleObfsTLS};
 use crate::{
     Error,
     config::internal::proxy::OutboundShadowsocks,
     proxy::{
         HandlerCommonOptions,
         shadowsocks::outbound::{Handler, HandlerOptions},
-        transport::{SimpleOBFSOption, SimpleObfsHttp, SimpleObfsTLS, Sip003Plugin},
+        transport::{
+            SimpleOBFSMode, SimpleOBFSOption, SimpleObfsHttp, Sip003Plugin,
+        },
     },
 };
 
@@ -259,7 +261,7 @@ mod tests {
 
     use serde_yaml::Value;
 
-    use super::{SimpleOBFSMode, SimpleOBFSOption, SimpleObfsHttp, SimpleObfsTLS};
+    use super::{SimpleOBFSMode, SimpleOBFSOption, SimpleObfsHttp};
     use crate::{
         config::internal::proxy::{CommonConfigOptions, OutboundShadowsocks},
         proxy::shadowsocks::outbound::Handler,
@@ -295,6 +297,22 @@ mod tests {
         assert!(format!("{h:?}").contains("ss1"));
     }
 
+    #[cfg(not(feature = "tls"))]
+    #[test]
+    fn shadow_tls_requires_tls() {
+        let ss = make_ss(Some("shadow-tls"), None);
+        let err = Handler::try_from(&ss).unwrap_err();
+        assert!(err.to_string().contains("requires the 'tls' feature"));
+    }
+
+    #[cfg(not(feature = "ws"))]
+    #[test]
+    fn v2ray_plugin_requires_ws() {
+        let ss = make_ss(Some("v2ray-plugin"), None);
+        let err = Handler::try_from(&ss).unwrap_err();
+        assert!(err.to_string().contains("requires the 'ws' feature"));
+    }
+
     #[test]
     fn unknown_plugin_returns_invalid_config_error() {
         let ss = make_ss(Some("not-a-real-plugin"), None);
@@ -328,7 +346,17 @@ mod tests {
         assert_eq!(parsed.host, "cdn.example.com");
         assert!(matches!(parsed.mode, SimpleOBFSMode::Tls));
 
-        let _client = SimpleObfsTLS::new(parsed.host);
+        let result = super::build_simple_obfs_plugin(parsed, 8388);
+        #[cfg(feature = "tls")]
+        assert!(result.unwrap().is_some());
+        #[cfg(not(feature = "tls"))]
+        assert!(
+            result
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("requires the 'tls' feature")
+        );
     }
 
     #[test]

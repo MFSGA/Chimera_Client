@@ -14,10 +14,7 @@ use tokio::{
 
 mod common;
 
-use common::{
-    ClashInstance, Socks5UdpSession, send_http_request,
-    wait_for_initial_network_recovery,
-};
+use common::{ClashInstance, send_http_request, wait_for_initial_network_recovery};
 
 fn available_port() -> u16 {
     StdTcpListener::bind("127.0.0.1:0")
@@ -147,6 +144,7 @@ async fn wait_for_initial_network_observation(api_port: u16) {
     .expect("runtime did not complete its initial network observation");
 }
 
+#[cfg(feature = "tun")]
 async fn wait_for_rule_interface_failure(
     api_port: u16,
     destination: &str,
@@ -689,7 +687,7 @@ rules:
         tcp_decision
     );
 
-    let udp_client = Socks5UdpSession::connect(socks_port).await;
+    let udp_client = common::Socks5UdpSession::connect(socks_port).await;
     udp_client
         .send_ipv4(b"unavailable-egress", [127, 0, 0, 1], udp_target_port)
         .await;

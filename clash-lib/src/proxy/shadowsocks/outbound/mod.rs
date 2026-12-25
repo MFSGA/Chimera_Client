@@ -42,13 +42,6 @@ pub struct HandlerOptions {
     pub password: String,
     pub cipher: String,
     pub udp: bool,
-    #[cfg_attr(
-        not(any(feature = "ws", feature = "tls")),
-        expect(
-            dead_code,
-            reason = "plugin field is unused when no plugin transports are compiled in"
-        )
-    )]
     pub plugin: Option<Box<dyn Sip003Plugin>>,
 }
 
@@ -749,12 +742,12 @@ mod tests {
     // binary messages. The server captures the binary payload and the
     // test asserts the original bytes arrive intact.
 
-    use crate::proxy::transport::V2rayWsClient;
-    use futures::StreamExt;
-    use tokio_tungstenite::tungstenite::Message;
-
+    #[cfg(feature = "ws")]
     async fn spawn_ws_echo_server() -> (SocketAddr, tokio::task::JoinHandle<Vec<u8>>)
     {
+        use futures::StreamExt;
+        use tokio_tungstenite::tungstenite::Message;
+
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind ephemeral port");
@@ -792,6 +785,8 @@ mod tests {
     #[cfg(feature = "ws")]
     #[tokio::test]
     async fn v2ray_plugin_websocket_e2e() {
+        use crate::proxy::transport::V2rayWsClient;
+
         let (ws_addr, server) = spawn_ws_echo_server().await;
         let host = ws_addr.ip().to_string();
         let port = ws_addr.port();
@@ -858,10 +853,11 @@ mod tests {
     // is a TLS-layer error, not a construction or wiring error — that
     // proves the shadow-tls plugin is correctly positioned in the chain.
 
-    use crate::proxy::transport::Shadowtls;
-
+    #[cfg(any(feature = "aws-lc-rs", feature = "ring"))]
     #[tokio::test]
     async fn shadow_tls_plugin_attempts_tls_handshake_on_proxy_stream() {
+        use crate::proxy::transport::Shadowtls;
+
         // shadow-tls uses rustls, which requires a default CryptoProvider
         // to be installed. The project's `setup_default_crypto_provider`
         // does this for `start`/scaffolded runs; we call it here so the
