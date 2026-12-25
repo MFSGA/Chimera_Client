@@ -132,10 +132,8 @@ pub struct Handler {
     opts: HystOption,
     ep_config: EndpointConfig,
     client_config: ClientConfig,
-    conn: Mutex<Option<Arc<HysteriaConnection>>>,
+    pool: Mutex<RoutePool<PoolEntry>>,
     next_session_id: AtomicU32,
-    /// a send request guard to keep the connection alive
-    guard: Mutex<Option<SendRequest<OpenStreams, Bytes>>>,
     connector: tokio::sync::RwLock<Option<Arc<dyn RemoteConnector>>>,
     recovery_cancellation: tokio::sync::RwLock<tokio_util::sync::CancellationToken>,
     /// support udp is decided by server
@@ -273,8 +271,7 @@ impl Handler {
             ep_config,
             client_config,
             next_session_id: AtomicU32::new(0),
-            conn: Mutex::new(None),
-            guard: Mutex::new(None),
+            pool: Mutex::new(RoutePool(Vec::new())),
             connector: tokio::sync::RwLock::new(None),
             recovery_cancellation: tokio::sync::RwLock::new(
                 tokio_util::sync::CancellationToken::new(),
@@ -408,6 +405,16 @@ impl Handler {
         tokio::task::JoinHandle<()>,
         NetworkPoolContext,
     )> {
+        let local_route_pooling_connector =
+            if self.opts.obfs.is_none() && self.opts.ports.is_some() {
+                hop_connector.as_deref()
+            } else {
+                Some(connector)
+            };
+        let supports_generation_only_local_route_pooling =
+            local_route_pooling_connector.is_some_and(|connector| {
+                connector.supports_generation_only_local_route_pooling()
+            });
         let (udp_socket, mut pool_context): (
             Arc<dyn quinn::AsyncUdpSocket>,
             NetworkPoolContext,
@@ -439,29 +446,55 @@ impl Handler {
             let requested_context =
                 connector.connection_pool_context(sess.iface.as_ref()).await;
             let destination = SocksAddr::Ip(server_socket_addr);
-            let (datagram, pool_context) = connector
-                .connect_datagram_with_pool_context(
-                    resolver,
-                    None,
-                    destination,
-                    sess.iface.as_ref(),
-                    #[cfg(target_os = "linux")]
-                    sess.so_mark,
-                    requested_context,
+            // Salamander decodes one salt per datagram. Keep its existing
+            // adapter until it can also split native GRO receive batches.
+            let native_socket = if self.opts.obfs.is_none() {
+                connector
+                    .connect_quinn_udp_socket_with_pool_context(
+                        resolver.clone(),
+                        None,
+                        destination.clone(),
+                        sess.iface.as_ref(),
+                        #[cfg(target_os = "linux")]
+                        sess.so_mark,
+                        requested_context.clone(),
+                    )
+                    .await?
+            } else {
+                None
+            };
+            let (socket, pool_context): (
+                Arc<dyn quinn::AsyncUdpSocket>,
+                NetworkPoolContext,
+            ) = if let Some(native_socket) = native_socket {
+                native_socket
+            } else {
+                let (datagram, pool_context) = connector
+                    .connect_datagram_with_pool_context(
+                        resolver,
+                        None,
+                        destination,
+                        sess.iface.as_ref(),
+                        #[cfg(target_os = "linux")]
+                        sess.so_mark,
+                        requested_context,
+                    )
+                    .await?;
+                (
+                    ConnectorUdpSocket::new(datagram, server_socket_addr),
+                    pool_context,
                 )
-                .await?;
-            let socket = ConnectorUdpSocket::new(datagram, server_socket_addr);
-            let socket: Arc<dyn quinn::AsyncUdpSocket> =
-                if let Some(Obfs::Salamander(salamander_obfs)) =
-                    self.opts.obfs.as_ref()
-                {
-                    Arc::new(salamander::Salamander::with_inner(
-                        socket,
-                        salamander_obfs.key.to_vec(),
-                    ))
-                } else {
-                    socket
-                };
+            };
+            let socket = if let Some(Obfs::Salamander(salamander_obfs)) =
+                self.opts.obfs.as_ref()
+            {
+                Arc::new(salamander::Salamander::with_inner(
+                    socket,
+                    salamander_obfs.key.to_vec(),
+                ))
+            } else {
+                socket
+            };
             (socket, pool_context)
         };
         pool_context.network_generation = pool_context
@@ -469,6 +502,8 @@ impl Handler {
             .as_ref()
             .map(|path| path.network_generation)
             .or(pool_context.network_generation);
+        pool_context.direct_local_route_pooling_supported =
+            supports_generation_only_local_route_pooling;
         let mut ep = quinn::Endpoint::new_with_abstract_socket(
             self.ep_config.clone(),
             None,
@@ -621,7 +656,17 @@ impl Handler {
         resolver: ThreadSafeDNSResolver,
         connector: &dyn RemoteConnector,
     ) -> std::io::Result<Arc<HysteriaConnection>> {
-        let hop_connector = self.connector.read().await.clone();
+        // A Relay can supply a chain unrelated to the handler's registered
+        // connector. Every future hop must follow the caller's route.
+        let hop_connector = if self.opts.obfs.is_none() && self.opts.ports.is_some()
+        {
+            Some(connector.clone_for_port_hopping().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::Unsupported,
+                    "Hysteria2 port hopping requires an owned copy of the caller's connector")
+            })?)
+        } else {
+            None
+        };
         let cancellation = self.recovery_cancellation.read().await.clone();
         self.new_authed_connection_using_connector(
             sess,
@@ -644,7 +689,7 @@ impl Handler {
         // Acquire the per-handler pool lock *before* observing the network.
         // A waiting borrower must not authorize reuse using a snapshot taken
         // before another task finished (or retired) its QUIC connection.
-        let mut quinn_conn_lock = self.conn.lock().await;
+        let mut pool = self.pool.lock().await;
         let pool_connector = if self.opts.obfs.is_none() && self.opts.ports.is_some()
         {
             hop_connector.as_deref().unwrap_or(connector)
@@ -661,88 +706,172 @@ impl Handler {
             ));
         }
 
-        match (*quinn_conn_lock).as_ref().filter(|s| {
-            match s.conn.close_reason() {
-                // rust should have inspect method on Option and Result!
-                Some(reason) => {
-                    tracing::debug!("old connection closed: {:?}", reason);
-                    false
-                }
-                None => pool_context_is_current(&current_context, &s.pool_context),
-            }
-        }) {
-            Some(s) => {
-                ensure_hysteria_connection_current(
+        if let Some((route, entry)) = pool.take(pool_connector) {
+            if entry.connection.conn.close_reason().is_none()
+                && ensure_hysteria_connection_current(
                     &current_context,
-                    &s.pool_context,
+                    &entry.connection.pool_context,
                     &cancellation,
-                )?;
-                Ok(s.clone())
-            }
-            None => {
-                if let Some(stale) = quinn_conn_lock.take() {
-                    stale
-                        .conn
-                        .close(quinn::VarInt::from_u32(0), b"network path retired");
-                    stale.udp_sessions.lock().await.clear();
-                    self.guard.lock().await.take();
-                }
-                let connecting = async {
-                    self.new_authed_connection_inner(
-                        sess,
-                        resolver,
-                        connector,
-                        hop_connector.clone(),
-                        cancellation.clone(),
-                    )
-                    .await
-                    .map_err(|error| {
-                        io::Error::other(format!(
-                            "connect to {} failed: {error}",
-                            self.opts.addr
-                        ))
-                    })
-                };
-                let (session, guard, driver_task, pool_context) =
-                    cancel_on_network_change(cancellation.clone(), connecting)
-                        .await?;
-
-                // The QUIC dial (including authentication) can span a path
-                // change that is observed before the cancellation signal.
-                // Do not publish a stale connection into the reusable pool.
-                let latest_context = pool_connector
-                    .connection_pool_context(sess.iface.as_ref())
-                    .await;
-                if ensure_hysteria_connection_current(
-                    &latest_context,
-                    &pool_context,
-                    &cancellation,
+                    sess.iface.is_some(),
+                    pool_connector.supports_generation_only_local_route_pooling(),
                 )
-                .is_err()
-                {
-                    session.close(
-                        quinn::VarInt::from_u32(0),
-                        b"network path changed during QUIC dial",
-                    );
-                    driver_task.abort();
-                    return Err(io::Error::new(
-                        io::ErrorKind::Interrupted,
-                        "network path changed before Hysteria2 pool publication",
-                    ));
-                }
+                .is_ok()
+            {
+                let connection = entry.connection.clone();
+                pool.0.push((route, entry));
+                return Ok(connection);
+            }
+            entry.retire(b"network path retired").await;
+        }
+        let connecting = async {
+            self.new_authed_connection_inner(
+                sess,
+                resolver,
+                connector,
+                hop_connector.clone(),
+                cancellation.clone(),
+            )
+            .await
+            .map_err(|error| {
+                io::Error::other(format!(
+                    "connect to {} failed: {error}",
+                    self.opts.addr
+                ))
+            })
+        };
+        let (session, guard, driver_task, pool_context) =
+            cancel_on_network_change(cancellation.clone(), connecting).await?;
 
-                let session = Arc::new(session);
-                let hyst_conn = HysteriaConnection::new_with_task_loop(
-                    session,
-                    self.opts.udp_mtu,
-                    driver_task,
-                    pool_context,
-                );
-                *quinn_conn_lock = Some(hyst_conn.clone());
-                *self.guard.lock().await = Some(guard);
-                Ok(hyst_conn)
+        // The QUIC dial (including authentication) can span a path
+        // change that is observed before the cancellation signal.
+        // Do not publish a stale connection into the reusable pool.
+        let latest_context = pool_connector
+            .connection_pool_context(sess.iface.as_ref())
+            .await;
+        if ensure_hysteria_connection_current(
+            &latest_context,
+            &pool_context,
+            &cancellation,
+            sess.iface.is_some(),
+            pool_connector.supports_generation_only_local_route_pooling(),
+        )
+        .is_err()
+        {
+            session.close(
+                quinn::VarInt::from_u32(0),
+                b"network path changed during QUIC dial",
+            );
+            driver_task.abort();
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "network path changed before Hysteria2 pool publication",
+            ));
+        }
+
+        let connection = HysteriaConnection::new_with_task_loop(
+            Arc::new(session),
+            self.opts.udp_mtu,
+            driver_task,
+            pool_context,
+        );
+        let entry = PoolEntry {
+            connection: connection.clone(),
+            _guard: guard,
+        };
+        // Only a successful dial can displace an unrelated route.
+        if let Some(evicted) = pool.insert(pool_connector, entry) {
+            evicted.retire(b"route pool capacity").await;
+            // Cleanup yielded after the last eligibility check. A concurrent
+            // network reset must not hand a retired session to the caller.
+            let current = pool_connector
+                .connection_pool_context(sess.iface.as_ref())
+                .await;
+            if let Err(error) = ensure_hysteria_connection_current(
+                &current,
+                &connection.pool_context,
+                &cancellation,
+                sess.iface.is_some(),
+                pool_connector.supports_generation_only_local_route_pooling(),
+            ) {
+                if let Some((_, stale)) = pool.take(pool_connector) {
+                    stale.retire(b"network changed during route eviction").await;
+                }
+                return Err(error);
             }
         }
+        Ok(connection)
+    }
+}
+
+struct PoolEntry {
+    connection: Arc<HysteriaConnection>,
+    // Keep the H3 request sender alive for as long as its own QUIC session.
+    _guard: SendRequest<OpenStreams, Bytes>,
+}
+
+impl PoolEntry {
+    async fn retire(self, reason: &[u8]) {
+        self.connection
+            .conn
+            .close(quinn::VarInt::from_u32(0), reason);
+        self.connection.udp_sessions.lock().await.clear();
+    }
+}
+
+// A single HY2 handler can be used directly and through multiple relays.
+// Bound the number of authenticated sessions retained by one handler.
+const MAX_CACHED_ROUTES: usize = 16;
+struct RoutePool<T>(Vec<(RelayPath, T)>);
+
+impl<T> RoutePool<T> {
+    fn take(&mut self, connector: &dyn RemoteConnector) -> Option<(RelayPath, T)> {
+        let index = self
+            .0
+            .iter()
+            .position(|(path, _)| path.matches(connector))?;
+        Some(self.0.remove(index))
+    }
+
+    fn insert(&mut self, connector: &dyn RemoteConnector, entry: T) -> Option<T> {
+        let evicted =
+            (self.0.len() == MAX_CACHED_ROUTES).then(|| self.0.remove(0).1);
+        self.0.push((RelayPath::capture(connector), entry));
+        evicted
+    }
+}
+
+// Weak references preserve hop identity across temporary Relay wrappers
+// without keeping old handlers alive or creating a cycle through the pool.
+struct RelayPath {
+    direct: bool,
+    hops: Vec<std::sync::Weak<dyn OutboundHandler>>,
+}
+
+impl RelayPath {
+    fn capture(mut connector: &dyn RemoteConnector) -> Self {
+        let direct = connector.supports_generation_only_local_route_pooling();
+        let mut hops = Vec::new();
+        while let Some((proxy, next)) = connector.relay_hop() {
+            hops.push(Arc::downgrade(proxy));
+            connector = next;
+        }
+        Self { direct, hops }
+    }
+
+    fn matches(&self, mut connector: &dyn RemoteConnector) -> bool {
+        if self.direct != connector.supports_generation_only_local_route_pooling() {
+            return false;
+        }
+        for expected in &self.hops {
+            let Some((proxy, next)) = connector.relay_hop() else {
+                return false;
+            };
+            if !std::ptr::addr_eq(expected.as_ptr(), Arc::as_ptr(proxy)) {
+                return false;
+            }
+            connector = next;
+        }
+        connector.relay_hop().is_none()
     }
 }
 
@@ -836,42 +965,39 @@ impl HysteriaConnection {
         tracing::trace!("hysteria2 recv_packet: {} bytes", pkt.len());
         let mut buf: BytesMut = pkt.into();
         let pkt = codec::HysUdpPacket::decode(&mut buf).unwrap();
-        let session_id = pkt.session_id;
-        let mut udp_sessions = self.udp_sessions.lock().await;
-        match udp_sessions.get_mut(&session_id) {
-            Some(session) => {
-                tracing::trace!(
-                    "hysteria2 found session {}, feeding packet",
-                    session_id
-                );
-                if let Some(pkt) = session.feed(pkt) {
-                    tracing::trace!(
-                        "hysteria2 complete packet received for session {}: {} \
-                         bytes to {:?}",
-                        session_id,
-                        pkt.data.len(),
-                        session.local_addr
-                    );
-                    let _ = session
-                        .incoming
-                        .send(UdpPacket {
-                            data: pkt.data,
-                            src_addr: pkt.addr,
-                            dst_addr: session.local_addr.clone(),
-                            inbound_user: None,
-                        })
-                        .await;
-                } else {
-                    tracing::trace!(
-                        "hysteria2 packet fragment buffered for session {}",
-                        session_id
-                    );
-                }
-            }
-            _ => {
-                tracing::warn!("hysteria2 udp session not found: {}", session_id);
-            }
-        }
+        deliver_datagram(&self.udp_sessions, pkt, self.conn.closed()).await;
+    }
+}
+
+async fn deliver_datagram(
+    sessions: &Mutex<HashMap<u32, UdpSession>>,
+    packet: codec::HysUdpPacket,
+    closed: impl std::future::Future,
+) {
+    let session_id = packet.session_id;
+    let (incoming, packet) = {
+        let mut sessions = sessions.lock().await;
+        let Some(session) = sessions.get_mut(&session_id) else {
+            tracing::warn!(session_id, "hysteria2 udp session not found");
+            return;
+        };
+        let Some(packet) = session.feed(packet) else {
+            tracing::trace!(session_id, "hysteria2 packet fragment buffered");
+            return;
+        };
+        let packet = UdpPacket {
+            data: packet.data,
+            src_addr: packet.addr,
+            dst_addr: session.local_addr.clone(),
+            inbound_user: None,
+        };
+        (session.incoming.clone(), packet)
+    };
+    // A full receiver must not hold the session map across retirement.
+    tokio::select! {
+        biased;
+        _ = closed => {}
+        _ = incoming.send(packet) => {}
     }
 }
 
@@ -879,8 +1005,17 @@ fn ensure_hysteria_connection_current(
     current: &NetworkPoolContext,
     connected: &NetworkPoolContext,
     cancellation: &tokio_util::sync::CancellationToken,
+    session_has_explicit_interface: bool,
+    current_supports_generation_only_local_route_pooling: bool,
 ) -> io::Result<()> {
-    if cancellation.is_cancelled() || !pool_context_is_current(current, connected) {
+    if cancellation.is_cancelled()
+        || !pool_context_is_current(
+            current,
+            connected,
+            session_has_explicit_interface,
+            current_supports_generation_only_local_route_pooling,
+        )
+    {
         return Err(io::Error::new(
             io::ErrorKind::Interrupted,
             "network path changed before Hysteria2 pool publication",
@@ -892,10 +1027,29 @@ fn ensure_hysteria_connection_current(
 fn pool_context_is_current(
     current: &NetworkPoolContext,
     cached: &NetworkPoolContext,
+    session_has_explicit_interface: bool,
+    current_supports_generation_only_local_route_pooling: bool,
 ) -> bool {
-    // A missing physical path is NOT permission to bypass an explicit set of
-    // eligible interfaces. Generation-only reuse remains valid solely for
-    // connectors without an observed candidate set.
+    // A matching physical NIC does not make a direct connection eligible
+    // for a relay request, or vice versa.
+    if current_supports_generation_only_local_route_pooling
+        != cached.direct_local_route_pooling_supported
+    {
+        return false;
+    }
+    if cached.generation_only_local_route {
+        // Unknown connectors stay fail-closed. The current and cached contexts
+        // must both explicitly identify a direct loopback-capable connector.
+        return !session_has_explicit_interface
+            && current_supports_generation_only_local_route_pooling
+            && current.direct_local_route_pooling_supported
+            && cached.direct_local_route_pooling_supported
+            && cached.path_id.is_none()
+            && current.network_generation == cached.network_generation;
+    }
+    // A missing physical path is not permission to bypass an explicit set of
+    // eligible interfaces, except for a direct loopback route with no
+    // physical interface identity.
     current.permits(cached.network_generation, cached.path_id.as_ref())
 }
 
@@ -949,17 +1103,11 @@ impl OutboundHandler for Handler {
     async fn reset_connection_pool(&self) -> io::Result<u32> {
         let cancellation = self.recovery_cancellation.read().await.clone();
         cancellation.cancel();
-        let cached = self.conn.lock().await.take();
-        self.guard.lock().await.take();
-        let count = if let Some(cached) = cached {
-            cached
-                .conn
-                .close(quinn::VarInt::from_u32(0), b"network changed");
-            cached.udp_sessions.lock().await.clear();
-            1
-        } else {
-            0
-        };
+        let cached = std::mem::take(&mut self.pool.lock().await.0);
+        let count = cached.len() as u32;
+        for (_, entry) in cached {
+            entry.retire(b"network changed").await;
+        }
         *self.recovery_cancellation.write().await =
             tokio_util::sync::CancellationToken::new();
         Ok(count)
@@ -1460,10 +1608,11 @@ rules:
                 .await
                 .map_err(|error| anyhow::anyhow!("post-reset UDP roundtrip failed: {error:#}"))?;
                 let second = handler
-                    .conn
+                    .pool
                     .lock()
                     .await
-                    .clone()
+                    .0.last()
+                    .map(|(_, entry)| entry.connection.clone())
                     .ok_or_else(|| anyhow::anyhow!("hysteria2 did not cache replacement connection"))?;
                 anyhow::ensure!(
                     !Arc::ptr_eq(&first, &second),
@@ -1673,6 +1822,8 @@ mod network_path_tests {
             network_generation: Some(7),
             path_id: None,
             eligible_path_ids: Some([ethernet.clone()].into_iter().collect()),
+            generation_only_local_route: false,
+            direct_local_route_pooling_supported: false,
             reporter: None,
         };
 
@@ -1682,7 +1833,9 @@ mod network_path_tests {
                 network_generation: Some(7),
                 path_id: Some(wifi),
                 ..Default::default()
-            }
+            },
+            false,
+            false,
         ));
         assert!(pool_context_is_current(
             &current,
@@ -1690,7 +1843,9 @@ mod network_path_tests {
                 network_generation: Some(7),
                 path_id: Some(ethernet.clone()),
                 ..Default::default()
-            }
+            },
+            false,
+            false,
         ));
         assert!(!pool_context_is_current(
             &current,
@@ -1698,7 +1853,9 @@ mod network_path_tests {
                 network_generation: Some(6),
                 path_id: Some(ethernet),
                 ..Default::default()
-            }
+            },
+            false,
+            false,
         ));
     }
 
@@ -1709,6 +1866,8 @@ mod network_path_tests {
             network_generation: Some(7),
             path_id: None,
             eligible_path_ids: Some([reported.clone()].into_iter().collect()),
+            generation_only_local_route: false,
+            direct_local_route_pooling_supported: false,
             reporter: None,
         };
         let unreported = NetworkPoolContext {
@@ -1716,17 +1875,334 @@ mod network_path_tests {
             path_id: None,
             ..Default::default()
         };
-        assert!(!pool_context_is_current(&current, &unreported));
+        assert!(!pool_context_is_current(
+            &current,
+            &unreported,
+            false,
+            false
+        ));
         // Older, non-path-aware connectors remain generation-only.
         let generation_only = NetworkPoolContext::for_generation(Some(7));
-        assert!(pool_context_is_current(&generation_only, &unreported));
+        assert!(pool_context_is_current(
+            &generation_only,
+            &unreported,
+            false,
+            false,
+        ));
         assert!(pool_context_is_current(
             &current,
             &NetworkPoolContext {
                 network_generation: Some(7),
                 path_id: Some(reported),
                 ..Default::default()
+            },
+            false,
+            false,
+        ));
+    }
+
+    #[derive(Debug)]
+    struct ProbeConnector {
+        reject_native: bool,
+        native_called: AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl RemoteConnector for ProbeConnector {
+        async fn connect_stream(
+            &self,
+            _: ThreadSafeDNSResolver,
+            _: &str,
+            _: u16,
+            _: Option<&crate::app::net::OutboundInterface>,
+            #[cfg(target_os = "linux")] _: Option<u32>,
+        ) -> io::Result<crate::proxy::AnyStream> {
+            unreachable!("HY2 must use UDP")
+        }
+
+        async fn connect_datagram(
+            &self,
+            _: ThreadSafeDNSResolver,
+            _: Option<SocketAddr>,
+            _: SocksAddr,
+            _: Option<&crate::app::net::OutboundInterface>,
+            #[cfg(target_os = "linux")] _: Option<u32>,
+        ) -> io::Result<crate::proxy::AnyOutboundDatagram> {
+            Err(io::Error::other("same connector datagram"))
+        }
+
+        async fn connect_quinn_udp_socket_with_pool_context(
+            &self,
+            _: ThreadSafeDNSResolver,
+            _: Option<SocketAddr>,
+            _: SocksAddr,
+            _: Option<&crate::app::net::OutboundInterface>,
+            #[cfg(target_os = "linux")] _: Option<u32>,
+            _: NetworkPoolContext,
+        ) -> io::Result<Option<(Arc<dyn quinn::AsyncUdpSocket>, NetworkPoolContext)>>
+        {
+            self.native_called.store(true, Ordering::SeqCst);
+            if self.reject_native {
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "native denied",
+                ))
+            } else {
+                Ok(None)
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn native_udp_respects_connector_errors_and_salamander_framing() {
+        crate::setup_default_crypto_provider();
+        for (obfs, reject_native, expected) in [
+            (false, false, "same connector datagram"),
+            (false, true, "native denied"),
+            (true, true, "same connector datagram"),
+        ] {
+            let mut handler: Handler = OutboundHysteria2 {
+                name: "test".to_owned(),
+                server: "127.0.0.1".to_owned(),
+                port: 443,
+                password: "test".to_owned(),
+                ..Default::default()
+            }
+            .try_into()
+            .unwrap();
+            if obfs {
+                handler.opts.obfs = Some(Obfs::Salamander(SalamanderObfs {
+                    key: b"test".to_vec(),
+                }));
+            }
+            let connector = ProbeConnector {
+                reject_native,
+                native_called: AtomicBool::new(false),
+            };
+            let error = handler
+                .new_authed_connection_to(
+                    &Session::default(),
+                    Arc::new(crate::proxy::utils::test_utils::noop::NoopResolver),
+                    &connector,
+                    None,
+                    tokio_util::sync::CancellationToken::new(),
+                    "127.0.0.1:443".parse().unwrap(),
+                )
+                .await
+                .err()
+                .expect("probe stops before network I/O");
+            assert_eq!(error.to_string(), expected);
+            assert_eq!(connector.native_called.load(Ordering::SeqCst), !obfs);
+        }
+    }
+
+    #[tokio::test]
+    async fn port_hopping_rejects_an_unshareable_connector_before_pool_checkout() {
+        use futures::FutureExt;
+        crate::setup_default_crypto_provider();
+        let mut handler: Handler = OutboundHysteria2 {
+            name: "hopping".to_owned(),
+            server: "127.0.0.1".to_owned(),
+            port: 443,
+            password: "test".to_owned(),
+            ..Default::default()
+        }
+        .try_into()
+        .unwrap();
+        handler.opts.ports = Some(PortGenerator::new(443));
+        handler
+            .register_connector(
+                Arc::new(crate::proxy::utils::DirectConnector::new()),
+            )
+            .await;
+        let borrowed = ProbeConnector {
+            reject_native: true,
+            native_called: AtomicBool::new(false),
+        };
+        // Hold the pool lock so a regression cannot dial or borrow a connection.
+        let _guard = handler.pool.lock().await;
+        let result = handler
+            .new_authed_connection_with_connector(
+                &Session::default(),
+                Arc::new(crate::proxy::utils::test_utils::noop::NoopResolver),
+                &borrowed,
+            )
+            .now_or_never()
+            .expect("connector mismatch must fail before pool checkout");
+        assert_eq!(result.err().unwrap().kind(), io::ErrorKind::Unsupported);
+    }
+
+    #[test]
+    fn relay_reuse_requires_the_same_ordered_handlers_even_with_identical_names() {
+        use crate::proxy::{
+            AnyOutboundHandler,
+            utils::{
+                DirectConnector, ProxyConnector,
+                test_utils::noop::NoopOutboundHandler,
+            },
+        };
+        let new_hop = || -> AnyOutboundHandler {
+            Arc::new(NoopOutboundHandler {
+                name: "same".into(),
+            })
+        };
+        let chain = |a, b| {
+            ProxyConnector::new(
+                b,
+                Box::new(ProxyConnector::new(a, Box::new(DirectConnector::new()))),
+            )
+        };
+        let (a, b) = (new_hop(), new_hop());
+        let first = chain(a.clone(), b.clone());
+        let path = RelayPath::capture(&first);
+        assert!(path.matches(first.clone_for_port_hopping().unwrap().as_ref()));
+        drop(first);
+        assert!(path.matches(&chain(a.clone(), b.clone())));
+        assert!(!path.matches(&chain(new_hop(), b.clone())));
+        assert!(!path.matches(&chain(b.clone(), a.clone())));
+        assert!(
+            !path.matches(&ProxyConnector::new(b, Box::new(DirectConnector::new())))
+        );
+        assert!(!path.matches(&DirectConnector::new()));
+        assert_eq!(Arc::strong_count(&a), 1);
+    }
+
+    #[tokio::test]
+    async fn full_udp_queue_releases_session_map_and_stops_on_retirement() {
+        let (incoming, mut receiver) = tokio::sync::mpsc::channel(1);
+        incoming.try_send(UdpPacket::default()).unwrap();
+        let sessions = Mutex::new(HashMap::from([(
+            7,
+            UdpSession {
+                incoming,
+                local_addr: SocksAddr::any_ipv4(),
+                defragger: Default::default(),
+            },
+        )]));
+        let packet = codec::HysUdpPacket {
+            session_id: 7,
+            pkt_id: 1,
+            frag_id: 0,
+            frag_count: 1,
+            addr: SocksAddr::any_ipv4(),
+            data: vec![42],
+        };
+        let closed = tokio_util::sync::CancellationToken::new();
+        let delivery = deliver_datagram(&sessions, packet, closed.cancelled());
+        tokio::pin!(delivery);
+        assert!(futures::poll!(&mut delivery).is_pending());
+        sessions
+            .try_lock()
+            .expect("session map must be free")
+            .clear();
+        closed.cancel();
+        assert!(futures::poll!(&mut delivery).is_ready());
+        assert!(receiver.try_recv().unwrap().data.is_empty());
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
+        ));
+    }
+
+    #[test]
+    fn relay_pool_misses_preserve_other_sessions_and_evict_in_usage_order() {
+        use crate::proxy::utils::{
+            DirectConnector, ProxyConnector, test_utils::noop::NoopOutboundHandler,
+        };
+        let direct = DirectConnector::new();
+        let relay = || {
+            ProxyConnector::new(
+                Arc::new(NoopOutboundHandler {
+                    name: "relay".into(),
+                }),
+                Box::new(DirectConnector::new()),
+            )
+        };
+        let first = relay();
+        let mut pool = RoutePool(Vec::new());
+        assert_eq!(pool.insert(&direct, 0), None);
+        assert_eq!(pool.insert(&first, 1), None);
+        assert!(pool.take(&relay()).is_none());
+        let direct_slot = pool.take(&direct).unwrap();
+        assert_eq!(direct_slot.1, 0);
+        pool.0.push(direct_slot);
+        for i in 2..MAX_CACHED_ROUTES {
+            assert_eq!(pool.insert(&relay(), i), None);
+        }
+        assert_eq!(pool.insert(&relay(), MAX_CACHED_ROUTES), Some(1));
+        assert_eq!(pool.0.len(), MAX_CACHED_ROUTES);
+        assert!(pool.take(&first).is_none());
+        assert_eq!(pool.take(&direct).unwrap().1, 0);
+    }
+
+    #[test]
+    fn direct_and_relay_cannot_share_hysteria_on_the_same_physical_path() {
+        let physical = path("eth0", 5, Ipv4Addr::new(198, 51, 100, 10));
+        let direct = NetworkPoolContext {
+            network_generation: Some(physical.network_generation),
+            path_id: Some(physical),
+            direct_local_route_pooling_supported: true,
+            ..Default::default()
+        };
+        let relay = NetworkPoolContext {
+            direct_local_route_pooling_supported: false,
+            ..direct.clone()
+        };
+        assert!(pool_context_is_current(&direct, &direct, false, true));
+        assert!(pool_context_is_current(&relay, &relay, false, false));
+        assert!(!pool_context_is_current(&direct, &relay, false, true));
+        assert!(!pool_context_is_current(&relay, &direct, false, false));
+    }
+
+    #[test]
+    fn hysteria_loopback_route_uses_generation_scoped_pooling() {
+        let physical = path("eth0", 5, Ipv4Addr::new(198, 51, 100, 10));
+        let current = NetworkPoolContext {
+            network_generation: Some(7),
+            path_id: None,
+            eligible_path_ids: Some([physical].into_iter().collect()),
+            generation_only_local_route: false,
+            direct_local_route_pooling_supported: true,
+            reporter: None,
+        };
+        let loopback = NetworkPoolContext {
+            network_generation: Some(7),
+            generation_only_local_route: true,
+            direct_local_route_pooling_supported: true,
+            ..Default::default()
+        };
+
+        assert!(pool_context_is_current(&current, &loopback, false, true));
+        assert!(!pool_context_is_current(&current, &loopback, true, true));
+        // A third-party connector may delegate to DirectConnector and return
+        // its context, but its default trait capability remains fail-closed.
+        assert!(!pool_context_is_current(&current, &loopback, false, false));
+        assert!(!pool_context_is_current(
+            &NetworkPoolContext {
+                direct_local_route_pooling_supported: false,
+                ..current.clone()
+            },
+            &loopback,
+            false,
+            true,
+        ));
+        assert!(!pool_context_is_current(
+            &NetworkPoolContext {
+                network_generation: Some(8),
+                ..current.clone()
+            },
+            &loopback,
+            false,
+            true,
+        ));
+        assert!(!pool_context_is_current(
+            &current,
+            &NetworkPoolContext {
+                generation_only_local_route: false,
+                ..loopback
+            },
+            false,
+            true,
         ));
     }
 
@@ -1752,16 +2228,22 @@ mod network_path_tests {
         release.send(()).unwrap();
         let connected = NetworkPoolContext::for_generation(Some(7));
         let latest = dial.await.unwrap();
-        let err = ensure_hysteria_connection_current(&latest, &connected, &token)
-            .unwrap_err();
+        let err = ensure_hysteria_connection_current(
+            &latest, &connected, &token, false, false,
+        )
+        .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::Interrupted);
         assert!(
-            ensure_hysteria_connection_current(&connected, &connected, &token)
-                .is_ok()
+            ensure_hysteria_connection_current(
+                &connected, &connected, &token, false, false,
+            )
+            .is_ok()
         );
         token.cancel();
-        let err = ensure_hysteria_connection_current(&connected, &connected, &token)
-            .unwrap_err();
+        let err = ensure_hysteria_connection_current(
+            &connected, &connected, &token, false, false,
+        )
+        .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::Interrupted);
     }
 

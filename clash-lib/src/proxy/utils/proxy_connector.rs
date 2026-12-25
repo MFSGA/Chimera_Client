@@ -14,6 +14,8 @@ use std::{
 use tokio::io::{AsyncRead, AsyncWrite};
 use tracing::trace;
 
+#[cfg(feature = "hysteria")]
+use super::ToCanonical;
 use super::{new_protected_tcp_stream, new_protected_tcp_stream_with_source};
 use crate::{
     app::{
@@ -96,6 +98,12 @@ pub struct NetworkPoolContext {
     /// reusable connection. `None` keeps generation-only behavior when the
     /// connector has no shared observation source.
     pub eligible_path_ids: Option<HashSet<NetworkPathId>>,
+    /// The socket intentionally used a local loopback route, which has no
+    /// physical interface identity. Pool reuse still checks its generation.
+    pub(crate) generation_only_local_route: bool,
+    /// The connector explicitly confirmed that pathless local loopback sockets
+    /// may use generation-scoped pooling.
+    pub(crate) direct_local_route_pooling_supported: bool,
     pub(crate) reporter: Option<crate::app::runtime_state::TrafficReporter>,
 }
 
@@ -140,11 +148,21 @@ impl NetworkPoolContext {
 
     /// Replace pre-dial planning identity with the *completed chain's*
     /// reported socket path. If no hop reports a physical path, clear any
-    /// stale planned path AND generation; neither may be forwarded as proof.
+    /// stale planned path and generation, except for an explicitly identified
+    /// local loopback route whose generation still scopes pool reuse.
     pub(crate) fn record_connected_paths(&mut self, paths: &[NetworkPathId]) {
         self.path_id = paths.first().cloned();
-        self.network_generation =
-            self.path_id.as_ref().map(|path| path.network_generation);
+        self.network_generation = self
+            .path_id
+            .as_ref()
+            .map(|path| path.network_generation)
+            .or_else(|| {
+                self.generation_only_local_route
+                    .then_some(self.network_generation)
+                    .flatten()
+            });
+        self.generation_only_local_route =
+            self.generation_only_local_route && self.path_id.is_none();
     }
 
     pub fn can_pool_connected_path(&self) -> bool {
@@ -338,6 +356,107 @@ fn observe_proxy_endpoint_datagram(
 }
 
 #[cfg(feature = "hysteria")]
+struct PathHealthQuinnSocket {
+    inner: Arc<dyn quinn::AsyncUdpSocket>,
+    endpoint: SocketAddr,
+    proof: crate::app::runtime_state::TrafficProof,
+}
+
+#[cfg(feature = "hysteria")]
+impl std::fmt::Debug for PathHealthQuinnSocket {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PathHealthQuinnSocket")
+            .field("inner", &self.inner)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "hysteria")]
+impl quinn::AsyncUdpSocket for PathHealthQuinnSocket {
+    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn quinn::UdpPoller>> {
+        self.inner.clone().create_io_poller()
+    }
+
+    fn try_send(&self, transmit: &quinn::udp::Transmit<'_>) -> std::io::Result<()> {
+        let result = self.inner.try_send(transmit);
+        if let Err(error) = &result
+            && error.kind() != std::io::ErrorKind::WouldBlock
+        {
+            self.proof.failed(error.kind());
+        }
+        result
+    }
+
+    fn poll_recv(
+        &self,
+        cx: &mut Context<'_>,
+        bufs: &mut [std::io::IoSliceMut<'_>],
+        meta: &mut [quinn::udp::RecvMeta],
+    ) -> Poll<std::io::Result<usize>> {
+        let result = self.inner.poll_recv(cx, bufs, meta);
+        match &result {
+            Poll::Ready(Ok(count)) if *count > 0 => {
+                // The socket is unconnected. Forward the entire batch to
+                // Quinn, but only attribute the expected peer's response.
+                let received_bytes = meta
+                    .iter()
+                    .take(*count)
+                    .filter(|packet| packet.addr.to_canonical() == self.endpoint)
+                    .map(|packet| packet.len)
+                    .sum();
+                self.proof.received(received_bytes);
+            }
+            Poll::Ready(Err(error))
+                if error.kind() != std::io::ErrorKind::WouldBlock =>
+            {
+                self.proof.failed(error.kind());
+            }
+            _ => {}
+        }
+        result
+    }
+
+    fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.inner.local_addr()
+    }
+
+    fn max_transmit_segments(&self) -> usize {
+        self.inner.max_transmit_segments()
+    }
+
+    fn max_receive_segments(&self) -> usize {
+        self.inner.max_receive_segments()
+    }
+
+    fn may_fragment(&self) -> bool {
+        self.inner.may_fragment()
+    }
+}
+
+#[cfg(feature = "hysteria")]
+pub(crate) fn observe_proxy_endpoint_quinn_socket(
+    socket: Arc<dyn quinn::AsyncUdpSocket>,
+    context: &NetworkPoolContext,
+    destination: &SocksAddr,
+) -> Arc<dyn quinn::AsyncUdpSocket> {
+    let SocksAddr::Ip(endpoint) = destination else {
+        return socket;
+    };
+    let Some(proof) = context.target_response_proof(
+        crate::app::runtime_state::TrafficKind::ProxyEndpointUdp,
+        destination,
+    ) else {
+        return socket;
+    };
+    Arc::new(PathHealthQuinnSocket {
+        inner: socket,
+        endpoint: endpoint.to_canonical(),
+        proof,
+    })
+}
+
+#[cfg(feature = "hysteria")]
 struct PathHealthTargetDatagram {
     inner: AnyOutboundDatagram,
     context: NetworkPoolContext,
@@ -523,6 +642,13 @@ pub trait RemoteConnector: Send + Sync + Debug {
         NetworkPoolContext::for_generation(self.network_generation().await)
     }
 
+    /// Opt in only when this connector can prove that a pathless pooled socket
+    /// is a direct local loopback route. Unknown connectors stay fail-closed.
+    #[doc(hidden)]
+    fn supports_generation_only_local_route_pooling(&self) -> bool {
+        false
+    }
+
     async fn connect_stream(
         &self,
         resolver: ThreadSafeDNSResolver,
@@ -592,24 +718,60 @@ pub trait RemoteConnector: Send + Sync + Debug {
         pool_context.path_id = None;
         Ok((datagram, pool_context))
     }
+
+    /// Expose the ordered proxy chain for HY2 pool identity. A physical
+    /// interface alone cannot distinguish two relays using the same NIC.
+    #[cfg(feature = "hysteria")]
+    #[doc(hidden)]
+    fn relay_hop(&self) -> Option<(&AnyOutboundHandler, &dyn RemoteConnector)> {
+        None
+    }
+
+    /// Preserve this exact route for future port hops after a borrowed
+    /// connector goes out of scope. Unsupported connectors fail before dial.
+    #[cfg(feature = "hysteria")]
+    #[doc(hidden)]
+    fn clone_for_port_hopping(&self) -> Option<Arc<dyn RemoteConnector>> {
+        None
+    }
+
+    /// Opt in when a connector can provide a Quinn socket without routing
+    /// packets through the generic `Stream + Sink` datagram adapter.
+    #[cfg(feature = "hysteria")]
+    #[doc(hidden)]
+    async fn connect_quinn_udp_socket_with_pool_context(
+        &self,
+        _resolver: ThreadSafeDNSResolver,
+        _src: Option<SocketAddr>,
+        _destination: SocksAddr,
+        _iface: Option<&OutboundInterface>,
+        #[cfg(target_os = "linux")] _packet_mark: Option<u32>,
+        _pool_context: NetworkPoolContext,
+    ) -> std::io::Result<Option<(Arc<dyn quinn::AsyncUdpSocket>, NetworkPoolContext)>>
+    {
+        Ok(None)
+    }
 }
 
 #[path = "proxy_connector/direct.rs"]
 mod direct_connector;
 pub use direct_connector::{DirectConnector, GLOBAL_DIRECT_CONNECTOR};
 
+#[derive(Clone)]
 pub struct ProxyConnector {
     proxy: AnyOutboundHandler,
-    connector: Box<dyn RemoteConnector>,
+    connector: Arc<dyn RemoteConnector>,
 }
 
 impl ProxyConnector {
     pub fn new(
         proxy: AnyOutboundHandler,
-        // TODO: make this Arc
         connector: Box<dyn RemoteConnector>,
     ) -> Self {
-        Self { proxy, connector }
+        Self {
+            proxy,
+            connector: connector.into(),
+        }
     }
 
     async fn connect_chained_stream(
@@ -694,6 +856,16 @@ impl Debug for ProxyConnector {
 
 #[async_trait]
 impl RemoteConnector for ProxyConnector {
+    #[cfg(feature = "hysteria")]
+    fn relay_hop(&self) -> Option<(&AnyOutboundHandler, &dyn RemoteConnector)> {
+        Some((&self.proxy, self.connector.as_ref()))
+    }
+
+    #[cfg(feature = "hysteria")]
+    fn clone_for_port_hopping(&self) -> Option<Arc<dyn RemoteConnector>> {
+        Some(Arc::new(self.clone()))
+    }
+
     async fn network_generation(&self) -> Option<u64> {
         self.connector.network_generation().await
     }
@@ -702,7 +874,9 @@ impl RemoteConnector for ProxyConnector {
         &self,
         iface: Option<&OutboundInterface>,
     ) -> NetworkPoolContext {
-        self.connector.connection_pool_context(iface).await
+        let mut context = self.connector.connection_pool_context(iface).await;
+        context.direct_local_route_pooling_supported = false;
+        context
     }
 
     async fn connect_stream(
@@ -746,6 +920,7 @@ impl RemoteConnector for ProxyConnector {
             .await?;
         // Never retain a pre-dial candidate when the completed physical
         // chain supplied no path evidence.
+        pool_context.direct_local_route_pooling_supported = false;
         pool_context.record_connected_paths(&path_ids);
         Ok((stream, pool_context))
     }
@@ -787,6 +962,7 @@ impl RemoteConnector for ProxyConnector {
                 so_mark,
             )
             .await?;
+        pool_context.direct_local_route_pooling_supported = false;
         pool_context.record_connected_paths(&path_ids);
         Ok((datagram, pool_context))
     }

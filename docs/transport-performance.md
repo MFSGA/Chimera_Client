@@ -57,3 +57,50 @@ cargo test --offline --locked -p clash-lib --lib --all-features -- e2e_throughpu
 cargo clippy --offline --locked -p clash-lib --lib --tests --all-features -- -D warnings
 unset RUSTFLAGS
 ```
+
+## 3. Hysteria2 直连使用 Quinn 原生 UDP
+
+移植 `255a0770` 和 `7d6fa794`。普通直连可直接把 UDP socket 交给 Quinn，
+并沿用原来选择网络路径、绑定接口、传递 Linux so_mark、检查网络变化和报告
+响应的逻辑。仅当前和建连时的连接器均明确支持、无指定接口的本机回环连接，
+才允许在同一网络代次内免除物理路径标识检查。代理链不继承这项能力。
+
+连接器不支持原生 UDP 时，由同一个连接器建立普通数据报。原生建连报错时向上
+返回错误。端口跳跃保留 UdpHop。Salamander 按单个数据报处理盐值，在验证
+批量接收分段前保留其原有适配器。模拟连接器测试覆盖这三个分支，限制混淆
+路径前曾命中原生连接器，修正后通过。未变更工作流、依赖、子模块和配置格式。
+
+独立审查中复现了其他 UDP 发送端触发健康事件、端口跳跃错误使用已注册连接器、
+直连与代理共用物理网卡时可能误借连接三个问题。原生 UDP 只对目标地址和端口
+匹配的回包记录健康事件，其他数据仍正常交给 Quinn。未承诺内核每次发送失败
+都能即时上报。跳端口沿用调用方提供的整条连接链，无法保留该链的自定义连接器
+在取用连接池前返回 Unsupported。
+
+每个 HY2 节点按代理对象和顺序分别保留连接，网络变化仍会使旧连接失效。
+为限制常驻会话，最多缓存 16 条路径。满额后新路径认证成功会关闭最久未使用
+的连接，这可能中断该路径上仍在传输的流量。重置时清空所有路径，UDP 接收端
+队列满时也会释放会话表的锁，连接关闭可唤醒等待中的发送。
+
+已验证下列组合，包括网络路径及 HY2 定向测试 69 项，覆盖本机原生 UDP 往返、
+响应归属、连接池复用、网络切换和拨号取消。最小、默认核心以及有无面板的
+标准 CLI 编译检查均通过。
+
+```sh
+cargo check --offline --locked -p clash-lib --no-default-features --features hysteria,aws-lc-rs
+CARGO_NET_OFFLINE=true bash ci/check-feature-profiles.sh
+cargo test --offline --locked -p clash-lib --lib --features hysteria -- proxy::hysteria2:: proxy::converters::hysteria2:: proxy::utils::proxy_connector::direct_connector::tests:: --test-threads=1
+cargo clippy --offline --locked -p clash-lib --all-targets --all-features -- -D warnings
+cargo fmt --all -- --check
+```
+
+全功能定向测试 131 项通过（含上述 69 项，以及 gRPC 和 XHTTP），第二批吞吐辅助
+测试和自定义 cfg 的 Clippy 也已复查通过。
+
+```sh
+cargo test --offline --locked -p clash-lib --lib --all-features -- proxy::hysteria2:: proxy::converters::hysteria2:: proxy::utils::proxy_connector::direct_connector::tests:: proxy::transport::grpc::tests:: proxy::transport::xhttp::tests:: --test-threads=1
+```
+
+下一步在 Linux 上用相同的修正后测速工具对比新旧内核，记录实际传输路径、
+丢包和各轮吞吐。特别核对容器网桥的出接口、并行代理链和限速丢包场景的耗时。
+仍待验证 Windows、Linux、动态代理组内部切换、真实对端及特权网络场景。
+若需回退原生路径，可先反向提交本批改动，同时保留新的测速工具。
