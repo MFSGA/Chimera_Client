@@ -26,6 +26,19 @@
 
 在 **Overview → TUN AI summary** 读取本次内核报告的就绪状态和路由范围。未提供可用状态时显示未知。内核任务就绪仍需主机侧核对路由和实际流量，复制内容不含设备名和地址。
 
+### 桌面网络助手的进度
+
+桌面端和内核分别使用各自的 `codex/ai-evolution` 工作树。桌面端 `d6371e7c` 已把单条连接解释接入新旧连接详情。`a2ff7276` 增加两项按需读取，完整七批计划在桌面仓库 `docs/design/agent-diagnostics-plan.md`。
+
+| 入口 | 内核提供的事实 | 回答的范围 |
+| --- | --- | --- |
+| 网络助手 → 查看 DNS 健康状态，或问「DNS 正常吗？」 | [GET /dns/health](../clash-lib/src/app/api/handlers/dns.rs) 的主组、回退组和观测时间 | 区分监测关闭、无样本、过期、网络切换后的未知状态和解析器故障。无法确认一个具体域名 |
+| 网络助手 → 查看近期连接失败，或问「刚才为什么连接失败？」 | [GET /runtime/network/path-decisions](../clash-lib/src/app/api/handlers/network.rs) 的结果分类 | 只统计读取前五分钟内最多 256 条记录，分开显示拨号失败、规划失败和失效决策。无法定位某个网站 |
+
+在网络助手中可以直接点击这两个按钮，也可以点「检查网络问题」后在提问框输入上述句子，选择「解析」。提问只做本地有限意图匹配。两项检查各自只发起一次本地读取，不向目标站发包或调用模型。发行包是否有该功能取决于桌面应用和内核各自的版本。
+
+下一批先处理「哪些连接消耗流量」和「建立连接后为什么断开」。[FlowRecord](../clash-lib/src/app/api/handlers/flows.rs) 按目标、端口和协议汇总，`flowIds` 与 `endReasons` 没有逐条对应关系。先按组说明累计字节量级、活跃与关闭数量、结束类别。用两个同目标不同结局的连接验证，避免把整组计数当成某一条连接的断开原因。再继续 TUN 主机验证、节点建议、确认修复与模型接入。
+
 ### 接下来按用户问题推进
 
 后续开发沿用 `codex/ai-evolution`。内核基线为 [整合分支](core-router-iteration-plan.md#15-本地功能整合与上游参考更新2026-12-25) 的 `b193b13f`，叠加本分支六笔摘要与预览改动。整合分支保留远端 v0.32.0，吸收原本地 `master` 的 DNS、路由、IPC 和传输改动。原本地分叉历史与实验草稿单独保留。
@@ -37,7 +50,7 @@
 | P2 | 「换哪个节点更稳定？」先给出带依据的建议 | 按目标和时间窗展示成功率、样本数、最近观测及延迟分布。样本过少、测量条件不同或已过期时不排名。分别标明单节点与整条链路的观测 |
 | P3 | 「帮我切换并验证」先支持可撤销的节点切换 | 展示方案与影响，用户确认后重查原状态，执行并读回，再验证目标。发生并发更改时停止，验证失败且原状态仍适用时恢复并报告结果。CLI、Skill 和 MCP 沿用同一权限边界 |
 
-**上游参考与本地取舍。** [clash-rs 的诊断接口](https://github.com/oxi-proxy/clash-rs/blob/04a85af4e0dd3c972e1aa5895818a76d06713e07/clash-lib/src/app/api/handlers/diagnostic.rs) 提供阶段诊断与质量历史。[explain_route](https://github.com/oxi-proxy/clash-rs/blob/04a85af4e0dd3c972e1aa5895818a76d06713e07/clash-lib/src/app/api/mcp/tools.rs) 可用于当前配置的假设推演。历史问题仅采用该连接实际记录的决策。[meow-rs 的链路健康](https://github.com/meow-rs/meow-rs/blob/a69472d78e6057005467258e74a36ac0e50cc63d/crates/meow-common/src/chain_health.rs) 提供按目标记录故障和恢复的思路。同步子模块仅固定对照源码，表中的桌面工具与自动操作仍待实现。
+**上游参考与本地取舍。** [clash-rs 的诊断接口](https://github.com/oxi-proxy/clash-rs/blob/04a85af4e0dd3c972e1aa5895818a76d06713e07/clash-lib/src/app/api/handlers/diagnostic.rs) 提供阶段诊断与质量历史。[explain_route](https://github.com/oxi-proxy/clash-rs/blob/04a85af4e0dd3c972e1aa5895818a76d06713e07/clash-lib/src/app/api/mcp/tools.rs) 可用于当前配置的假设推演。历史问题仅采用该连接实际记录的决策。[meow-rs 的链路健康](https://github.com/meow-rs/meow-rs/blob/a69472d78e6057005467258e74a36ac0e50cc63d/crates/meow-common/src/chain_health.rs) 提供按目标记录故障和恢复的思路。对照源码已固定。P0 与 P1 中的两项独立读取已经接入桌面，跨记录归因和自动操作仍待验证。
 
 **性能与隐私验收。** 首批只读查询按需发起，空闲新增请求为零，不为摘要重复订阅连接或流量。对照相同负载下关闭与开启诊断的吞吐、CPU、内存和查询 p95 耗时。发送模型前展示脱敏内容，敏感字段泄漏、证据串线和取消后写入均应阻止交付。无模型时保持本地事实视图。
 
@@ -59,7 +72,7 @@
 }
 ```
 
-4. 桌面端先生成可复核的事实卡。可选模型只解释事实、理解追问和提出下一步建议。关闭模型、超时或输出不合法时保留原卡片。现有 [Agent 工具注册表](https://github.com/MFSGA/Chimera/blob/48b4bab90e3f5004dc7686d848853af70cb715ea/backend/tauri/src/features/agent/registry.rs) 已有八个工具。新增按连接查询应走独立的定向读取，避免每次问答采集完整快照。
+4. 桌面端先生成可复核的事实卡。可选模型只解释事实、理解追问和提出下一步建议。关闭模型、超时或输出不合法时保留原卡片。现有 [Agent 工具注册表](https://github.com/MFSGA/Chimera/blob/48b4bab90e3f5004dc7686d848853af70cb715ea/backend/tauri/src/features/agent/registry.rs) 在基线版本有八个工具。桌面分支新增的三项读取分别为 `connection.explain`、`dns.health` 和 `connection.failures`，都跳过完整快照采集。
 
 ## 哪些数据可以回答哪些问题
 
@@ -83,6 +96,12 @@
 - 使用包含虚构敏感字段的样本验证模型请求、用户复制内容与诊断历史。断言三个出口都不含原值。用同一目标两条不同出口的连接验证不能串线。对照模型关闭和开启时的转发吞吐、CPU、内存及诊断耗时，首版空闲时新增请求数应为零。
 
 ## 2026-12-25 本地验证
+
+### 第二批桌面工具与内核联调
+
+- 使用本地 `0423ae86`、Rust 1.100.1，在 macOS arm64 运行 `cargo build --offline --locked -p clash-rs --no-default-features --features port,ring`。测试目录临时创建，随机端口仅监听回环，不加载用户配置或更改主机网络。
+- 桌面端 Rust 读取器连接真实内核，无凭据时两项均被拒绝。鉴权后读到 DNS 观测关闭。两个 SOCKS5 目标分别接收了测试数据和拒绝连接，路径列表按新到旧给出 `dialFailed` 与 `connected`。测试应核对最终路径记录。[SOCKS5 入站](../clash-lib/src/proxy/socks/inbound/stream.rs) 在调用 dispatcher 之前就发送握手成功。
+- 在 `clash-dashboard/` 运行 `node --experimental-strip-types --test tests/*.test.mjs`，25 项通过。桌面端 33 项控制器测试、53 项 Agent 与绑定测试、5 项前端单元测试和 14 项 Chromium 模拟 IPC 测试通过。本轮没有运行打包桌面、真实上游 DNS、系统 TUN、跨平台和吞吐测试。
 
 ### 合并整合分支后
 
