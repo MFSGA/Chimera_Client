@@ -212,7 +212,7 @@ fn validate_global_ipv6(
         .chain(dns.default_nameserver.iter())
         .chain(dns.proxy_server_nameserver.iter().flatten())
         .chain(dns.direct_nameserver.iter().flatten())
-        .chain(dns.nameserver_policy.values());
+        .chain(dns.nameserver_policy.values().flatten());
     if name_servers
         .into_iter()
         .any(|nameserver| matches!(&nameserver.host, url::Host::Ipv6(_)))
@@ -767,9 +767,13 @@ proxies:
     }
 
     #[test]
-    fn internal_main_dns_policy_rejects_unsupported_geosite_and_combined_keys() {
-        for selector in ["geosite:gfw", "rule-set:protected", "a.example,b.example"]
-        {
+    fn internal_main_dns_policy_rejects_malformed_geosite_and_combined_keys() {
+        for selector in [
+            "geosite:",
+            "geosite:private,cn",
+            "rule-set:protected",
+            "a.example,b.example",
+        ] {
             let mut cfg = parse_config("");
             cfg.dns.enable = true;
             cfg.dns.nameserver = vec!["1.1.1.1".to_owned()];
@@ -782,7 +786,7 @@ proxies:
             internal
                 .dns
                 .nameserver_policy
-                .insert(selector.to_owned(), server);
+                .insert(selector.to_owned(), vec![server]);
             let error = match crate::Config::Internal(internal).try_parse() {
                 Ok(_) => panic!(
                     "unsupported internal DNS selector {selector} must be rejected"
@@ -790,9 +794,7 @@ proxies:
                 Err(error) => error.to_string(),
             };
             assert!(
-                error.contains("dns.nameserver-policy")
-                    && error.contains("unsupported")
-                    && !error.contains(selector),
+                error.contains("dns.nameserver-policy") && !error.contains(selector),
                 "{error}"
             );
         }

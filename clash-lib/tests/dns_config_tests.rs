@@ -311,20 +311,178 @@ fn full_dns_fixture_parses_expected_runtime_shape() {
 #[test]
 fn nameserver_policy_compound_selectors_fail_closed_at_yaml_conversion() {
     for enabled in [false, true] {
-        for selector in [
-            "example.com other.test",
-            "geosite:private",
-            "rule-set:private",
+        for (selector, expected_error) in [
+            ("example.com other.test", "selector uses unsupported syntax"),
+            (
+                "rule-set:private",
+                "requires exactly one inline domain rule-provider",
+            ),
         ] {
             let yaml = base_config(&format!(
                 "  enable: {enabled}\n  enhanced-mode: normal\n  nameserver: [1.1.1.1]\n  default-nameserver: [1.1.1.1]\n  nameserver-policy:\n    '{selector}': 192.0.2.53\n"
             ));
             let error = parse_error(yaml);
             assert!(
-                error.to_string().contains("nameserver-policy"),
+                error.to_string().contains(expected_error),
                 "unsupported DNS selector {selector:?} must be rejected even with enable={enabled}: {error}"
             );
         }
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn geosite_dns_policy_without_geodata_fails_runtime_startup() {
+    let temp = tempfile::tempdir().expect("temp directory must be created");
+    let yaml = base_config(
+        "  enable: true\n  nameserver: [1.1.1.1]\n  default-nameserver: [1.1.1.1]\n  nameserver-policy:\n    'geosite:private': 192.0.2.53\n",
+    )
+    .replacen("ipv6: true", "ipv6: false", 1)
+    .replace("dns:\n", "mmdb: null\ngeosite: null\ntun:\n  enable: false\ndns:\n");
+    assert!(Config::Str(yaml.clone()).try_parse().is_ok());
+    let error = match clash_lib::start_scaffold(Options {
+        config: Config::Str(yaml),
+        cwd: Some(temp.path().to_string_lossy().to_string()),
+        rt: Some(TokioRuntime::SingleThread),
+        log_file: None,
+        config_path: None,
+    }) {
+        Ok(_) => panic!("GeoSite selectors without GeoSite data must not start"),
+        Err(error) => error.to_string(),
+    };
+    assert!(
+        error.contains("geosite matcher requires configured GeoSite data"),
+        "missing geodata must fail closed with a precise diagnostic: {error}"
+    );
+    assert!(!clash_lib::shutdown());
+}
+
+#[test]
+fn nameserver_policy_array_values_keep_all_upstreams_in_order() {
+    let yaml = base_config(
+        "  enable: true
+  enhanced-mode: normal
+  nameserver: [1.1.1.1]
+  default-nameserver: [1.1.1.1]
+  nameserver-policy:
+    'EXAMPLE.COM,other.test': [192.0.2.53, 'tcp://192.0.2.54:5353']
+",
+    );
+    let dns = parse_dns(&yaml);
+    assert_eq!(dns.nameserver_policy.len(), 2);
+    for domain in ["example.com", "other.test"] {
+        let servers = &dns.nameserver_policy[domain];
+        assert_eq!(servers.len(), 2);
+        assert_eq!(servers[0].host.to_string(), "192.0.2.53");
+        assert_eq!(servers[0].port, 53);
+        assert_eq!(servers[1].host.to_string(), "192.0.2.54");
+        assert_eq!(servers[1].port, 5353);
+        assert_eq!(servers[1].net, DNSNetMode::Tcp);
+    }
+}
+
+#[test]
+fn nameserver_policy_array_checks_every_ipv6_upstream() {
+    let yaml = base_config(
+        "  enable: true\n  nameserver: [1.1.1.1]\n  default-nameserver: [1.1.1.1]\n  nameserver-policy:\n    example.com: [192.0.2.53, 'udp://[2001:db8::1]:53']\n",
+    )
+    .replacen("ipv6: true", "ipv6: false", 1);
+    let error = parse_error(yaml).to_string();
+    assert!(
+        error.contains("ipv6 is disabled") && error.contains("DNS nameserver"),
+        "the second selected upstream must not bypass IPv6 policy: {error}"
+    );
+}
+
+#[test]
+fn nameserver_policy_array_must_reject_unusable_entries() {
+    for value in [
+        "[]",
+        "[system]",
+        "[192.0.2.53, system]",
+        "[192.0.2.53, bad://bad]",
+    ] {
+        let yaml = base_config(&format!(
+            "  enable: false
+  nameserver-policy:
+    example.com: {value}
+"
+        ));
+        let error = parse_error(yaml).to_string();
+        assert!(
+            error.contains("nameserver-policy")
+                || error.contains("invalid dns server")
+                || error.contains("unsupported scheme"),
+            "unusable policy upstream {value:?} must fail closed: {error}"
+        );
+    }
+}
+
+#[test]
+fn inline_domain_rule_set_can_reach_internal_dns_policy() {
+    let yaml = format!(
+        "{}\nrule-providers:\n  private-domain:\n    type: inline\n    behavior: domain\n    payload:\n      - '+.private.example'\n",
+        base_config(
+            "  enable: true\n  enhanced-mode: normal\n  nameserver: [1.1.1.1]\n  default-nameserver: [1.1.1.1]\n  nameserver-policy:\n    'rule-set:private-domain': 192.0.2.53\n",
+        )
+    );
+    let dns = parse_dns(&yaml);
+    assert!(
+        dns.nameserver_policy
+            .contains_key("rule-set:private-domain")
+    );
+}
+
+#[test]
+#[serial_test::serial]
+fn inline_domain_rule_set_reaches_runtime_without_network_bootstrap() {
+    let temp = tempfile::tempdir().expect("temp directory");
+    let yaml = base_config(
+        "  enable: true\n  enhanced-mode: normal\n  nameserver: [192.0.2.53]\n  default-nameserver: [192.0.2.54]\n  nameserver-policy:\n    'rule-set:private-domain': 192.0.2.55\n",
+    )
+    .replacen("ipv6: true", "ipv6: false", 1)
+    .replace("dns:\n", "mmdb: null\ngeosite: null\ntun:\n  enable: false\ndns:\n");
+    let yaml = format!(
+        "{yaml}\nrule-providers:\n  private-domain:\n    type: inline\n    behavior: domain\n    payload:\n      - '+.private.example'\n"
+    );
+    Config::Str(yaml.clone())
+        .try_parse()
+        .expect("config parses");
+    let (handle, token) = clash_lib::start_scaffold_instance(Options {
+        config: Config::Str(yaml),
+        cwd: Some(temp.path().to_string_lossy().to_string()),
+        rt: Some(TokioRuntime::SingleThread),
+        log_file: None,
+        config_path: None,
+    })
+    .expect("inline domain DNS rule-set must initialize the actual runtime");
+    // start_scaffold_instance waits until startup is ready and provides a
+    // per-instance cancellation token, unlike blocking start_scaffold.
+    token.cancel();
+    handle.join().expect("runtime should shut down cleanly");
+}
+
+#[test]
+fn unsupported_dns_rule_set_kinds_fail_closed() {
+    for provider in [
+        "", // missing provider
+        "rule-providers:\n  private-domain:\n    type: file\n    behavior: domain\n    path: rules.yaml\n",
+        "rule-providers:\n  private-domain:\n    type: inline\n    behavior: ipcidr\n    payload: [192.0.2.0/24]\n",
+        "rule-providers:\n  private-domain:\n    type: inline\n    behavior: domain\n    payload: []\n",
+        "rule-providers:\n  private-domain:\n    type: inline\n    behavior: domain\n    payload: ['INVALID DOMAIN']\n",
+        "rule-providers:\n  PRIVATE-DOMAIN:\n    type: inline\n    behavior: domain\n    payload: [example.com]\n  private-domain:\n    type: inline\n    behavior: domain\n    payload: [example.org]\n",
+    ] {
+        let yaml = format!(
+            "{}\n{provider}",
+            base_config(
+                "  enable: false\n  nameserver-policy:\n    'rule-set:private-domain': 192.0.2.53\n"
+            )
+        );
+        let message = parse_error(yaml).to_string();
+        assert!(
+            message.contains("rule-set") || message.contains("domain"),
+            "unsupported DNS rule-set must fail closed: {message}"
+        );
     }
 }
 
@@ -395,7 +553,7 @@ fn invalid_upstream_diagnostics_do_not_echo_private_uri_parts() {
 
 #[test]
 fn policy_selector_diagnostics_reject_without_exposing_private_qname() {
-    let private_selector = "geosite:private-dns-secret.example";
+    let private_selector = "geosite:private-dns-secret.example,";
     let yaml = base_config(&format!(
         "  enable: true\n  nameserver: [1.1.1.1]\n  default-nameserver: [223.5.5.5]\n  nameserver-policy:\n    '{private_selector}': 9.9.9.9\n"
     ));
@@ -424,7 +582,7 @@ fn policy_selector_diagnostics_reject_without_exposing_private_qname() {
     internal
         .dns
         .nameserver_policy
-        .insert(private_selector.into(), server.clone());
+        .insert(private_selector.into(), vec![server.clone()]);
     let error = match Config::Internal(internal).try_parse() {
         Ok(_) => panic!("unsafe internal selector unexpectedly accepted"),
         Err(error) => error.to_string(),
@@ -772,7 +930,7 @@ fn macos_non_tun_dhcp_nameserver_remains_compatible() {
             "nameserver" => &dns.nameserver[0].net,
             "fallback" => &dns.fallback[0].net,
             "direct-nameserver" => &dns.direct_nameserver.as_ref().unwrap()[0].net,
-            "nameserver-policy" => &dns.nameserver_policy["internal.example"].net,
+            "nameserver-policy" => &dns.nameserver_policy["internal.example"][0].net,
             _ => unreachable!(),
         };
         assert_eq!(*net, DNSNetMode::Dhcp, "legacy {scope} must still parse");
@@ -1091,28 +1249,34 @@ fn mihomo_nameserver_policy_multiple_domains_split_without_silent_literal_match(
 }
 
 #[test]
-fn mihomo_nameserver_policy_rejects_unsupported_geosite_and_ruleset_selectors() {
-    for domain in [
-        "geosite:gfw",
-        "GEOSITE:private",
-        "rule-set:protected",
-        "example.com,rule-set:protected",
-    ] {
+fn mihomo_nameserver_policy_rejects_malformed_rulesets_and_missing_provider() {
+    for selector in ["rule-set:", "example.com,rule-set:protected"] {
         let yaml = base_config(&format!(
-            "  enable: true\n  nameserver: [1.1.1.1]\n  nameserver-policy:\n    '{domain}': 9.9.9.9\n"
+            "  enable: true\n  nameserver: [1.1.1.1]\n  nameserver-policy:\n    '{selector}': 9.9.9.9\n"
         ));
         let error = parse_error(yaml).to_string();
         assert!(
             error.contains("nameserver-policy")
                 && error.contains("unsupported")
-                && !error.contains(domain),
-            "unsupported Mihomo policy selectors must be rejected without exposing their domain: {error}",
+                && !error.contains(selector),
+            "malformed RuleSet selectors must fail without echoing input: {error}",
         );
     }
+
+    let yaml = base_config(
+        "  enable: true\n  nameserver: [1.1.1.1]\n  nameserver-policy:\n    'rule-set:protected': 9.9.9.9\n",
+    );
+    let error = parse_error(yaml).to_string();
+    assert!(
+        error.contains("nameserver-policy")
+            && error.contains("requires exactly one inline domain rule-provider")
+            && !error.contains("protected"),
+        "valid RuleSet syntax without a provider must fail generically: {error}",
+    );
 }
 
 #[test]
-fn mihomo_nameserver_policy_rejects_case_insensitive_duplicate_selectors() {
+fn mihomo_nameserver_policy_preserves_last_case_insensitive_declaration() {
     let yaml = base_config(
         r#"
   enable: true
@@ -1122,10 +1286,18 @@ fn mihomo_nameserver_policy_rejects_case_insensitive_duplicate_selectors() {
     "primary.example": 149.112.112.112
 "#,
     );
-    let error = parse_error(yaml).to_string();
+    let dns = parse_dns(&yaml);
     assert!(
-        error.contains("nameserver-policy") && error.contains("repeats domain"),
-        "ambiguous overlapping policy keys must not have HashMap-dependent precedence: {error}"
+        dns.nameserver_policy["primary.example"][0].host.to_string()
+            == "149.112.112.112",
+        "later canonical selector must win for the overlapping domain"
+    );
+    assert_eq!(
+        dns.nameserver_policy["secondary.example"][0]
+            .host
+            .to_string(),
+        "9.9.9.9",
+        "comma-group selectors not overwritten later must retain their upstream"
     );
 }
 

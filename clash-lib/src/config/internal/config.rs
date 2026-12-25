@@ -173,7 +173,7 @@ fn validate_macos_fake_ip_dns_egress(
         ),
         (
             "dns.nameserver-policy",
-            dns.nameserver_policy.values().any(is_dhcp),
+            dns.nameserver_policy.values().flatten().any(is_dhcp),
         ),
     ] {
         if unsafe_dhcp {
@@ -201,7 +201,7 @@ fn validate_macos_fake_ip_dns_egress(
         ),
         (
             "dns.nameserver-policy",
-            dns.nameserver_policy.values().any(has_override),
+            dns.nameserver_policy.values().flatten().any(has_override),
         ),
         (
             "dns.proxy-server-nameserver",
@@ -270,18 +270,77 @@ impl Config {
             self.general.controller.external_controller.as_deref(),
         )?;
 
-        // YAML conversion expands comma-delimited main DNS policy selectors
-        // and rejects Mihomo GeoSite/RuleSet patterns. Internal configs and
-        // reloads must not bypass that privacy-sensitive validation.
+        // YAML conversion expands comma-delimited main DNS policy selectors.
+        // Keep GeoSite selectors only after syntax validation so internal
+        // reloads cannot bypass the same runtime matcher guarantees.
         // The internal map can contain multiple spellings of the same DNS
         // name, while the runtime trie lowercases keys and would pick an
         // arbitrary policy based on HashMap iteration order.
         let mut seen_policy_domains = HashSet::new();
         for domain in self.dns.nameserver_policy.keys() {
             let lower = domain.to_ascii_lowercase();
-            if lower.starts_with("geosite:")
-                || lower.starts_with("rule-set:")
-                || domain.contains(',')
+            if let Some(code) = lower.strip_prefix("geosite:") {
+                if code.is_empty()
+                    || code.contains(':')
+                    || code.contains(',')
+                    || code.chars().any(char::is_whitespace)
+                {
+                    return Err(Error::InvalidConfig(
+                        "dns.nameserver-policy contains an invalid GeoSite selector"
+                            .to_owned(),
+                    ));
+                }
+                if !seen_policy_domains.insert(lower) {
+                    return Err(Error::InvalidConfig(
+                        "dns.nameserver-policy contains duplicate GeoSite selectors"
+                            .to_owned(),
+                    ));
+                }
+                continue;
+            }
+            if let Some(name) = lower.strip_prefix("rule-set:") {
+                if name.is_empty()
+                    || name.contains(':')
+                    || name.contains(',')
+                    || name.chars().any(char::is_whitespace)
+                {
+                    return Err(Error::InvalidConfig(
+                        "dns.nameserver-policy contains an invalid RuleSet selector"
+                            .to_owned(),
+                    ));
+                }
+                let matching: Vec<_> = self
+                    .rule_providers
+                    .iter()
+                    .filter(|(id, _)| id.eq_ignore_ascii_case(name))
+                    .collect();
+                let [(_, RuleProviderDef::Inline(inline))] = matching.as_slice()
+                else {
+                    return Err(Error::InvalidConfig(
+                        "dns.nameserver-policy RuleSet requires exactly one inline domain rule-provider"
+                            .to_owned(),
+                    ));
+                };
+                if inline.behavior != RuleSetBehavior::Domain
+                    || inline.inline_rules.is_empty()
+                    || inline.inline_rules.iter().any(|selector| {
+                        dns::config::normalize_dns_domain_pattern(selector).is_none()
+                    })
+                {
+                    return Err(Error::InvalidConfig(
+                        "dns.nameserver-policy RuleSet requires valid inline domain rules"
+                            .to_owned(),
+                    ));
+                }
+                if !seen_policy_domains.insert(lower) {
+                    return Err(Error::InvalidConfig(
+                        "dns.nameserver-policy contains duplicate RuleSet selectors"
+                            .to_owned(),
+                    ));
+                }
+                continue;
+            }
+            if domain.contains(',')
                 || !dns::config::valid_nameserver_policy_domain(domain)
             {
                 return Err(Error::InvalidConfig(
@@ -558,7 +617,7 @@ impl Config {
             .chain(self.dns.default_nameserver.iter())
             .chain(self.dns.proxy_server_nameserver.iter().flatten())
             .chain(self.dns.direct_nameserver.iter().flatten())
-            .chain(self.dns.nameserver_policy.values());
+            .chain(self.dns.nameserver_policy.values().flatten());
         if name_servers
             .into_iter()
             .any(|nameserver| matches!(&nameserver.host, url::Host::Ipv6(_)))
@@ -909,6 +968,8 @@ mod tests {
             "bad*.example.com",
             "+",
             "example.com,other.example",
+            "geosite:",
+            "geosite:private,cn",
             "rule-set:private",
         ] {
             let mut config =
@@ -916,7 +977,7 @@ mod tests {
             config
                 .dns
                 .nameserver_policy
-                .insert(selector.to_owned(), server.clone());
+                .insert(selector.to_owned(), vec![server.clone()]);
             let error = match config.validate() {
                 Ok(_) => panic!("internal config accepted selector {selector:?}"),
                 Err(error) => error.to_string(),
@@ -1077,7 +1138,7 @@ mod tests {
                     config
                         .dns
                         .nameserver_policy
-                        .insert("private.example".into(), overridden.clone());
+                        .insert("private.example".into(), vec![overridden.clone()]);
                 }
                 "proxy-server-nameserver" => {
                     config.dns.proxy_server_nameserver =
@@ -1178,7 +1239,7 @@ mod tests {
                     config
                         .dns
                         .nameserver_policy
-                        .insert("internal.example".into(), dhcp.clone());
+                        .insert("internal.example".into(), vec![dhcp.clone()]);
                 }
                 _ => unreachable!(),
             }
@@ -1227,11 +1288,11 @@ mod tests {
         config
             .dns
             .nameserver_policy
-            .insert("Private.Example".to_owned(), upstreams[0].clone());
+            .insert("Private.Example".to_owned(), vec![upstreams[0].clone()]);
         config
             .dns
             .nameserver_policy
-            .insert("private.example".to_owned(), upstreams[1].clone());
+            .insert("private.example".to_owned(), vec![upstreams[1].clone()]);
         let error = match config.validate() {
             Ok(_) => panic!("case-duplicate DNS selectors were silently accepted"),
             Err(error) => error.to_string(),
