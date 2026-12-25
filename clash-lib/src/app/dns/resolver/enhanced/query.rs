@@ -997,7 +997,7 @@ impl EnhancedResolver {
     }
 
     // helpers
-    fn is_ip_request(q: &op::Query) -> bool {
+    pub(super) fn is_ip_request(q: &op::Query) -> bool {
         q.query_class() == rr::DNSClass::IN
             && (q.query_type() == rr::RecordType::A
                 || q.query_type() == rr::RecordType::AAAA)
@@ -1030,7 +1030,15 @@ impl EnhancedResolver {
         {
             return Err(anyhow!("proxy node DNS response question mismatch"));
         }
+        let had_address = response.answers.iter().any(|record| {
+            matches!(record.data, rr::RData::A(_) | rr::RData::AAAA(_))
+        });
         if response.metadata.response_code != op::ResponseCode::NoError {
+            if had_address {
+                return Err(anyhow!(
+                    "unexpected address in negative proxy node DNS answer"
+                ));
+            }
             return Ok(());
         }
         let mut owner = normalized(query.name());
@@ -1075,29 +1083,46 @@ impl EnhancedResolver {
             owner = destination;
         }
 
-        let had_address = response.answers.iter().any(|record| {
-            matches!(record.data, rr::RData::A(_) | rr::RData::AAAA(_))
-        });
         let requested_type = query.query_type();
-        response.answers.retain(|record| {
-            if record.dns_class != query.query_class() {
-                return false;
+        let keep_answer = |record: &rr::Record| match &record.data {
+            rr::RData::A(_) | rr::RData::AAAA(_) => {
+                record.dns_class == query.query_class()
+                    && record.record_type() == requested_type
+                    && normalized(&record.name) == owner
             }
-            match &record.data {
-                rr::RData::A(_) | rr::RData::AAAA(_) => {
-                    record.record_type() == requested_type
-                        && normalized(&record.name) == owner
-                }
-                rr::RData::CNAME(target) => {
-                    let source = normalized(&record.name);
-                    let destination = normalized(&target.0);
-                    links
+            rr::RData::CNAME(target) => {
+                let source = normalized(&record.name);
+                let destination = normalized(&target.0);
+                record.dns_class == query.query_class()
+                    && links
                         .iter()
                         .any(|(from, to)| from == &source && to == &destination)
-                }
-                _ => false,
             }
-        });
+            _ => true,
+        };
+        // Keep authentication metadata intact. As with SRV glue, never
+        // remove records from an answer that may be authenticated.
+        let protected = |message: &op::Message| {
+            message.metadata.authentic_data
+                || message.metadata.checking_disabled
+                || message.signature.is_some()
+                || message
+                    .edns
+                    .as_ref()
+                    .is_some_and(|edns| edns.flags().dnssec_ok)
+                || message
+                    .all_sections()
+                    .any(|record| record.record_type() == rr::RecordType::RRSIG)
+        };
+        if protected(request) || protected(response) {
+            if !response.answers.iter().all(keep_answer) {
+                return Err(anyhow!(
+                    "cannot rewrite protected proxy node DNS answer"
+                ));
+            }
+        } else {
+            response.answers.retain(keep_answer);
+        }
 
         if response.answers.iter().any(|record| match &record.data {
             rr::RData::A(ip) => ip.0.is_unspecified(),
@@ -1144,6 +1169,7 @@ impl EnhancedResolver {
         message
             .answers
             .iter()
+            .filter(|record| record.dns_class == rr::DNSClass::IN)
             .filter_map(|record| match (record_type, &record.data) {
                 (rr::RecordType::A, rr::RData::A(v4)) => Some(net::IpAddr::V4(**v4)),
                 (rr::RecordType::AAAA, rr::RData::AAAA(v6)) => {

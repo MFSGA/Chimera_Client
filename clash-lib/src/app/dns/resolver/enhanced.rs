@@ -1452,17 +1452,15 @@ impl ClashResolver for EnhancedResolver {
     #[instrument(skip(self), level = "trace")]
     async fn exchange(&self, message: &op::Message) -> anyhow::Result<op::Message> {
         let rv = self.exchange(message).await?;
-        let hostname = message
-            .queries
-            .first()
-            .unwrap()
-            .name()
-            .to_utf8()
-            .trim_end_matches('.')
-            .to_owned();
-        let ip_list = EnhancedResolver::ip_list_of_message(&rv);
-        if !ip_list.is_empty() {
-            for ip in ip_list {
+        // A reverse lookup can affect routing. Negative answers and
+        // addresses outside the requested family provide no such evidence.
+        if self.reverse_lookup_cache.is_some()
+            && rv.metadata.response_code == op::ResponseCode::NoError
+            && let Some(query) = message.queries.first()
+            && Self::is_ip_request(query)
+        {
+            let hostname = query.name().to_utf8().trim_end_matches('.').to_owned();
+            for ip in Self::ip_list_of_message_for_type(&rv, query.query_type()) {
                 self.save_reverse_lookup(ip, hostname.clone()).await;
             }
         }

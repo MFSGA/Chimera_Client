@@ -345,10 +345,12 @@ meow 对照要点：meow `RuleSet` 暴露 `should_resolve_ip()`，Classical set 
 
 本地 macOS arm64，整合后 `rust-toolchain.toml` 使用 Rust 1.100.1。前 3 个 DNS 批次逐个执行同一组集成测试，依次通过 93、101、101 项。IPC 第一次拆分漏带 `get_groups`，补入同一提交后 14 项通过。监听器回归曾在无默认特性时收到取消后的 UDP 响应，修复后该用例连续通过 10 次。另复现并修复了 AAAA 提前响应、DNS 隐私字段拼写漏检和代理策略第二项 IPv6 漏检。
 
+另补了三项 DNS 答复回归，修复前 37 项通过、3 项失败，修复后 40 项通过。专用解析拒绝带地址的负答复，对无需改写的签名答复保留原记录，涉及改写的受保护答复返回错误。反向映射只采纳成功答复中与请求地址族一致的 IN 地址。用例验证消息处理与缓存，未做公网 DNSSEC 验证。新增公开错误类型分支 `DNSError::ListenerCancelled`，外部 Rust 调用方如使用穷尽匹配需补充分支。
+
 | 本轮本地命令 | 结果 |
 | --- | --- |
-| `cargo test --locked -p clash-lib --lib -- --test-threads=3` | 1,345 通过，11 项按原设置忽略 |
-| `cargo test --locked -p clash-lib --lib --no-default-features -- app::dns::server::tests:: enhanced::tests::answers:: config::def::tests:: proxy_dns_policy_ipv6_gate_checks_every_upstream --test-threads=2` | 81 通过 |
+| `cargo test --locked -p clash-lib --lib -- --test-threads=3` | 1,348 通过，11 项按原设置忽略 |
+| `cargo test --locked -p clash-lib --lib --no-default-features -- app::dns::server::tests:: enhanced::tests::answers:: config::def::tests:: proxy_dns_policy_ipv6_gate_checks_every_upstream --test-threads=2` | 84 通过 |
 | `cargo test --locked -p clash-lib --test dns_config_tests --test dns_legacy_golden_tests --test dns_policy_s01_tests --test dns_policy_s02_tests -- --test-threads=1` | 101 通过 |
 | `cargo test --locked -p chimera-dns` 及追加 `--no-default-features` | 7 和 4 项通过 |
 | `cargo test --locked -p chimera-hysteria2-core --all-features` 与 `cargo test --locked -p chimera-reality-core --all-features` | 20 和 171 项通过，REALITY 另忽略 3 个文档示例 |

@@ -1396,3 +1396,114 @@ async fn configured_production_resolver_enables_strict_node_answer_owners() {
         "live DNS resolver must validate proxy endpoint owner names"
     );
 }
+
+#[tokio::test]
+async fn strict_node_rejects_negative_address_before_reverse_cache() {
+    let request = test_query_with_type(rr::RecordType::A);
+    let ip = Ipv4Addr::new(192, 0, 2, 71);
+    let mut response = response_with_a(ip);
+    response.metadata.response_code = op::ResponseCode::NXDomain;
+    let mut node = EnhancedResolver::node_bootstrap_from_clients(
+        vec![Arc::new(FixedClient {
+            response: response.clone(),
+        })],
+        Arc::new(AtomicBool::new(false)),
+        false,
+    );
+    node.reverse_lookup_cache = Some(Arc::new(RwLock::new(
+        lru_time_cache::LruCache::with_capacity(16),
+    )));
+    let result = ClashResolver::exchange(&node, &request).await;
+    assert_eq!(ClashResolver::cached_for(&node, ip.into()).await, None);
+    assert!(result.is_err());
+
+    response.answers.clear();
+    response.add_answer(rr::Record::from_rdata(
+        request.queries[0].name().clone(),
+        60,
+        rr::RData::CNAME(rr::rdata::CNAME(
+            rr::Name::from_utf8("missing.example.").unwrap(),
+        )),
+    ));
+    let original = response.clone();
+    EnhancedResolver::sanitize_proxy_node_answer(&request, &mut response).unwrap();
+    assert_eq!(response, original);
+}
+
+#[tokio::test]
+async fn reverse_cache_requires_success_and_matching_address_family() {
+    let ip = Ipv4Addr::new(192, 0, 2, 72);
+    for (code, kind, should_cache) in [
+        (op::ResponseCode::NXDomain, rr::RecordType::A, false),
+        (op::ResponseCode::NoError, rr::RecordType::AAAA, false),
+        (op::ResponseCode::NoError, rr::RecordType::A, true),
+    ] {
+        let mut response = response_with_a(ip);
+        response.metadata.response_code = code;
+        let mut resolver = EnhancedResolver::from_clients(
+            vec![Arc::new(FixedClient { response })],
+            true,
+        );
+        resolver.reverse_lookup_cache = Some(Arc::new(RwLock::new(
+            lru_time_cache::LruCache::with_capacity(16),
+        )));
+        let request = test_query_with_type(kind);
+        let result = ClashResolver::exchange(&resolver, &request).await.unwrap();
+        assert_eq!(result.metadata.response_code, code);
+        assert_eq!(
+            ClashResolver::cached_for(&resolver, ip.into())
+                .await
+                .is_some(),
+            should_cache,
+            "{code:?} {kind:?}"
+        );
+    }
+}
+
+#[test]
+fn strict_node_preserves_signed_answers_and_refuses_authenticated_rewrites() {
+    let request = test_query_with_type(rr::RecordType::A);
+    let mut response = response_with_a(Ipv4Addr::new(192, 0, 2, 73));
+    let signature = rr::Record::from_rdata(
+        request.queries[0].name().clone(),
+        60,
+        rr::RData::Unknown {
+            code: rr::RecordType::RRSIG,
+            rdata: rr::rdata::NULL::with(vec![1]),
+        },
+    );
+    response.add_answer(signature.clone());
+    let original = response.clone();
+    EnhancedResolver::sanitize_proxy_node_answer(&request, &mut response).unwrap();
+    assert_eq!(response, original);
+    response.answers.pop();
+    response.add_answer(rr::Record::from_rdata(
+        rr::Name::from_utf8("unrelated.example.").unwrap(),
+        60,
+        rr::RData::A(rr::rdata::A(Ipv4Addr::new(192, 0, 2, 74))),
+    ));
+    for mode in ["rrsig", "ad", "cd", "do"] {
+        let mut request = request.clone();
+        let mut reply = response.clone();
+        match mode {
+            "rrsig" => {
+                reply.add_answer(signature.clone());
+            }
+            "ad" => reply.metadata.authentic_data = true,
+            "cd" => request.metadata.checking_disabled = true,
+            _ => {
+                request
+                    .edns
+                    .get_or_insert_with(op::Edns::new)
+                    .set_dnssec_ok(true);
+            }
+        }
+        let original = reply.clone();
+        assert!(
+            EnhancedResolver::sanitize_proxy_node_answer(&request, &mut reply)
+                .is_err(),
+            "{mode}"
+        );
+        assert_eq!(reply, original);
+    }
+}
