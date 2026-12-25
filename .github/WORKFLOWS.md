@@ -18,7 +18,7 @@
 | `candidate-validation.yml` | 仅由 Release 调用 | 三平台本地回环恢复与 Linux 容器互通验证 |
 | `release.yml`                        | 仅手动 `workflow_dispatch` | 验证已有签名标签或准备新版本。复用检查和构建，最终经环境审批后发布稳定版 |
 
-**重要事实**：普通 CI 在 master 上运行仍会重建 `latest` 预发布。正式版仅由 Release 手动入口发布。CI、Windows 网络回归、候选验证及吞吐检查均支持 Release 通过 `workflow_call` 固定候选 SHA 调用。远端写入和发行按 L3 处理。
+**重要事实**：手动运行 CI 默认只构建和检查。更新 `latest` 预发布需要向 `master` 推送或在 `master` 手动勾选 `refresh_latest`。Dependabot 合并后显式传入该选项。更新前会核对当前分支头，已过时的构建跳过发布。正式版仅由 Release 手动入口发布。CI、Windows 网络回归、候选验证及吞吐检查均支持 Release 通过 `workflow_call` 固定候选 SHA 调用。远端写入和发行按 L3 处理。
 
 仓库没有通用 AI 自动合并入口；Dependabot 专用 workflow 的凭据与权限不能授给未审查的 AI 任务。
 
@@ -27,6 +27,8 @@
 普通 PR 在 Linux、Windows 和 Intel Mac 做质量检查，按 `ci/compile-targets.json` 中未标记 `extended` 的 6 个目标执行 Clippy 和测试，跳过发行打包及二进制上传。将仓库 Actions 变量 `CI_FULL_MATRIX` 设为 `true` 后，新 PR 运行会恢复原来的 12 个目标、原生 ARM Mac 质量检查及打包。Windows ARM64 仍按 `no-test` 跳过目标测试。
 
 `master` 推送也使用 Intel Mac 做日常质量检查，手动构建、版本标签和正式候选使用 ARM Mac。以上构建均保留 12 个目标，包括两种原生 Mac 包。ARM Mac 排队仍可能影响完整构建。
+
+预发布仍先删除旧版再上传。上传失败可能使 `latest` 暂时不可用。确认 `master` 仍指向所需提交后，可在 CI 手动勾选 `refresh_latest` 重建。若仅有孤立的 `latest` 标签，清理步骤会报错，请先核对来源再处理。
 
 ### 手动发布正式版
 

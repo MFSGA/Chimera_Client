@@ -13,6 +13,11 @@ on:
         required: true
         type: string
   workflow_dispatch:
+    inputs:
+      refresh_latest:
+        description: "Update the latest prerelease after a successful master build"
+        type: boolean
+        default: false
   push:
     tags: ["v*"]
     branches: ["master"]
@@ -23,8 +28,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ inputs.candidate_sha && github.run_id || github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  # Validation-only dispatches must not displace a pending master publication.
+  group: ci-${{ (inputs.candidate_sha || (github.event_name == 'workflow_dispatch' && !inputs.refresh_latest)) && github.run_id || github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 defaults:
   run:
@@ -322,7 +328,9 @@ jobs:
 
   release:
     name: Release
-    if: github.workflow == 'CI' && github.event_name != 'pull_request' && github.ref == 'refs/heads/master' && !inputs.candidate_sha
+    if: >-
+      github.workflow == 'CI' && github.ref == 'refs/heads/master' && !inputs.candidate_sha &&
+      (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.refresh_latest))
     needs: [compile]
     runs-on: ubuntu-latest
     permissions:
@@ -356,13 +364,8 @@ jobs:
           "$BIN" -v > version.txt
           cat version.txt
 
-      - name: Clean git tag & release
-        run: |
-          gh release delete latest --cleanup-tag --yes --repo "$GITHUB_REPOSITORY" || true
-          # Move latest tag to current commit locally
-          git tag latest -f || true
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Set the local changelog tag
+        run: git tag -f latest "$GITHUB_SHA"
 
       - name: Generate a changelog
         uses: orhun/git-cliff-action@a9a95522b26fe6403f7bb24031f21fb573d0f5ff # main
@@ -373,7 +376,25 @@ jobs:
         env:
           GITHUB_REPO: ${{ github.repository }}
 
+      - name: Check master before replacing latest
+        id: latest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          head=$(git ls-remote --exit-code origin refs/heads/master | cut -f1)
+          if [[ "$head" != "$GITHUB_SHA" ]]; then
+            echo "::notice::master moved to $head. Skipping latest."
+            exit 0
+          fi
+          tag=$(git ls-remote origin refs/tags/latest)
+          if [[ -n "$tag" ]]; then
+            gh release delete latest --cleanup-tag --yes --repo "$GITHUB_REPOSITORY"
+          fi
+          echo "publish=true" >> "$GITHUB_OUTPUT"
+
       - name: Github nightly release
+        if: steps.latest.outputs.publish == 'true'
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
@@ -381,6 +402,7 @@ jobs:
           generate_release_notes: false
           body: ${{ steps.git-cliff.outputs.content }}
           tag_name: "latest"
+          target_commitish: ${{ github.sha }}
           files: |
             packages/*
             LICENSE*

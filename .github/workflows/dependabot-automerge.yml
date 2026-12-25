@@ -84,4 +84,4 @@ jobs:
 
           # Merges made with GITHUB_TOKEN do not start push workflows. Dispatch
           # CI explicitly so master still gets a release build and refreshed latest tag.
-          gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref master
+          gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref master -f refresh_latest=true
