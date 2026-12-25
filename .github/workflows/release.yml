@@ -5,13 +5,13 @@ on:
   workflow_dispatch:
     inputs:
       version_type:
-        description: "Resume a signed tag or bump the workspace version"
+        description: "Use an existing tag, a locally signed tag object, or bump the workspace version"
         required: true
         default: existing
         type: choice
-        options: [existing, patch, minor, major]
+        options: [existing, local, patch, minor, major]
       source:
-        description: "Signed vX.Y.Z or full commit SHA. Required for existing. Blank for a bump from master."
+        description: "local: signed tag object SHA for current master. existing: tag or commit SHA. Bump: blank for master."
         type: string
         required: false
 
@@ -50,8 +50,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_MODE: ${{ inputs.version_type }}
           RELEASE_SOURCE: ${{ inputs.source }}
-          RELEASE_GPG_KEY: ${{ inputs.version_type != 'existing' && secrets.RELEASE_GPG_KEY || '' }}
-          RELEASE_GPG_PASSPHRASE: ${{ inputs.version_type != 'existing' && secrets.RELEASE_GPG_PASSPHRASE || '' }}
+          RELEASE_GPG_KEY: ${{ inputs.version_type != 'existing' && inputs.version_type != 'local' && secrets.RELEASE_GPG_KEY || '' }}
+          RELEASE_GPG_PASSPHRASE: ${{ inputs.version_type != 'existing' && inputs.version_type != 'local' && secrets.RELEASE_GPG_PASSPHRASE || '' }}
           RELEASE_GPG_FINGERPRINT: ${{ vars.RELEASE_GPG_FINGERPRINT }}
           RELEASE_EMAIL: ${{ vars.RELEASE_EMAIL }}
         run: python3 ci/manual_release.py prepare
@@ -165,6 +165,7 @@ jobs:
           RELEASE_SHA: ${{ needs.prepare.outputs.sha }}
           PREVIOUS_TAG: ${{ needs.prepare.outputs.previous }}
           TAG_OBJECT: ${{ needs.prepare.outputs.tag_object }}
+          RELEASE_MODE: ${{ inputs.version_type }}
           PACKAGE_DIGEST: ${{ needs.verify.outputs.digest }}
           RELEASE_GPG_KEY: ${{ !needs.prepare.outputs.tag_object && secrets.RELEASE_GPG_KEY || '' }}
           RELEASE_GPG_PASSPHRASE: ${{ !needs.prepare.outputs.tag_object && secrets.RELEASE_GPG_PASSPHRASE || '' }}

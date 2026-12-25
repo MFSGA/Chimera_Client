@@ -44,6 +44,77 @@ class ReleaseTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "bad"):
                 r.verified_range("v1.2.2", SHA)
 
+    def test_history_exceptions_are_exact_and_exclude_tip(self):
+        old = sorted(r.UNSIGNED_HISTORY)
+        def records(endpoint):
+            commit = endpoint.split("/")[-1]
+            return dict(sha=commit, verification=dict(verified=commit == SHA,
+                                                      reason="valid" if commit == SHA else "unsigned"))
+        def check(chain, previous="v0.29.2", response=records):
+            with patch.object(r, "git", return_value="\n".join(chain)), \
+                    patch.object(r, "api", response):
+                r.verified_range(previous, chain[-1])
+        check(old + [SHA])
+        for bad in (old, old + ["b" * 40, SHA], [SHA, old[0]]):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                check(bad)
+        with self.assertRaises(ValueError):
+            check(old + [SHA], previous="v0.31.0")
+        for alternate in (dict(sha=SHA), dict(verification=dict(verified=False, reason="invalid")),
+                          dict(verification=dict(verified=None, reason="unsigned"))):
+            with self.subTest(alternate=alternate), self.assertRaises(ValueError):
+                check(old + [SHA], response=lambda path: records(path) | alternate)
+
+    def test_local_signed_candidate_uses_exact_master_and_no_signing_key(self):
+        obj_id = "c" * 40
+        def git(*args):
+            return "" if args[0] == "tag" else SHA
+        with patch.dict(os.environ, RELEASE_MODE="local", RELEASE_SOURCE=obj_id,
+                        GITHUB_SHA=SHA, GITHUB_REPOSITORY="org/repo"), \
+                patch.object(r, "git", git), patch.object(r, "workspace", return_value={
+                    "package": {"version": TAG[1:]}}), \
+                patch.object(r, "baseline", return_value=("v1.2.2", None)), \
+                patch.object(r, "verified_range") as verify, \
+                patch.object(r, "signed_object", return_value=obj_id) as signed, \
+                patch.object(r, "create_candidate") as create, patch.object(r, "summary"), \
+                patch.object(r, "output") as emit:
+            r.prepare()
+            signed.assert_called_once_with(obj_id, TAG, SHA)
+            verify.assert_called_once_with("v1.2.2", SHA)
+            create.assert_not_called()
+            self.assertEqual(emit.call_args.kwargs["tag_object"], obj_id)
+            self.assertEqual(emit.call_args.kwargs["sha"], SHA)
+
+    def test_publish_locally_signed_tag_only_after_validation(self):
+        obj_id = "c" * 40
+        record = dict(sha=obj_id, tag=TAG, object=dict(type="commit", sha=SHA),
+                      verification=dict(verified=True))
+        ref = dict(object=dict(type="tag", sha=obj_id))
+        with patch.dict(os.environ, RELEASE_MODE="local", GITHUB_SHA=SHA), \
+                patch.object(r, "git", return_value=""), \
+                patch.object(r, "api", side_effect=[record, {}, ref, record]) as api, \
+                patch.object(r, "signing") as signing:
+            self.assertEqual(r.ensure_tag(TAG, SHA, obj_id), obj_id)
+            self.assertEqual(api.call_args_list[1].args,
+                             ("git/refs", {"ref": "refs/tags/" + TAG, "sha": obj_id}))
+            signing.assert_not_called()
+        for wrong in (dict(sha="d" * 40), dict(tag="v0.0.1"), dict(verification=dict(verified=False)),
+                      dict(object=dict(type="tree", sha=SHA)), dict(object=dict(type="commit", sha="d" * 40))):
+            with self.subTest(wrong=wrong), patch.dict(os.environ, RELEASE_MODE="local", GITHUB_SHA=SHA), \
+                    patch.object(r, "git", return_value=""), \
+                    patch.object(r, "api", return_value=record | wrong) as api:
+                with self.assertRaises(ValueError):
+                    r.ensure_tag(TAG, SHA, obj_id)
+                api.assert_called_once_with("git/tags/" + obj_id)
+
+    def test_local_never_creates_ref_for_other_revision_or_bad_object_id(self):
+        for sha, obj_id in ((SHA, ""), (SHA, "../a"), ("b" * 40, "c" * 40)):
+            with patch.dict(os.environ, RELEASE_MODE="local", GITHUB_SHA=SHA), \
+                    patch.object(r, "git", return_value=""), patch.object(r, "api") as api:
+                with self.assertRaises(ValueError):
+                    r.ensure_tag(TAG, sha, obj_id)
+                api.assert_not_called()
+
     def test_immutable_tag(self):
         for expected, found in [("original", "different"), ("original", "")]:
             with patch.object(r, "git", return_value=found) as git, \
@@ -59,9 +130,9 @@ class ReleaseTests(unittest.TestCase):
             git.assert_called_once()
 
     def test_conflicting_tag(self):
-        ref = dict(object=dict(type="tag", sha="object"))
+        ref = dict(object=dict(type="tag", sha="c" * 40))
         for valid, target in [(False, SHA), (True, "wrong")]:
-            obj = dict(tag=TAG, object=dict(type="commit", sha=target),
+            obj = dict(sha="c" * 40, tag=TAG, object=dict(type="commit", sha=target),
                        verification=dict(verified=valid))
             with patch.object(r, "api", side_effect=[ref, obj]), self.assertRaises(ValueError):
                 r.tag_object(TAG, SHA)

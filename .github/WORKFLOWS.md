@@ -37,13 +37,16 @@
 | version_type | source | 行为 |
 | --- | --- | --- |
 | `existing`（默认） | 已签名标签，如 `v0.30.1`，或它指向的完整 40 位提交 SHA | 核对标签签名、提交和工作区版本。保留原标签，不需要发行分支或私钥 |
+| `local` | 本机签署并上传的附注标签对象 SHA（40 位） | 校验对象签名、版本和本次 master SHA。无需上传私钥。仅在检查与环境审批后创建公开标签引用 |
 | `patch` / `minor` / `major` | 留空采用本次 master SHA，也可以填 master 历史中的完整 SHA 或已签名版本标签 | 取工作区和全部正式格式标签的最大版本后升版。只更新工作区及继承版本的本地锁文件条目，不变更 vendor 或注册表依赖 |
 
 1. 首次启用需要配置 GitHub Environments。将 `release-signing` 和 `release` 的部署来源限定为 `master`。在 `release` 指定维护者为 Required reviewers，禁止管理员绕过。缺少匹配的审批记录会阻断发布。独立审查仍按 [治理规范](../docs/ai-development-governance.md) 针对候选最终 SHA 进行，维护者核查审查记录、实际 required checks 及保护规则。若另有仅认可候选 SHA 的检查，需在审批前单独满足。
-2. 新升版还需在两个受保护环境分别配置专用发行身份。环境变量 `RELEASE_EMAIL` 和 `RELEASE_GPG_FINGERPRINT` 分别为 GitHub 已验证邮箱和 40 位密钥指纹。环境 Secret `RELEASE_GPG_KEY` 为 ASCII 装甲的专用签名私钥，`RELEASE_GPG_PASSPHRASE` 为口令。公钥须已登记到对应 GitHub 身份。限制签名环境的使用者，切勿上传个人日常私钥。已签名标签路径不用配置这些值。工作流使用作业级 `GITHUB_TOKEN`，无需管理员 PAT。
-3. 自动升版在独立 Git 索引签名，通过 [Git 数据库 API](https://docs.github.com/en/rest/git/commits#create-a-commit) 写入对象并比对 SHA，不推分支。已发布的最高稳定版本为签名检查基线。对新增提交逐个核查 GitHub Verified，包含分叉历史。旧的未签名升版提交 `15e9d651` 仍在 master 历史内，从该历史直接升版会被拒绝。不会自动采纳签名例外。恢复独立签名的 `v0.30.1` 不包含此提交。
+2. 使用 `patch`、`minor` 或 `major` 自动升版时，需在两个受保护环境分别配置专用发行身份。环境变量 `RELEASE_EMAIL` 和 `RELEASE_GPG_FINGERPRINT` 分别为 GitHub 已验证邮箱和 40 位密钥指纹。环境 Secret `RELEASE_GPG_KEY` 为 ASCII 装甲的专用签名私钥，`RELEASE_GPG_PASSPHRASE` 为口令。公钥须已登记到对应 GitHub 身份。限制签名环境的使用者，切勿上传个人日常私钥。已签名标签路径不用配置这些值。工作流使用作业级 `GITHUB_TOKEN`，无需管理员 PAT。
+3. 自动升版在独立 Git 索引签名，通过 [Git 数据库 API](https://docs.github.com/en/rest/git/commits#create-a-commit) 写入对象并比对 SHA，不推分支。已发布的最高稳定版本为签名检查基线。对新增提交逐个核查 GitHub Verified，包含分叉历史。以 `v0.29.2` 为基线时，仅允许历史升版 `15e9d651` 和 Actions 升级 `19e301a3` 的精确完整 SHA 返回 `unsigned`，并单独记录。两者均不能作为发行候选。其他未签名提交、无效签名、无法核实的提交或标签仍会阻断。下一稳定版发布后不再适用这两条例外。
 4. Release 直接调用 CI、Windows 网络回归、候选验证和吞吐测试。12 个平台只构建一次，Linux CLI 版本由隔离作业运行检查。核对工作流摘要中的 SHA、制品、独立审查及回滚依据后，在 **Review deployments → release** 的评论中粘贴摘要里的整行 `vX.Y.Z 完整SHA 制品清单SHA256` 再批准。签名标签由发布作业按需创建，后续发布在同一工作流内完成，不依赖 [GITHUB_TOKEN 的 push 触发其他工作流](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow)。
 5. 先创建草稿，12 个平台包、`LICENSE`、`version.txt` 及 `sha256sums.txt` 共 15 份资产的远端 SHA-256 全部匹配后才公开。该流程不更新 master 和 `latest`，不改写已有标签或正式版。新版 CI 的普通 `v*` 推送仅构建和检查。旧提交内嵌的工作流不随 master 更新，**不要重跑旧标签的旧 CI 来代替新入口**。
+
+使用 `local` 时，先将版本清单和锁文件同步到准备发行的 master 提交。用本机签名密钥创建指向该提交的 Git 附注标签并核签。通过 Git 数据库的 `POST git/tags` 仅上传对象，保留签署人、UTC 时间和含签名的完整消息。确认返回的对象 SHA 与本地一致且 GitHub 验签通过。将该对象 SHA 交给 Release 的 `source`，无需推送标签引用或配置发行私钥。标签名、目标提交和签名在准备与正式发布时均会核实。若标签已经公开，可使用 `existing` 验证同一版本。两种方式均保留环境审批。
 
 失败恢复优先在原运行选择 **Re-run failed jobs**。Dashboard 和已验证资产保留 7 天。成功的准备作业固定版本和 SHA，重跑整个升版流程会阻止重复计算版本。已有草稿时只续传同一 SHA 和相同摘要清单中缺少的文件。若上传故障留下 `starter` 状态的空文件，流程会暂停。由维护者核实后单独清理该占位文件，再续跑原作业。重新构建可能因归档时间等导致摘要不同，此时必须人工核查，不能覆盖或拼接。若尚无草稿、原运行已取消且签名标签存在，可用 `existing` 重新验证。回滚工作流变更须独立审查后撤销对应提交，已公开的版本需另行处理。
 

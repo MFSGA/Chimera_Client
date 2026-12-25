@@ -18,6 +18,13 @@ VERSION = r"(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)"
 SHA = r"[a-f0-9]{40}"
 PACKAGES = Path("packages")
 
+# Owner-accepted unsigned history on master. No other reason, candidate tip or
+# later stable baseline can use this exception.
+UNSIGNED_HISTORY = frozenset({
+    "15e9d6515ce53d8da7f7a32b40821b1bb68ade8b",  # v0.30.0 version bump
+    "19e301a3c551264389fb5330ed05c8c9989204e7",  # Actions updates, #161
+})
+
 
 def require(ok, message):
     if not ok:
@@ -166,21 +173,37 @@ def create_candidate(source, tag):
 def verified_range(previous, sha):
     commits = git("rev-list", "--reverse", f"{previous}..{sha}").splitlines()
     require(commits and sha in commits, "no new commits since last stable release")
+    accepted = []
     for commit in commits:
         record = api("git/commits/" + commit)
-        require(record["sha"] == commit and record["verification"]["verified"] is True,
+        require(record["sha"] == commit, f"GitHub returned a different commit for {commit}")
+        verification = record["verification"]
+        if (previous == "v0.29.2" and commit != sha and commit in UNSIGNED_HISTORY
+                and verification.get("verified") is False
+                and verification.get("reason") == "unsigned"):
+            accepted.append(commit)
+            print(f"::notice::Accepted historical unsigned commit {commit}")
+            continue
+        require(verification["verified"] is True,
                 f"GitHub signature missing or unverified for {commit}")
-    print(f"Verified {len(commits)} commits since {previous}")
+    print(f"Verified {len(commits) - len(accepted)} commits since {previous}, "
+          f"{len(accepted)} unsigned historical exceptions")
+
+
+def signed_object(obj_id, tag, sha):
+    """Validate a locally signed annotated tag before creating any public ref."""
+    require(re.fullmatch(SHA, obj_id), "expected full tag object SHA")
+    obj = api("git/tags/" + obj_id)
+    require(obj["sha"] == obj_id and obj["tag"] == tag and obj["object"]["type"] == "commit"
+            and obj["object"]["sha"] == sha and obj["verification"]["verified"] is True,
+            f"unverified or conflicting tag {tag}")
+    return obj_id
 
 
 def tag_object(tag, sha):
     ref = api(f"git/ref/tags/{tag}")["object"]
     require(ref["type"] == "tag", "expected an annotated tag")
-    obj = api("git/tags/" + ref["sha"])
-    require(obj["tag"] == tag and obj["object"]["type"] == "commit"
-            and obj["object"]["sha"] == sha and obj["verification"]["verified"] is True,
-            f"unverified or conflicting tag {tag}")
-    return ref["sha"]
+    return signed_object(ref["sha"], tag, sha)
 
 
 def releases():
@@ -206,6 +229,8 @@ def baseline(tag):
 def prepare():
     mode, source = os.environ["RELEASE_MODE"], os.environ["RELEASE_SOURCE"]
     tags = git("tag", "--list", "v*").splitlines()
+    if mode == "local":
+        obj_id, source = source, os.environ["GITHUB_SHA"]
     if not source and mode != "existing":
         source = os.environ["GITHUB_SHA"]
     require(re.fullmatch(SHA, source) or re.fullmatch("v" + VERSION, source, re.ASCII),
@@ -216,7 +241,12 @@ def prepare():
     current = workspace(sha)["package"]["version"]
     semver(current)
     obj = ""
-    if mode == "existing":
+    if mode == "local":
+        tag = "v" + current
+        obj = signed_object(obj_id, tag, sha)
+        if tag in tags:
+            require(tag_object(tag, sha) == obj, "signed tag object changed")
+    elif mode == "existing":
         tag = "v" + current
         require(tag in tags and source in (sha, tag), "signed tag and Cargo version must match")
         obj = tag_object(tag, sha)
@@ -231,12 +261,12 @@ def prepare():
         tag = bump(mode, current, tags)
     previous, draft = baseline(tag)
     require(not draft or mode == "existing", "resume the existing signed tag instead")
-    if mode == "existing" or sha != git("rev-parse", f"{previous}^{{commit}}"):
+    if mode in ("local", "existing") or sha != git("rev-parse", f"{previous}^{{commit}}"):
         verified_range(previous, sha)
     else:
         base = api("git/commits/" + sha)
         require(base["sha"] == sha and base["verification"]["verified"] is True, "unverified base")
-    if mode != "existing":
+    if mode not in ("existing", "local"):
         sha = create_candidate(sha, tag)
     targets = json.loads(Path("ci/compile-targets.json").read_text())
     require(len({t["target"] for t in targets}) == len(targets) == 12, "invalid target set")
@@ -314,10 +344,18 @@ def approved(reviews, tag, sha, checksum):
 
 def ensure_tag(tag, sha, expected):
     ref = f"refs/tags/{tag}"
+    local = os.environ.get("RELEASE_MODE") == "local"
+    if local:
+        require(sha == os.environ["GITHUB_SHA"], "local tag must target the workflow revision")
+        signed_object(expected, tag, sha)
     if git("ls-remote", "--refs", "origin", ref):
         actual = tag_object(tag, sha)
         require(not expected or expected == actual, "signed tag object changed")
         return actual
+    if local:
+        api("git/refs", dict(ref=ref, sha=expected))
+        require(tag_object(tag, sha) == expected, "remote tag object mismatch")
+        return expected
     require(not expected, "existing tag disappeared")
     with signing() as (config, env):
         git(*config, "tag", "-s", tag, "-m", f"Chimera Client {tag}", sha, env=env)
