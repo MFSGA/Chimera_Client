@@ -8,14 +8,14 @@
 
 | 文件                                 | 现有触发器                                                   | 实际重点与限制                                                                                                                                                                                |
 | ------------------------------------ | ------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `ci.yml` — CI                        | push/PR 到 `master`；`v*` tag push；手工 `workflow_dispatch` | Dashboard 在 Ubuntu 从 `clash-dashboard/.node-version` 与 `package.json` 读取 Node.js/pnpm 版本，执行 frozen install、lint、build 并上传 `dist/`；Rust quality 下载产物后在 Ubuntu/Windows/macOS 跑 Clippy 与 LAN proxy；compile 依赖 dashboard+quality，按目标平台交叉编译；release 依赖 compile |
-| `coverage.yml`                       | 以 YAML 为准的 push/PR                                       | 覆盖率独立作业；并不等价于全功能/全平台验证                                                                                                                                                   |
+| `ci.yml` — CI                        | push/PR 到 `master`；`v*` tag push；手工 `workflow_dispatch` | Dashboard 在 Ubuntu 从 `clash-dashboard/.node-version` 与 `package.json` 读取 Node.js/pnpm 版本，执行 frozen install、lint、build 并上传 `dist/`；Rust quality 下载产物后在 Ubuntu/Windows 跑 Clippy 与 LAN proxy；compile 依赖 dashboard+quality，按目标平台交叉编译；release 依赖 compile |
+| `coverage.yml`                       | 以 YAML 为准的 push/PR                                       | Linux 和 Windows 的独立覆盖率作业                                                                                                                                                   |
 | `windows-network-regression.yml`     | `master` 上相关路径 push/PR、手动                            | Windows 上的 TCP/UDP loopback、pool/selector/dispatcher 回归；触发路径包含 Rust 工具链读取器；代码明确不做特权 TUN/NIC 真实变更                                                                 |
 | `proxy-throughput.yml` | 指定路径 PR、`throughput` 分支和 `v*` 标签推送、手动、Release 调用 | 统一使用 `--release --locked`。默认功能的 CLI 配合全功能库测试，检查 VLESS、吞吐和 Hysteria2 断网重连。每组必须实际通过测试，吞吐记录须有正数次数和字节数。 |
 | `macos-build.yml`                    | 手工                                                         | 独立 macOS 构建入口；先按 Dashboard 版本文件和 `package.json` 设置 Node.js/pnpm，再构建 Dashboard 资源                                                                                           |
 | `spell-check.yml`、`email-check.yml` | PR                                                           | 拼写与 Commit 邮箱检查，检查结果不得忽略                                                                                                                                                      |
 | `dependabot-automerge.yml`           | CI `workflow_run: completed`                                 | **只处理通过 CI 的 Dependabot PR**；二次核对作者、HEAD SHA、base、所有 PR checks，然后 rebase merge 并手工 dispatch CI                                                                        |
-| `candidate-validation.yml` | 仅由 Release 调用 | 三平台本地回环恢复与 Linux 容器互通验证 |
+| `candidate-validation.yml` | 仅由 Release 调用 | Linux 和 Windows 本地回环恢复与 Linux 容器互通验证 |
 | `release.yml`                        | 仅手动 `workflow_dispatch` | 验证已有签名标签或准备新版本。复用检查和构建，最终经环境审批后发布稳定版 |
 
 **重要事实**：手动运行 CI 默认只构建和检查。更新 `latest` 预发布需要向 `master` 推送或在 `master` 手动勾选 `refresh_latest`。Dependabot 合并后显式传入该选项。更新前会核对当前分支头，已过时的构建跳过发布。正式版仅由 Release 手动入口发布。CI、Windows 网络回归、候选验证及吞吐检查均支持 Release 通过 `workflow_call` 固定候选 SHA 调用。远端写入和发行按 L3 处理。
@@ -24,9 +24,9 @@
 
 ### 日常检查和全量构建
 
-普通 PR 在 Linux、Windows 和 Intel Mac 做质量检查，按 `ci/compile-targets.json` 中未标记 `extended` 的 6 个目标执行 Clippy 和测试，跳过发行打包及二进制上传。将仓库 Actions 变量 `CI_FULL_MATRIX` 设为 `true` 后，新 PR 运行会恢复原来的 12 个目标、原生 ARM Mac 质量检查及打包。Windows ARM64 仍按 `no-test` 跳过目标测试。
+暂时仅在 Linux 和 Windows 上执行质量检查、PR 测试、覆盖率和发行候选回环测试。普通 PR 从 `ci/compile-targets.json` 选择 5 个非扩展目标，跳过发行打包和二进制上传。将仓库 Actions 变量 `CI_FULL_MATRIX` 设为 `true` 时，PR 构建并打包 10 个非 Mac 目标，其中 Windows ARM64 按 `no-test` 跳过目标测试。
 
-`master` 推送也使用 Intel Mac 做日常质量检查，手动构建、版本标签和正式候选使用 ARM Mac。以上构建均保留 12 个目标，包括两种原生 Mac 包。ARM Mac 排队仍可能影响完整构建。
+`master` 推送、手动 CI、版本标签及正式候选均保留 12 个构建目标。macOS 仅构建和打包 Intel 与 ARM64 两份归档，正式发行仍在 Linux 校验归档内容与来源。完整构建仍可能等待 Mac 机器。恢复 Mac 测试时可单独撤销暂停测试的提交。
 
 预发布仍先删除旧版再上传。上传失败可能使 `latest` 暂时不可用。确认 `master` 仍指向所需提交后，可在 CI 手动勾选 `refresh_latest` 重建。若仅有孤立的 `latest` 标签，清理步骤会报错，请先核对来源再处理。
 
@@ -53,7 +53,7 @@
 
 - **Dashboard**：CI、macOS build 和吞吐 workflow 复用 `.github/actions/setup-dashboard/action.yml`，从 `clash-dashboard/.node-version` 和 `package.json` 的 `packageManager` 读取 Node.js/pnpm 版本并执行 frozen install、按需 lint/build；Dashboard job 完成后把 `dist/` 交给 quality / compile。Nix 开发环境和 package 会校验锁定的 Node.js/pnpm 包版本与这两个来源一致。`clash-lib/build.rs` 只校验并追踪已构建资源，不运行 Node.js/pnpm；未启用 `dashboard` 时不需要前端产物。只代表构建阶段通过，不能证明与真实 Proxy/TUN 交互。
 - **Actions 固定**：工作流第三方 action 使用完整提交 SHA；有对应 release tag 或分支时在行尾标注；Dependabot 每日检查 GitHub Actions 更新。
-- **Rust quality**：所有 Rust workflow 从 `rust-toolchain.toml` 读取固定工具链版本；`cargo fmt --all -- --check` 与 CLI feature 转发检查（均仅 Linux），`cargo clippy -p clash-lib --all-targets --all-features -- -D warnings`（Linux、Windows、macOS）及 LAN proxy 集成测试。查 job 时同时确认平台与选中的 feature。
+- **Rust quality**：所有 Rust workflow 从 `rust-toolchain.toml` 读取固定工具链版本；`cargo fmt --all -- --check` 与 CLI feature 转发检查（均仅 Linux），`cargo clippy -p clash-lib --all-targets --all-features -- -D warnings`（Linux、Windows）及 LAN proxy 集成测试。查 job 时同时确认平台与选中的 feature。
 - **Rust cache**：直接使用 `actions/cache` 的 quality、compile、coverage、macOS build 和 Windows network job 按操作系统/目标、Rust 版本、`Cargo.lock`、Cargo 清单与 `.cargo/config.toml` 区分缓存；吞吐工作流使用 rust-cache action 自带的工具链与锁文件键。
 - **Compile**：多个 Linux/Windows/macOS 目标、部分 `cross`/不同 feature，`no-test` 与 PR 条件使某些目标不会运行测试。构建成功不等于真实运行或网卡/TUN 权限验证通过。
 - **Windows network**：测试明确使用本地 loopback；不覆盖真实 NIC 修改、安装网络驱动或生产路由权限。

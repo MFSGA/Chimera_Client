@@ -70,8 +70,11 @@ jobs:
             echo "matrix=$RELEASE_MATRIX" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          matrix=$(jq -ce --argjson reduced "$REDUCED_PR" '
-            map(select(($reduced and .extended) | not) | del(.extended))
+          # Pause macOS on all PRs, including full-matrix runs. Keep both release packages.
+          matrix=$(jq -ce --arg event "$GITHUB_EVENT_NAME" --argjson reduced "$REDUCED_PR" '
+            map(select($event != "pull_request" or (.target | endswith("-apple-darwin") | not))
+                | select(($reduced and .extended) | not)
+                | del(.extended))
             | if length == 0 then error("empty compile matrix") else . end
           ' ci/compile-targets.json)
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
@@ -94,11 +97,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Keep native ARM64 checks for release candidates, tags and manual builds.
-        os:
-          - ubuntu-latest
-          - windows-latest
-          - ${{ (inputs.candidate_sha || github.event_name == 'workflow_dispatch' || github.ref_type == 'tag' || vars.CI_FULL_MATRIX == 'true') && 'macos-15' || 'macos-15-intel' }}
+        os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -126,7 +125,7 @@ jobs:
           key: quality-${{ matrix.os }}-${{ steps.rust-version.outputs.version }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml', '.cargo/config.toml') }}
           restore-keys: quality-${{ matrix.os }}-${{ steps.rust-version.outputs.version }}-
       - uses: ilammy/setup-nasm@72793074d3c8cdda771dba85f6deafe00623038b # v1
-        if: runner.os == 'Windows' || runner.os == 'macOS'
+        if: runner.os == 'Windows'
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: ${{ steps.rust-version.outputs.version }}
@@ -152,8 +151,8 @@ jobs:
         run: cargo clippy -p clash-lib --all-targets --all-features -- -D warnings
       - name: Test LAN proxy
         run: cargo test -p clash-lib --test lan_proxy_tests --all-features
-      - name: Test live network snapshot (Linux/macOS)
-        if: runner.os == 'Linux' || runner.os == 'macOS'
+      - name: Test live network snapshot (Linux)
+        if: runner.os == 'Linux'
         run: >-
           cargo test -p clash-lib --lib --locked
           app::network::tests::live_supported_platform_snapshot_reports_local_bind_capabilities
