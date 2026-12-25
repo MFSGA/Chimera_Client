@@ -730,8 +730,127 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod throughput_config {
+    const CONTAINER_PORT: u16 = 10002;
+
+    pub(super) fn client_config(
+        server: &str,
+        socks_port: u16,
+        mmdb: &str,
+        websocket: bool,
+    ) -> String {
+        let extra = if websocket {
+            r#"    network: ws
+    ws-opts:
+      path: /
+      headers:
+        Host: example.org"#
+        } else {
+            ""
+        };
+        format!(
+            r#"
+socks-port: {socks_port}
+bind-address: 127.0.0.1
+mmdb: "{mmdb}"
+mode: rule
+log-level: error
+proxies:
+  - name: proxy
+    type: trojan
+    server: {server}
+    port: {CONTAINER_PORT}
+    tls: true
+    sni: example.org
+    password: example
+    skip-cert-verify: true
+    udp: false
+{extra}
+rules:
+  - MATCH,proxy
+"#,
+        )
+    }
+
+    pub(super) const TROJAN_WS_SERVER_CONFIG: &str = r#"{
+    "run_type": "server",
+    "local_addr": "0.0.0.0",
+    "local_port": 10002,
+    "disable_http_check": true,
+    "password": ["example"],
+    "websocket": {"enabled": true, "path": "/", "host": "example.org"},
+    "ssl": {"verify": true, "cert": "/fullchain.pem", "key": "/privkey.pem", "sni": "example.org"}
+}"#;
+
+    pub(super) const TROJAN_TCP_SERVER_CONFIG: &str = r#"{
+    "run_type": "server",
+    "local_addr": "0.0.0.0",
+    "local_port": 10002,
+    "disable_http_check": true,
+    "password": ["example"],
+    "ssl": {
+        "verify": true,
+        "cert": "/fullchain.pem",
+        "key": "/privkey.pem",
+        "sni": "example.org"
+    }
+}"#;
+
+    #[tokio::test]
+    async fn client_hello_matches_trojan_go_sni() {
+        use crate::config::{def::Config, internal::proxy::OutboundProxyProtocol};
+
+        crate::setup_default_crypto_provider();
+        for (websocket, server_json) in [
+            (false, TROJAN_TCP_SERVER_CONFIG),
+            (true, TROJAN_WS_SERVER_CONFIG),
+        ] {
+            let server: serde_json::Value =
+                serde_json::from_str(server_json).unwrap();
+            let expected = server["ssl"]["sni"].as_str().unwrap();
+            let yaml = client_config("192.0.2.1", 1080, "Country.mmdb", websocket);
+            let config: Config = yaml.parse().expect("valid throughput config");
+            let proxies = config.proxy.unwrap();
+            let [OutboundProxyProtocol::Trojan(proxy)] = proxies.as_slice() else {
+                panic!("expected one Trojan proxy");
+            };
+            assert_eq!(proxy.common_opts.server, "192.0.2.1");
+            assert_eq!(proxy.network.as_deref(), websocket.then_some("ws"));
+
+            let handler = super::Handler::try_from(proxy);
+            if websocket && !cfg!(feature = "ws") {
+                let err = handler.expect_err("WS must require its feature");
+                assert!(err.to_string().contains("requires ws feature"));
+                continue;
+            }
+            let handler = handler.unwrap();
+            // An IP dial target must not suppress the server's required TLS name.
+            let (client, peer) = tokio::io::duplex(8192);
+            let accept = tokio_rustls::LazyConfigAcceptor::new(
+                rustls::server::Acceptor::default(),
+                peer,
+            );
+            let session = crate::session::Session::default();
+            let hello = tokio::select! {
+                start = accept => start.expect("read TLS ClientHello"),
+                _ = handler.inner_proxy_stream(Box::new(client), &session, false) => {
+                    panic!("Trojan handshake ended before ClientHello");
+                }
+                _ = tokio::time::sleep(std::time::Duration::from_secs(3)) => {
+                    panic!("timed out waiting for TLS ClientHello");
+                }
+            };
+            assert_eq!(hello.client_hello().server_name(), Some(expected));
+        }
+    }
+}
+
 #[cfg(all(test, docker_test, throughput_test))]
 mod e2e {
+    use super::throughput_config::{
+        TROJAN_TCP_SERVER_CONFIG, TROJAN_WS_SERVER_CONFIG, client_config,
+    };
     use crate::{
         proxy::utils::test_utils::{
             config_helper,
@@ -746,65 +865,12 @@ mod e2e {
         tests::initialize,
     };
 
-    const CONTAINER_PORT: u16 = 10002;
     const E2E_PAYLOAD_BYTES: usize = 32 * 1024 * 1024; // 32 MB
 
-    fn base_config(server: &str, port: u16, socks_port: u16, extra: &str) -> String {
-        let mmdb = config_helper::test_config_base_dir()
-            .join("Country.mmdb")
-            .to_str()
-            .unwrap()
-            .to_owned();
-        format!(
-            r#"
-socks-port: {socks_port}
-bind-address: 127.0.0.1
-mmdb: "{mmdb}"
-mode: rule
-log-level: error
-proxies:
-  - name: proxy
-    type: trojan
-    server: {server}
-    port: {port}
-    password: example
-    skip-cert-verify: true
-    udp: false
-{extra}
-rules:
-  - MATCH,proxy
-"#,
-            socks_port = socks_port,
-            mmdb = mmdb,
-            server = server,
-            port = port,
-            extra = extra,
-        )
+    fn base_config(server: &str, socks_port: u16, websocket: bool) -> String {
+        let mmdb = config_helper::test_config_base_dir().join("Country.mmdb");
+        client_config(server, socks_port, mmdb.to_str().unwrap(), websocket)
     }
-
-    const TROJAN_WS_SERVER_CONFIG: &str = r#"{
-    "run_type": "server",
-    "local_addr": "0.0.0.0",
-    "local_port": 10002,
-    "disable_http_check": true,
-    "password": ["example"],
-    "websocket": {"enabled": true, "path": "/", "host": "example.org"},
-    "ssl": {"verify": true, "cert": "/fullchain.pem", "key": "/privkey.pem", "sni": "example.org"}
-}"#;
-
-    const TROJAN_TCP_SERVER_CONFIG: &str = r#"{
-    "run_type": "server",
-    "local_addr": "0.0.0.0",
-    "local_port": 10002,
-    "disable_http_check": true,
-    "password": ["example"],
-    "ssl": {
-        "verify": true,
-        "cert": "/fullchain.pem",
-        "key": "/privkey.pem",
-        "sni": "example.org"
-    }
-}"#;
 
     async fn get_tcp_runner() -> anyhow::Result<DockerTestRunner> {
         let test_config_dir = config_helper::test_config_base_dir();
@@ -859,8 +925,7 @@ rules:
         let server = container.container_ip().unwrap_or(LOCAL_ADDR.to_owned());
         let gateway_ip = container.docker_gateway_ip();
 
-        let extra = r#"    tls: true"#;
-        let config = base_config(&server, CONTAINER_PORT, socks_port, extra);
+        let config = base_config(&server, socks_port, false);
 
         container
             .run_and_cleanup(async move {
@@ -891,8 +956,7 @@ rules:
         let server = container.container_ip().unwrap_or(LOCAL_ADDR.to_owned());
         let gateway_ip = container.docker_gateway_ip();
 
-        let extra = r#"    tls: true"#;
-        let config = base_config(&server, CONTAINER_PORT, socks_port, extra);
+        let config = base_config(&server, socks_port, false);
 
         container
             .run_and_cleanup(async move {
@@ -922,13 +986,7 @@ rules:
         let server = container.container_ip().unwrap_or(LOCAL_ADDR.to_owned());
         let gateway_ip = container.docker_gateway_ip();
 
-        let extra = r#"    tls: true
-    network: ws
-    ws-opts:
-      path: /
-      headers:
-        Host: example.org"#;
-        let config = base_config(&server, CONTAINER_PORT, socks_port, extra);
+        let config = base_config(&server, socks_port, true);
 
         container
             .run_and_cleanup(async move {
