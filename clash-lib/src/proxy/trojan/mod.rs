@@ -816,6 +816,7 @@ rules:
                 panic!("expected one Trojan proxy");
             };
             assert_eq!(proxy.common_opts.server, "192.0.2.1");
+            assert_eq!(proxy.sni.as_deref(), Some(expected));
             assert_eq!(proxy.network.as_deref(), websocket.then_some("ws"));
 
             let handler = super::Handler::try_from(proxy);
@@ -834,8 +835,16 @@ rules:
             let session = crate::session::Session::default();
             let hello = tokio::select! {
                 start = accept => start.expect("read TLS ClientHello"),
-                _ = handler.inner_proxy_stream(Box::new(client), &session, false) => {
-                    panic!("Trojan handshake ended before ClientHello");
+                result = handler.inner_proxy_stream(Box::new(client), &session, false) => {
+                    if cfg!(any(feature = "aws-lc-rs", feature = "ring"))
+                        || rustls::crypto::CryptoProvider::get_default().is_some()
+                    {
+                        panic!("Trojan handshake ended before ClientHello");
+                    }
+                    let error = result.err().expect("a provider is required");
+                    assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+                    assert!(error.to_string().contains("CryptoProvider"));
+                    continue;
                 }
                 _ = tokio::time::sleep(std::time::Duration::from_secs(3)) => {
                     panic!("timed out waiting for TLS ClientHello");

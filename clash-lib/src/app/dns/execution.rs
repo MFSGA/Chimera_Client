@@ -152,7 +152,7 @@ impl DnsStrictPinnedWireTransport {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, any(feature = "aws-lc-rs", feature = "ring")))]
     pub(crate) fn with_test_tls_root_store(
         mut self,
         tls_root_store: Arc<rustls::RootCertStore>,
@@ -275,6 +275,7 @@ async fn exchange_strict_wire_observed(
         iface: None,
         proxy: outbound,
         ecs: None,
+        #[cfg(any(feature = "aws-lc-rs", feature = "ring"))]
         doh_path: server.doh_path.clone(),
         fw_mark: None,
         rule_dispatch: None,

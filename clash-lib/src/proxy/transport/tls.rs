@@ -50,6 +50,16 @@ impl VerifyNameOverride {
             .transpose()
             .map_err(map_io_error)?;
 
+        // In library builds a caller may install its own provider. With
+        // neither a compiled nor an installed provider the verifier panics.
+        #[cfg(not(any(feature = "aws-lc-rs", feature = "ring")))]
+        if rustls::crypto::CryptoProvider::get_default().is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "TLS requires aws-lc-rs, ring or an installed rustls CryptoProvider",
+            ));
+        }
+
         Ok(Self {
             inner: DefaultTlsVerifier::new(fingerprint, skip),
             verify_name,
@@ -370,8 +380,13 @@ mod tests {
         assert_eq!(client.sni, "sni.example.com");
         assert_eq!(client.verify_name.as_deref(), Some("verify.example.com"));
 
-        let verifier = VerifyNameOverride::new(None, false, client.verify_name)
-            .expect("verify name should parse");
+        let verifier = VerifyNameOverride::new(None, false, client.verify_name);
+        #[cfg(not(any(feature = "aws-lc-rs", feature = "ring")))]
+        if rustls::crypto::CryptoProvider::get_default().is_none() {
+            assert_eq!(verifier.unwrap_err().kind(), io::ErrorKind::Unsupported);
+            return;
+        }
+        let verifier = verifier.expect("verify name should parse");
 
         assert_eq!(
             verifier.verify_name,

@@ -917,6 +917,7 @@ pub struct Opts {
     pub iface: Option<OutboundInterface>,
     pub proxy: Arc<dyn OutboundHandler>,
     pub ecs: Option<EdnsClientSubnet>,
+    #[cfg(any(feature = "aws-lc-rs", feature = "ring"))]
     pub doh_path: Option<String>,
     pub fw_mark: Option<u32>,
     /// When set, upstream dials consult the rule engine. Only populated for
@@ -949,15 +950,15 @@ enum DnsConfig {
         url::Host<String>,
         Option<OutboundInterface>,
         Arc<dyn OutboundHandler>,
-        FwMark,
+        #[cfg(any(feature = "aws-lc-rs", feature = "ring"))] FwMark,
     ),
     Https(
         net::SocketAddr,
         url::Host<String>,
-        String,
         Option<OutboundInterface>,
         Arc<dyn OutboundHandler>,
-        FwMark,
+        #[cfg(any(feature = "aws-lc-rs", feature = "ring"))] String,
+        #[cfg(any(feature = "aws-lc-rs", feature = "ring"))] FwMark,
     ),
 }
 
@@ -1000,7 +1001,7 @@ impl Display for DnsConfig {
                 write!(f, "via proxy: {}", proxy.name())?;
                 Ok(())
             }
-            DnsConfig::Tls(addr, host, iface, proxy, _) => {
+            DnsConfig::Tls(addr, host, iface, proxy, ..) => {
                 write!(f, "TLS: {}:{} ", addr.ip(), addr.port())?;
                 if let Some(iface) = iface {
                     write!(f, "bind: {iface} ")?;
@@ -1008,7 +1009,7 @@ impl Display for DnsConfig {
                 write!(f, "host: {host}")?;
                 write!(f, "via proxy: {}", proxy.name())
             }
-            DnsConfig::Https(addr, host, _, iface, proxy, _) => {
+            DnsConfig::Https(addr, host, iface, proxy, ..) => {
                 write!(f, "HTTPS: {}:{} ", addr.ip(), addr.port())?;
                 if let Some(iface) = iface {
                     write!(f, "bind: {iface} ")?;
@@ -1067,7 +1068,7 @@ impl DnsClient {
                 DnsConfig::Udp(_, iface, ..)
                 | DnsConfig::Tcp(_, iface, ..)
                 | DnsConfig::Tls(_, _, iface, ..)
-                | DnsConfig::Https(_, _, _, iface, ..) => iface,
+                | DnsConfig::Https(_, _, iface, ..) => iface,
             };
             if let Some(saved) = iface {
                 *iface = crate::app::net::resolve_outbound_interface(Some(
@@ -1384,6 +1385,7 @@ impl DnsClient {
                     opts.host.clone(),
                     opts.iface.clone(),
                     opts.proxy.clone(),
+                    #[cfg(any(feature = "aws-lc-rs", feature = "ring"))]
                     opts.fw_mark,
                 );
                 Ok(Arc::new(Self {
@@ -1412,9 +1414,11 @@ impl DnsClient {
                 let cfg = DnsConfig::Https(
                     net::SocketAddr::new(ip, opts.port),
                     opts.host.clone(),
-                    opts.doh_path.unwrap_or_else(|| "/dns-query".to_owned()),
                     opts.iface.clone(),
                     opts.proxy.clone(),
+                    #[cfg(any(feature = "aws-lc-rs", feature = "ring"))]
+                    opts.doh_path.unwrap_or_else(|| "/dns-query".to_owned()),
+                    #[cfg(any(feature = "aws-lc-rs", feature = "ring"))]
                     opts.fw_mark,
                 );
                 Ok(Arc::new(Self {
@@ -1852,7 +1856,7 @@ async fn dns_stream_builder(
             Ok((x, tokio::spawn(y)))
         }
         #[cfg(any(feature = "aws-lc-rs", feature = "ring"))]
-        DnsConfig::Https(addr, host, path, iface, proxy, fw_mark) => {
+        DnsConfig::Https(addr, host, iface, proxy, path, fw_mark) => {
             #[cfg(test)]
             let tls_root_store =
                 _tls_root_store.unwrap_or_else(|| GLOBAL_ROOT_STORE.clone());

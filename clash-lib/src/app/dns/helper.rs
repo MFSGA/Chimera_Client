@@ -69,6 +69,7 @@ pub async fn make_clients(
                 .cloned(),
             proxy,
             ecs: edns_client_subnet.clone(),
+            #[cfg(any(feature = "aws-lc-rs", feature = "ring"))]
             doh_path: s.doh_path.clone(),
             fw_mark: network_options.fw_mark,
             rule_dispatch: rd,

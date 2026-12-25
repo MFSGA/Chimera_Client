@@ -3189,6 +3189,7 @@ mod tests {
             net: DNSNetMode::Udp,
             iface: None,
             proxy: get_default_outbound(),
+            #[cfg(any(feature = "aws-lc-rs", feature = "ring"))]
             doh_path: None,
             ecs: None,
             fw_mark: None,
@@ -3212,6 +3213,7 @@ mod tests {
             net: DNSNetMode::Tcp,
             iface: None,
             proxy: get_default_outbound(),
+            #[cfg(any(feature = "aws-lc-rs", feature = "ring"))]
             doh_path: None,
             ecs: None,
             fw_mark: None,
@@ -3235,6 +3237,7 @@ mod tests {
             net: DNSNetMode::DoT,
             iface: None,
             proxy: get_default_outbound(),
+            #[cfg(any(feature = "aws-lc-rs", feature = "ring"))]
             doh_path: None,
             ecs: None,
             fw_mark: None,
@@ -3260,6 +3263,7 @@ mod tests {
             net: DNSNetMode::DoH,
             iface: None,
             proxy: get_default_outbound(),
+            #[cfg(any(feature = "aws-lc-rs", feature = "ring"))]
             doh_path: None,
             ecs: None,
             fw_mark: None,
@@ -3283,6 +3287,7 @@ mod tests {
             net: DNSNetMode::Dhcp,
             iface: None,
             proxy: get_default_outbound(),
+            #[cfg(any(feature = "aws-lc-rs", feature = "ring"))]
             doh_path: None,
             ecs: None,
             fw_mark: None,
