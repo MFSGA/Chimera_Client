@@ -15,6 +15,9 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use crate::proxy::{AnyStream, transport::Transport};
 
 const CHUNK_SIZE: usize = 1 << 14; // 16 KiB
+// obfs-server buffers the entire ClientHello in 16 KiB. Use obfs-local's
+// 2 KiB ticket so the record header and other extensions fit too.
+const FIRST_CHUNK_SIZE: usize = 2048;
 
 pub struct Client {
     server: String,
@@ -97,7 +100,12 @@ impl AsyncWrite for TLSObfs {
 
         // Wrap the next chunk (at most CHUNK_SIZE source bytes) into a TLS
         // Application Data record (or ClientHello for the very first write).
-        let end = CHUNK_SIZE.min(buf.len());
+        let limit = if this.first_request {
+            FIRST_CHUNK_SIZE
+        } else {
+            CHUNK_SIZE
+        };
+        let end = limit.min(buf.len());
         let chunk = &buf[..end];
         this.write_buf = if this.first_request {
             this.first_request = false;
@@ -357,5 +365,53 @@ impl TLSObfs {
 impl From<TLSObfs> for AnyStream {
     fn from(obfs: TLSObfs) -> Self {
         Box::new(obfs)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CHUNK_SIZE, TLSObfs};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+
+    #[tokio::test]
+    async fn large_first_write_fits_obfs_server_and_preserves_payload() {
+        // A small duplex buffer forces partial writes across all three records.
+        let (client, mut server) = duplex(512);
+        let mut obfs = TLSObfs::new(Box::new(client), "example.org".into());
+        let data: Vec<_> =
+            (0u8..=255).cycle().take(2048 + CHUNK_SIZE + 31).collect();
+        let mut wire = Vec::new();
+        let (_, read) = tokio::join!(
+            async {
+                obfs.write_all(&data).await.unwrap();
+                obfs.shutdown().await.unwrap();
+            },
+            server.read_to_end(&mut wire)
+        );
+        read.unwrap();
+
+        assert_eq!(&wire[..3], &[0x16, 0x03, 0x01]);
+        let hello_end = 5 + usize::from(u16::from_be_bytes([wire[3], wire[4]]));
+        assert!(hello_end <= 16 * 1024, "oversized ClientHello: {hello_end}");
+        // Walk the session ID, cipher suites, compression, then extensions.
+        let sid_len = 5 + 4 + 2 + 32;
+        let suites = sid_len + 1 + usize::from(wire[sid_len]);
+        let suites_len = u16::from_be_bytes([wire[suites], wire[suites + 1]]);
+        let compression = suites + 2 + usize::from(suites_len);
+        let extensions = compression + 1 + usize::from(wire[compression]);
+        let ticket = &wire[extensions + 2..hello_end];
+        assert_eq!(&ticket[..4], &[0, 0x23, 0x08, 0]);
+        assert_eq!(&ticket[4..4 + 2048], &data[..2048]);
+
+        let mut rest = &wire[hello_end..];
+        let mut offset = 2048;
+        for len in [CHUNK_SIZE, 31] {
+            assert_eq!(&rest[..3], &[0x17, 0x03, 0x03]);
+            assert_eq!(&rest[3..5], &(len as u16).to_be_bytes());
+            assert_eq!(&rest[5..5 + len], &data[offset..offset + len]);
+            offset += len;
+            rest = &rest[5 + len..];
+        }
+        assert!(rest.is_empty());
     }
 }

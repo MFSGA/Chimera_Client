@@ -97,7 +97,7 @@ impl Handler {
             (sess.destination.host(), sess.destination.port()),
         );
 
-        Ok(Box::new(ShadowSocksStream(stream)))
+        Ok(Box::new(ShadowSocksStream::new(stream)))
     }
 
     fn server_config(&self) -> Result<ServerConfig, io::Error> {
