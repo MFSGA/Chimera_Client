@@ -9,7 +9,7 @@ use crate::{
         dns::{ThreadSafeDNSResolver, dns_error_response, exchange_with_resolver},
     },
     config::internal::config::DnsHijackRule,
-    session::{Network, Session, Type, find_process_name},
+    session::{Network, Session, Type},
 };
 
 fn should_hijack_tcp_dns(
@@ -119,8 +119,6 @@ pub(crate) async fn handle_inbound_stream(
         return;
     }
 
-    let process_name = find_process_name(source, Some(destination), Network::Tcp);
-
     let sess = Session {
         network: Network::Tcp,
         typ: Type::Tun,
@@ -128,7 +126,6 @@ pub(crate) async fn handle_inbound_stream(
         destination: destination.into(),
         iface: None,
         so_mark,
-        process_name,
         ..Default::default()
     };
 
@@ -189,6 +186,8 @@ mod tests {
         mock.expect_ipv6().return_const(false);
         mock.expect_fake_ip_enabled().return_const(true);
         mock.expect_fake_ip_v6_enabled().return_const(false);
+        mock.expect_should_fake_ip().once().return_const(true);
+        mock.expect_fake_ip_ttl().return_const(1_u32);
         mock.expect_exchange().never();
         mock.expect_resolve_v4()
             .once()

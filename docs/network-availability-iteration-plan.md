@@ -1168,6 +1168,58 @@ TCP 临时端口，再尝试绑定同号 UDP 端口；当该端口属于 Windows
 `PermissionDenied` 时释放已打开的 socket 并最多重试 64 次。此修改只影响测试准备；仍需在
 新提交上重新运行 Windows CI。
 
+### 2026-11-15：抽出 OutboundManager 连接池退休机制（L2）
+
+- 基线：本地 `master` `redacted-client-snapshot-1672`，`origin/master` `redacted-client-snapshot-1425`，`ref/` `39d06a49ccb5c812ed7cd70b3028f3efcebeae6b`。
+- 将 handler 身份去重、连接池重置结果汇总、退休状态记录及网络代次有界重试移到 `clash-lib/src/app/outbound/manager/pool_retirement.rs`。`OutboundManager` 仍负责触发恢复和访问 provider；调用顺序、超时、代次校验及失败行为不变。
+- 这是相对 `ref/` 的本地结构偏离：参考版本没有 Chimera 的网络代次池退休逻辑，因此保留行为实现，只抽出其内聚辅助模块。provider 加载、代理组构建和 API 门面仍留在 manager，后续按独立边界处理。
+- 基线与修改后均运行 `cargo test -p clash-lib --lib --no-default-features --locked app::outbound::manager::tests`：29 passed、0 failed、0 ignored；修改后 `cargo check -p clash-lib --no-default-features --locked`、目标文件 `rustfmt --check` 与 `git diff --check` 通过。未运行全 workspace 检查或跨平台运行验证。
+- 仅移动内部代码和测试可见性，没有更改配置、协议或网络恢复语义。最终 SHA 的独立 Reviewer 与维护者验收需在提交后记录。
+
+### 2026-11-16：VLESS Vision 标准 TLS 切换与 Hysteria2 cwnd 闭环（L2）
+
+- 基线：候选基于 `origin/master` `redacted-client-snapshot-1653`；原主工作区开始时位于本地 `master` `redacted-client-snapshot-1462`，有 7 项未提交改动且落后远端 1 个提交。参考基线为 `ref/` `39d06a49ccb5c812ed7cd70b3028f3efcebeae6b`、`ref-mihomo/` `63bd52ec794b7051569b76ede2f6cdbf4c091fda`、`ref-meow/` `3bf59376708809386c20b648c4d709148a077a79`。
+- Hysteria2 已将 `cwnd` 传到 Quinn BBR factory；缺省或零值按 Mihomo 兼容默认 32 包设置，显式值保留，初始窗口仍至少为 2 包。`DynCongestion` 现在存储规范化后的非零包数，避免运行期保留无意义的 `Option` 分支。`ref/` 的相同初始化位置仍留有 TODO；行为对照为锁定的 `ref-mihomo/`、[Hysteria2 outbound 的 cwnd 字段与接线](https://github.com/MetaCubeX/mihomo/blob/Alpha/adapter/outbound/hysteria2.go)、[Mihomo 配置默认值](https://github.com/MetaCubeX/mihomo/blob/Alpha/docs/config.yaml) 和[共享拥塞控制器](https://github.com/MetaCubeX/mihomo/blob/Alpha/transport/tuic/common/congestion.go)。
+- VLESS Vision 增加可 splice 的标准 rustls TLS stream。底层读取适配器按完整 TLS record 向 rustls 提供输入；切换时先交付 rustls 已解密的剩余明文，再从底层 TCP 读取；写方向先 flush TLS，再切到 raw TCP。外层 TLS 必须协商 TLS 1.3；是否进入 direct mode 仍由 Vision 对内层 TLS 1.3 的解析决定。该外层要求与锁定的 Mihomo `ref-mihomo` `63bd52ec794b7051569b76ede2f6cdbf4c091fda` 的 [`checkTLSVersion`](https://github.com/MetaCubeX/mihomo/blob/63bd52ec794b7051569b76ede2f6cdbf4c091fda/transport/vless/vision/vision.go) 一致。配置校验拒绝非 TCP、未配置 TLS/REALITY，以及构建未启用所需 Reality 或 TLS crypto provider 的 Vision 组合。其他行为依据为 [Xray VLESS flow 文档](https://xtls.github.io/en/config/inbounds/vless.html) 和 [Xray 的 raw connection 解包路径](https://github.com/XTLS/Xray-core/blob/main/proxy/proxy.go)。保留 Reality 原实现；Vision 的无 splice 写路径继续发送 `CMD_PADDING_END`。
+- 定向检查通过：`cargo test -p clash-lib --lib --no-default-features --features ring,tun,port vision -- --nocapture`（39 passed）；同一 feature profile 下 `splice_tls_rustls` 过滤器（4 passed，含 TLS 1.2 握手拒绝）、`vision_requires_outer_tls13`（1 passed）、`vless_xhttp_tls_endpoints_override_unused_top_level_reality`（1 passed）和 `reality_requires_reality_feature_at_config_load`（2 passed）；`cargo test -p clash-lib --lib --no-default-features --features ring,tun,port,hysteria dyn_congestion -- --nocapture`（4 passed），默认 feature 加 `hysteria` 的同名过滤器（4 passed）。`cargo clippy -p clash-lib --all-targets --no-default-features --features ring,tun,port -- -D warnings`、`cargo clippy -p clash-lib --all-targets --features hysteria -- -D warnings`、`cargo check -p clash-lib --no-default-features --locked`、`cargo fmt --all -- --check` 与 `git diff --check` 通过。
+- 一次非标准 feature 组合 `--no-default-features --features ring,tls,port` 的单测构建被既有 `TunCandidateExclusion::Named` dead-code 警告阻断；未为此放宽 lint 或改无关代码。带 TUN 的受支持 `ring,tun,port` profile 和文档化的无默认 feature `cargo check` 均通过。
+- 独立 L2 审查发现 no-Reality 构建会接受普通 VLESS Reality 配置并静默降级为明文；现在普通 VLESS 路径在配置转换时 fail-closed，XHTTP 则由 endpoint 转换器按实际 security 决定，避免重复推断继承规则。XHTTP endpoint 的空 `reality_opts.public_key` 按现有转换语义清除继承值，feature 检查与回归用例现保持一致；显式 TLS/none endpoint 可忽略未使用的顶层 Reality。另对没有 `aws-lc-rs`/`ring` crypto provider 的标准 TLS Vision 增加显式配置拒绝。无 crypto provider 的专用单测组合仍被既有 DNS/TLS/XHTTP `dead_code` deny 阻断；没有放宽 lint。该未支持组合的错误分支未声称已执行。
+- TLS 切换回归使用进程内 rustls client/server 与 duplex I/O，覆盖 TLS 1.3 读写记录边界和 TLS 1.2 实际握手后的拒绝；未运行 Xray/Mihomo 远端互操作、真实 TCP/公网场景或跨平台运行测试。这些仍是验收边界。最终 SHA 的独立 Reviewer、维护者验收与本地 master 集成状态在最终交付中记录。
+
+### 2026-11-16：VLESS server-first 首读握手（L2）
+
+- 基线：本地 `master` / `origin/master` `redacted-client-snapshot-1366`；Mihomo 参考 `ref-mihomo` `63bd52ec794b7051569b76ede2f6cdbf4c091fda`。非 Vision VLESS 流此前只在首次应用写入时发送请求头；SSH/SMTP 等先读欢迎语的协议会等服务端回复，而服务端还在等 VLESS 请求头，造成互相等待。Mihomo 的 `tunnel/tunnel.go` 在转发前通过空写触发协议握手。
+- `VlessStream::poll_read` 现在在首次读取时发送空 payload 的 VLESS 请求头，然后按既有逻辑读取响应头；header 有独立 pending 状态，读写两侧完成时互相唤醒，应用 payload 只由 `poll_write` 写入。新增 duplex 回归验证先读到 `SSH-2.0-test` banner。
+- 对首版实现的 L2 复核发现 read/write 同时进行时，读路径可能代发 pending 首写 payload 并造成重发；反向时序还可能把空握手误报为 `Ok(0)`。现以小缓冲双向回归覆盖这两种时序，确认 payload 恰好发送一次且 read-first 后的首写成功。
+- `cargo test -p clash-lib --lib --locked first_`：11 passed，包含上述两项并发回归、server-first 首读与首次写入既有用例。只验证本机 duplex 时序，不代表第三方 VLESS 服务端互操作或实际 SSH/SMTP 服务器测试。
+
+### 2026-11-16：HTTP Upgrade 空 header 的 early-data 回退（L2）
+
+- 基线：本地 `master` `redacted-client-snapshot-1139`；Mihomo 参考 `ref-mihomo` `63bd52ec794b7051569b76ede2f6cdbf4c091fda`。其 `transport/vmess/websocket.go` 在 `early-data-header-name` 为空时把 URL-safe Base64 early data 追加到 URI path；当前 HTTP Upgrade 分支却把空字段当作非法 HTTP header 名并失败。
+- HTTP Upgrade 现在复用 WebSocket 的 early-data 编码逻辑：有 header 名时以 `HeaderMap::insert` 替换所有已有同名值，避免残留用户 header/占位符导致重复 header；为空时把数据追加到 path 且保留 query。新增重复配置 header、路径含 query 的握手、尾部数据与回包回归。
+- `cargo test -p clash-lib --lib --features ws --locked early_data_`：8 passed；包含 HTTP Upgrade header/path 两种模式与原 WebSocket early-data 用例。未进行 Mihomo/Xray 远端互操作或长连接压测。
+
+### 2026-11-16：REALITY 调试日志移除密钥材料（L2）
+
+- 基线：本地 `master` `redacted-client-snapshot-1637`。REALITY 的 debug 日志此前输出认证密钥、nonce、Session ID 明文/密文、握手流量密钥、TLS 派生 secret、Finished 校验数据及证书 HMAC 内容；启用 debug 并保留日志会暴露可用于还原会话加密材料的数据。
+- 移除上述字节内容日志，保留 cipher suite、长度、消息阶段及验证成功/失败状态，分别覆盖 ClientHello/握手、TLS 1.3 key schedule 与证书验证代码；不改变握手计算和验证行为。
+- `cargo test -p clash-lib --lib --locked reality`：151 passed。对 REALITY 目录执行字节格式占位符与关键字段日志静态检索，未发现原始密钥/secret 输出。未做运行时日志采集或远端互操作验证。
+
+### 2026-11-16：REALITY Session ID 客户端版本对齐（L2）
+
+- 基线：本地 `master` `redacted-client-snapshot-0727`；`ref-mihomo` `63bd52ec794b7051569b76ede2f6cdbf4c091fda`。当前实现写入 `[1, 8, 0]`，固定 Mihomo 源码写入 `[1, 8, 2]`。REALITY 服务端支持 `minClientVer` 并以 Session ID 中解密出的客户端版本作比较，因此第三个版本字节的差异会影响设置最低版本为 `1.8.1` 或 `1.8.2` 的服务端；这里仅做 Mihomo metadata parity。
+- 提取 Session ID 生成函数并将版本改为 `[1, 8, 2]`，保留时间戳、Short ID 和长度拒绝行为。它不能满足高于 `1.8.2` 的最低版本门槛（例如 `26.3.27`）；尚未在配置此门槛的 Xray 服务端做互操作验证。
+- `cargo test -p clash-lib --lib --locked reality`：153 passed，包含版本布局、Short ID 上限和既有 ClientHello/REALITY 回归。
+
+### 2026-12-12：TUN TCP 环形缓冲区移除不安全共享（L2）
+
+- 基线：隔离候选分支基于本地 `master` `6204c364`。参考 gitlink 为 `ref/` `d9abebfb1e551a0eab1b988a0c5cdd7c21aee33e`、`ref-meow/` `1d621b7f33b36d07fc29a741b1dbe5e1d18444d0`、`ref-mihomo/` `af0c8cd6fe314e01cad8bb6bfbe3df717262a1a0`。同路径 `ref/` 仍使用旧环形缓冲区实现；保留 Chimera 的 TUN/netstack 架构，不把不同架构的参考实现直接移植进来。
+- 旧 `LockFreeRingBuffer` 通过共享 `UnsafeCell<Box<[u8]>>` 创建覆盖整段存储的引用，并手写 `Send`/`Sync`。即使生产者和消费者按索引访问不同区域，这种整段引用的别名安全仍难以由类型系统保证；本修复处理的是实现的安全边界，并未声称动态复现过旧代码的未定义行为。
+- 改为 `Mutex` 保护字节区和读写索引，删除本模块中的 `unsafe` 与手写线程安全实现。保留一个空槽的满/空区分、固定容量、FIFO、部分读写和调用方既有背压/waker 流程；单次锁内复制限制为最多 64 KiB，所有现有唤醒仍发生在缓冲区方法返回、锁释放之后，锁不跨越 `.await`。
+- 新增回绕与满/空、容量上限、单次复制上限和 1 MiB 并发生产/消费顺序测试。`cargo test -p watfaq-netstack --locked`：17 个单测与 28 个集成测试通过；`cargo clippy -p watfaq-netstack --all-targets --locked -- -D warnings`、`cargo check -p clash-lib --locked` 及格式/diff 检查通过。构建输出另有既存 vendor manifest 与 `clash-lib` 未使用依赖警告。
+- 16 MiB 模拟 TCP bulk 用例在修改前为 20.2 MB/s；修改后连续三次为 20.3、20.0、19.7 MB/s，未见明显变化。该用例在进程内 mock TUN 和模拟 TCP 对端上运行，样本少且有抖动，只能作为局部回归信号，不能代表真实 Linux TUN、WAN 吞吐、CPU 或尾延迟。
+- 尚未运行 Miri（当前 toolchain 未安装 `cargo-miri` 组件）、特权系统 TUN、跨平台目标运行或真实网络互操作；这些结果不证明旧版实际触发过未定义行为，也不构成生产主机性能验收。候选分支保持未推送，待独立 L2 审查后再决定是否集成。
+
 ### 2026-12-23 REALITY 调试日志脱敏
 
 基于 v0.29.2 移植 1d646a5e 的日志修复。握手、证书校验和 TLS 1.3 密钥派生不再输出原始密钥、会话字节和校验数据。保留阶段与长度信息。已有日志不会被清除。

@@ -85,18 +85,8 @@ impl TryFrom<&OutboundVless> for Handler {
 
         let transport = build_transport(network, s)?;
 
-        // Do not send native VLESS UDP packets to an XUDP-only endpoint.
-        // TCP remains available while XUDP encoding is not implemented.
-        let udp = if s.packet_encoding.as_deref() == Some("xudp") {
-            if s.udp.unwrap_or(true) {
-                warn!(
-                    "VLESS packet-encoding: xudp is not implemented; disabling UDP for this endpoint while preserving TCP"
-                );
-            }
-            false
-        } else {
-            s.udp.unwrap_or(true)
-        };
+        let xudp = s.packet_encoding.as_deref() == Some("xudp");
+        let udp = s.udp.unwrap_or(true);
         if s.smux.as_ref().and_then(|smux| smux.enabled) == Some(true) {
             warn!(
                 "VLESS smux.enabled is accepted for compatibility but multiplexing is not implemented"
@@ -117,7 +107,8 @@ impl TryFrom<&OutboundVless> for Handler {
             tls: build_tls_transport(network, s, skip_cert_verify)?,
             flow: s.flow.clone(),
             encryption,
-        }))
+        })
+        .with_xudp(xudp))
     }
 }
 
@@ -136,6 +127,33 @@ fn validate_vless_config(s: &OutboundVless) -> Result<(), Error> {
             return Err(Error::InvalidConfig(format!(
                 "unsupported vless flow: {flow}"
             )));
+        }
+    }
+
+    #[cfg(not(feature = "reality"))]
+    if s.network.as_deref() != Some("xhttp") && s.reality_opts.is_some() {
+        return Err(Error::InvalidConfig(
+            "VLESS REALITY requires the reality feature".to_owned(),
+        ));
+    }
+
+    if s.flow.as_deref() == Some("xtls-rprx-vision") {
+        if !matches!(s.network.as_deref(), None | Some("tcp")) {
+            return Err(Error::InvalidConfig(
+                "VLESS xtls-rprx-vision requires the TCP network".to_owned(),
+            ));
+        }
+        if !s.tls.unwrap_or_default() && s.reality_opts.is_none() {
+            return Err(Error::InvalidConfig(
+                "VLESS xtls-rprx-vision requires TLS or REALITY".to_owned(),
+            ));
+        }
+        #[cfg(not(any(feature = "aws-lc-rs", feature = "ring")))]
+        if s.reality_opts.is_none() {
+            return Err(Error::InvalidConfig(
+                "VLESS xtls-rprx-vision with TLS requires a TLS crypto provider feature (aws-lc-rs or ring)"
+                    .to_owned(),
+            ));
         }
     }
 
@@ -1391,7 +1409,10 @@ fn validate_xhttp_endpoint_settings(
 
     #[cfg(not(feature = "reality"))]
     if matches!(settings.security.as_deref(), Some("reality"))
-        || settings.reality_opts.is_some()
+        || settings
+            .reality_opts
+            .as_ref()
+            .is_some_and(|opts| !opts.public_key.trim().is_empty())
     {
         return Err(Error::InvalidConfig(format!(
             "xhttp {label} reality requires reality feature"
@@ -2040,8 +2061,8 @@ rules: []
             assert_eq!(handler.name(), name);
             if name == "xudp-contract" {
                 assert!(
-                    !handler.support_udp().await,
-                    "unsupported XUDP must not silently fall back to native UDP"
+                    handler.support_udp().await,
+                    "implemented XUDP must advertise UDP support"
                 );
             }
         }
@@ -2321,7 +2342,7 @@ rules: []
     }
 
     #[tokio::test]
-    async fn vless_xudp_keeps_tcp_but_disables_unsupported_udp() {
+    async fn vless_xudp_enables_udp_without_changing_tcp_configuration() {
         use crate::proxy::OutboundHandler;
 
         let outbound: OutboundVless = serde_yaml::from_str(
@@ -2346,11 +2367,42 @@ udp: true
             .expect("xudp should not block TCP configuration");
         let handler: crate::proxy::vless::Handler = (&outbound)
             .try_into()
-            .expect("xudp should preserve VLESS TCP handler");
+            .expect("xudp should preserve VLESS handler");
         assert!(
-            !handler.support_udp().await,
-            "XUDP must not be sent as native UDP"
+            handler.support_udp().await,
+            "implemented XUDP should be advertised as UDP-capable"
         );
+    }
+
+    #[tokio::test]
+    async fn vless_xudp_respects_udp_false() {
+        use crate::proxy::OutboundHandler;
+
+        let outbound: OutboundVless = serde_yaml::from_str(
+            "name: disabled-xudp\nserver: example.invalid\nport: 443\n\
+             uuid: b831381d-6324-4d53-ad4f-8cda48b30811\n\
+             packet-encoding: xudp\nudp: false\n",
+        )
+        .expect("Mihomo config should deserialize");
+        let handler = crate::proxy::vless::Handler::try_from(&outbound)
+            .expect("XUDP handler should build");
+        assert!(!handler.support_udp().await);
+    }
+
+    #[tokio::test]
+    async fn vless_native_udp_encoding_remains_the_default() {
+        use crate::proxy::OutboundHandler;
+
+        for packet_encoding in [None, Some("none"), Some("")] {
+            let outbound = OutboundVless {
+                packet_encoding: packet_encoding.map(str::to_owned),
+                uuid: "b831381d-6324-4d53-ad4f-8cda48b30811".to_owned(),
+                ..Default::default()
+            };
+            let handler = crate::proxy::vless::Handler::try_from(&outbound)
+                .expect("native VLESS handler should build");
+            assert!(handler.support_udp().await);
+        }
     }
 
     #[test]
@@ -2381,7 +2433,7 @@ udp: true
 
     #[cfg(feature = "vless-encryption")]
     #[tokio::test]
-    async fn vless_mihomo_xudp_with_random_encryption_keeps_tcp_and_disables_udp() {
+    async fn vless_mihomo_xudp_with_random_encryption_enables_udp() {
         use crate::proxy::OutboundHandler;
         use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 
@@ -2396,10 +2448,10 @@ udp: true
         let outbound: OutboundVless =
             serde_yaml::from_str(&yaml).expect("Mihomo config deserialization");
         let handler = crate::proxy::vless::Handler::try_from(&outbound)
-            .expect("random 1-RTT with XUDP must still create TCP handler");
+            .expect("random 1-RTT with XUDP should create a handler");
         assert!(
-            !handler.support_udp().await,
-            "XUDP must never silently downgrade to native encrypted UDP"
+            handler.support_udp().await,
+            "XUDP with supported 1-RTT encryption should advertise UDP"
         );
     }
 
@@ -2625,6 +2677,7 @@ udp: true
         );
     }
 
+    #[cfg(any(feature = "aws-lc-rs", feature = "ring"))]
     #[test]
     fn vless_accepts_vision_flow() {
         let outbound = OutboundVless {
@@ -2636,11 +2689,178 @@ udp: true
             },
             uuid: "b831381d-6324-4d53-ad4f-8cda48b30811".to_owned(),
             flow: Some("xtls-rprx-vision".to_owned()),
+            tls: Some(true),
             ..Default::default()
         };
 
         validate_vless_config(&outbound)
             .expect("vision flow should remain supported");
+    }
+
+    #[test]
+    fn vless_vision_rejects_non_tcp_transports_at_config_load() {
+        let outbound = OutboundVless {
+            flow: Some("xtls-rprx-vision".to_owned()),
+            network: Some("grpc".to_owned()),
+            tls: Some(true),
+            ..Default::default()
+        };
+
+        let err = validate_vless_config(&outbound)
+            .expect_err("Vision requires a direct TCP transport");
+        assert!(err.to_string().contains("requires the TCP network"));
+    }
+
+    #[test]
+    fn vless_vision_requires_tls_or_reality_at_config_load() {
+        let outbound = OutboundVless {
+            flow: Some("xtls-rprx-vision".to_owned()),
+            network: Some("tcp".to_owned()),
+            tls: Some(false),
+            ..Default::default()
+        };
+
+        let err = validate_vless_config(&outbound)
+            .expect_err("Vision without TLS or REALITY cannot splice");
+        assert!(err.to_string().contains("requires TLS or REALITY"));
+    }
+
+    #[cfg(not(feature = "reality"))]
+    #[test]
+    fn vless_vision_reality_requires_reality_feature_at_config_load() {
+        let outbound = OutboundVless {
+            flow: Some("xtls-rprx-vision".to_owned()),
+            network: Some("tcp".to_owned()),
+            reality_opts: Some(OutboundTrojanRealityOpts::default()),
+            ..Default::default()
+        };
+
+        let err = validate_vless_config(&outbound)
+            .expect_err("Vision REALITY cannot run when its feature is disabled");
+        assert!(
+            err.to_string().contains("requires the reality feature"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[cfg(not(feature = "reality"))]
+    #[test]
+    fn vless_reality_requires_reality_feature_at_config_load() {
+        let outbound = OutboundVless {
+            tls: Some(true),
+            reality_opts: Some(OutboundTrojanRealityOpts::default()),
+            ..Default::default()
+        };
+
+        let err = validate_vless_config(&outbound)
+            .expect_err("VLESS REALITY cannot downgrade to a plain connection");
+        assert!(
+            err.to_string()
+                .contains("VLESS REALITY requires the reality feature"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[cfg(all(
+        not(feature = "reality"),
+        any(feature = "aws-lc-rs", feature = "ring")
+    ))]
+    #[test]
+    fn vless_xhttp_tls_endpoints_override_unused_top_level_reality() {
+        let outbound = OutboundVless {
+            common_opts: CommonConfigOptions {
+                name: "xhttp-tls-overrides-reality".to_owned(),
+                server: "upload.example.com".to_owned(),
+                port: 443,
+                connect_via: None,
+            },
+            uuid: "b831381d-6324-4d53-ad4f-8cda48b30811".to_owned(),
+            network: Some("xhttp".to_owned()),
+            alpn: Some(vec!["h2".to_owned()]),
+            reality_opts: Some(OutboundTrojanRealityOpts::default()),
+            xhttp_opts: Some(XhttpOpt {
+                path: Some("/upload/".to_owned()),
+                mode: Some("packet-up".to_owned()),
+                upload_settings: Some(XhttpUploadSettings {
+                    address: "upload.example.com".to_owned(),
+                    port: 443,
+                    network: "xhttp".to_owned(),
+                    security: Some("tls".to_owned()),
+                    xhttp_settings: Some(XhttpDownloadXhttpSettings {
+                        path: Some("/upload/".to_owned()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                download_settings: Some(XhttpDownloadSettings {
+                    address: "download.example.com".to_owned(),
+                    port: 443,
+                    network: "xhttp".to_owned(),
+                    security: Some("tls".to_owned()),
+                    xhttp_settings: Some(XhttpDownloadXhttpSettings {
+                        path: Some("/download/".to_owned()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        validate_vless_config(&outbound)
+            .expect("explicit XHTTP TLS endpoint security should override Reality");
+        assert!(
+            build_transport(outbound.network.as_deref(), &outbound)
+                .expect("XHTTP TLS transport should build")
+                .is_some()
+        );
+        assert!(
+            build_tls_transport(outbound.network.as_deref(), &outbound, false)
+                .expect("XHTTP owns explicit endpoint TLS")
+                .is_none()
+        );
+
+        let mut cleared_download_reality = outbound;
+        cleared_download_reality.tls = Some(true);
+        cleared_download_reality.reality_opts = Some(OutboundTrojanRealityOpts {
+            public_key: "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=".to_owned(),
+            ..Default::default()
+        });
+        let download_settings = cleared_download_reality
+            .xhttp_opts
+            .as_mut()
+            .and_then(|opts| opts.download_settings.as_mut())
+            .expect("download settings should be present");
+        download_settings.security = None;
+        download_settings.reality_opts = Some(OutboundTrojanRealityOpts {
+            public_key: String::new(),
+            ..Default::default()
+        });
+
+        validate_vless_config(&cleared_download_reality).expect(
+            "an empty endpoint Reality key should clear inherited top-level Reality",
+        );
+        crate::proxy::vless::Handler::try_from(&cleared_download_reality)
+            .expect("XHTTP TLS should build after download Reality is cleared");
+    }
+
+    #[cfg(not(any(feature = "aws-lc-rs", feature = "ring")))]
+    #[test]
+    fn vless_vision_tls_requires_crypto_provider_at_config_load() {
+        let outbound = OutboundVless {
+            flow: Some("xtls-rprx-vision".to_owned()),
+            network: Some("tcp".to_owned()),
+            tls: Some(true),
+            ..Default::default()
+        };
+
+        let err = validate_vless_config(&outbound)
+            .expect_err("Vision TLS needs a compiled Rustls crypto provider");
+        assert!(
+            err.to_string().contains("TLS crypto provider feature"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]
@@ -3208,9 +3428,13 @@ udp: true
 
         let err = validate_vless_config(&outbound)
             .expect_err("mTLS with Reality must not be silently ignored");
+        let expected = if cfg!(feature = "reality") {
+            "client auth is not supported with reality"
+        } else {
+            "VLESS REALITY requires the reality feature"
+        };
         assert!(
-            err.to_string()
-                .contains("client auth is not supported with reality"),
+            err.to_string().contains(expected),
             "unexpected error: {err}"
         );
     }

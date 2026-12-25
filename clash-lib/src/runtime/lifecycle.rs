@@ -12,8 +12,8 @@ use super::components::{
     restore_active_network_config, restore_network_after_failed_reload,
 };
 use super::{
-    components::refresh_runtime_health,
-    factory::create_components,
+    components::{FakeIpRuntimeSettings, refresh_runtime_health, retire_dns_owners},
+    factory::{create_components, create_components_with_cache_store},
     network::{
         NetworkRecoveryRequest, NetworkRuntimeLease, finish_reload_status,
         uses_process_global_network_state,
@@ -25,6 +25,19 @@ use crate::{
     Config, Error, GlobalState, Options, Result, TokioRuntime, app,
     app::logging::LogEvent, config::internal::InternalConfig, runner::Runner,
 };
+
+pub(super) fn validate_fake_ip_reload_settings(
+    active: Option<&FakeIpRuntimeSettings>,
+    candidate: Option<&FakeIpRuntimeSettings>,
+) -> Result<()> {
+    if active.is_some() && active != candidate {
+        return Err(Error::InvalidConfig(
+            "DNS Fake-IP ranges, TUN reservations, or enablement cannot change during reload while issued Fake-IP answers may still be in use; keep the current settings, or wait for issued Fake-IP TTLs/leases to expire (or clear client DNS caches) before restarting the process"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
 
 pub fn start_scaffold(opts: Options) -> Result<()> {
     let rt = match opts.rt.as_ref().unwrap_or(&TokioRuntime::MultiThread) {
@@ -465,6 +478,23 @@ async fn start_with_shutdown_token(
                             continue;
                         }
                     };
+                    let candidate_fake_ip_settings = FakeIpRuntimeSettings::from_dns(&config.dns);
+                    if let Err(error) = validate_fake_ip_reload_settings(
+                        active_components.fake_ip_settings.as_ref(),
+                        candidate_fake_ip_settings.as_ref(),
+                    ) {
+                        error!(
+                            "rejecting DNS Fake-IP reload that would invalidate active mappings: {}",
+                            error
+                        );
+                        let _ = finish_reload_status(
+                            &network_status,
+                            done,
+                            Err(error),
+                        )
+                        .await;
+                        continue;
+                    }
                     info!("reloading get config 2");
                     let candidate_controller_cfg = config.general.controller.clone();
 
@@ -473,7 +503,14 @@ async fn start_with_shutdown_token(
                     // provider, DNS, and data-file initialization without binding
                     // listeners or touching the active network configuration.
                     let new_components =
-                        match create_components(cwd_clone.clone(), config, false).await {
+                        match create_components_with_cache_store(
+                            cwd_clone.clone(),
+                            config,
+                            false,
+                            Some(active_components.cache_store.clone()),
+                        )
+                        .await
+                        {
                             Ok(components) => {
                                 components.outbound_manager.attach_network_status(network_status.clone()).await;
                                 components.outbound_manager.attach_traffic_reporter(traffic_reporter.clone()).await;
@@ -490,6 +527,13 @@ async fn start_with_shutdown_token(
                                 continue;
                             }
                         };
+
+                    // A candidate DNS listener may bind while we check inbound/TUN
+                    // readiness. It must not answer queries using an uncommitted
+                    // policy: a later failure must leave the old DNS policy live.
+                    new_components.dns_resolver.pause_publication();
+                    new_components.control_plane_dns_resolver.pause_publication();
+                    new_components.dns_listener.pause_publication();
 
                     // Validate and install the replacement interface/mark only after
                     // the complete candidate runtime has been prepared. A failure at
@@ -748,8 +792,53 @@ async fn start_with_shutdown_token(
                         continue;
                     }
 
+                    // The replacement data plane is ready, so rollback to the
+                    // previous DNS owners is no longer needed. Retire them before
+                    // publishing the new runtime: stopped listeners do not revoke
+                    // DNS access through retained outbound or DIRECT Arc handles.
+                    // Earlier failure paths must keep the old owners usable.
+                    retire_dns_owners(
+                        &active_components.dns_resolver,
+                        &active_components.control_plane_dns_resolver,
+                    );
+
+                    new_components
+                        .cache_store
+                        .activate_fake_ip_persistence(
+                            new_components.store_fake_ip,
+                        )
+                        .await;
+                    new_components.cache_store.activate_store_selected();
+                    new_components.cache_store.activate_reload_candidate();
+
                     let mut g = global_state.lock().await;
                     g.dns_listener = new_components.dns_listener.clone();
+                    new_components.dns_resolver.publish();
+                    new_components.control_plane_dns_resolver.publish();
+                    new_components.dns_listener.publish();
+                    // HTTP proxy/rule providers in a protected macOS
+                    // candidate may use only local cache data before this
+                    // point. Start their first remote read after publishing
+                    // the committed DNS owners.
+                    new_components
+                        .outbound_manager
+                        .activate_deferred_providers_after_commit();
+                    new_components
+                        .router
+                        .activate_deferred_providers_after_commit();
+                    // Only a protected macOS TUN + Fake-IP candidate pauses
+                    // its DNS owners *during construction*. It may skip eager
+                    // file-provider health probes, so resume them once after
+                    // commit. Other reloads keep their original probe behavior.
+                    #[cfg(all(target_os = "macos", feature = "tun"))]
+                    if new_components.network_config.tun_enabled
+                        && new_components.dns_enabled
+                        && new_components.dns_resolver.fake_ip_enabled()
+                    {
+                        new_components
+                            .outbound_manager
+                            .resume_provider_health_checks_after_commit();
+                    }
 
                     *observed_tun_exclusion.write().await =
                         new_components.tun_candidate_exclusion();

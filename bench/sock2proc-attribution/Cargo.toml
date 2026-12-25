@@ -1,0 +1,11 @@
+[package]
+name = "sock2proc-attribution-bench"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Keep this loopback-only microbenchmark outside the production workspace.
+[workspace]
+
+[dependencies]
+sock2proc = { path = "../../vendor/sock2proc" }

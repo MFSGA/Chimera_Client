@@ -9,7 +9,7 @@ mod handler;
 mod tls;
 mod utils;
 
-pub use handler::{DNSError, get_dns_listener};
+pub use handler::{DNSError, get_dns_listener, get_dns_listener_with_shutdown};
 
 #[derive(Debug, Deserialize, Clone)]
 #[serde(rename_all = "kebab-case")]
@@ -52,6 +52,15 @@ pub struct DNSListenAddr {
 #[cfg_attr(test, mockall::automock)]
 pub trait DnsMessageExchanger {
     fn ipv6(&self) -> bool;
+
+    /// Wait before sending a local reply that bypasses resolver exchange.
+    /// Standalone DNS listeners are immediately eligible to serve requests.
+    fn wait_for_publication(
+        &self,
+    ) -> impl Future<Output = Result<(), DNSError>> + Send {
+        std::future::ready(Ok(()))
+    }
+
     fn exchange(
         &self,
         message: &Message,

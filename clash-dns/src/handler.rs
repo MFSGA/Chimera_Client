@@ -19,7 +19,7 @@ use hickory_server::{
 use rustls::{server::AlwaysResolvesServerRawPublicKeys, sign::CertifiedKey};
 #[cfg(any(feature = "aws-lc-rs", feature = "ring"))]
 use std::sync::Arc;
-use std::time::Duration;
+use std::{future::Future, path::Path, time::Duration};
 use thiserror::Error;
 use tokio::net::{TcpListener, UdpSocket};
 use tracing::{debug, error, info, warn};
@@ -94,6 +94,9 @@ pub enum DNSError {
     Io(#[from] std::io::Error),
     #[error("invalid OP code: {0}")]
     InvalidOpQuery(String),
+    /// The listener has been discarded. No DNS reply should be sent.
+    #[error("DNS listener cancelled")]
+    ListenerCancelled,
     #[error("query failed: {0}")]
     QueryFailed(String),
 }
@@ -122,6 +125,7 @@ where
         }
 
         if request.queries.len() > 1 {
+            self.exchanger.wait_for_publication().await?;
             let mut decoder = BinDecoder::new(&[]);
             let empty_queries = Queries::read(&mut decoder, 0).map_err(|e| {
                 DNSError::QueryFailed(format!(
@@ -152,6 +156,7 @@ where
             .ok_or(DNSError::QueryFailed("no query".to_string()))?;
 
         if query.query_type() == RecordType::AAAA && !self.exchanger.ipv6() {
+            self.exchanger.wait_for_publication().await?;
             metadata.authoritative = true;
 
             let resp = MessageResponseBuilder::from_message_request(request)
@@ -215,10 +220,7 @@ where
                     .await
                     .map_err(|e| DNSError::QueryFailed(e.to_string()))?)
             }
-            Err(e) => {
-                debug!("dns resolve error: {}", e);
-                Err(DNSError::QueryFailed(e.to_string()))
-            }
+            Err(error) => Err(error),
         }
     }
 }
@@ -253,6 +255,14 @@ where
                     counts: HeaderCounts::default(),
                 }
                 .into();
+                // Hickory requires ResponseInfo for accounting. Returning it
+                // without calling send_response keeps a discarded listener
+                // silent instead of causing clients to try a fallback resolver.
+                if matches!(e, DNSError::ListenerCancelled)
+                    || self.exchanger.wait_for_publication().await.is_err()
+                {
+                    return fallback_response_info;
+                }
                 let response = MessageResponseBuilder::from_message_request(request)
                     .build_no_records(metadata);
                 match response_handle.send_response(response).await {
@@ -272,14 +282,37 @@ static DEFAULT_DNS_SERVER_TIMEOUT: Duration = Duration::from_secs(5);
 pub async fn get_dns_listener<X>(
     listen: DNSListenAddr,
     exchanger: X,
+    cwd: &Path,
+) -> Option<futures::future::BoxFuture<'static, Result<(), DNSError>>>
+where
+    X: DnsMessageExchanger + Sync + Send + Unpin + 'static,
+{
+    get_dns_listener_with_shutdown(
+        listen,
+        exchanger,
+        cwd,
+        std::future::pending::<()>(),
+    )
+    .await
+}
+
+/// Creates DNS listeners that drain their child tasks before completing shutdown.
+///
+/// `shutdown` should resolve when the owning runtime is stopping. The returned
+/// future completes only after the server has joined its listener tasks.
+pub async fn get_dns_listener_with_shutdown<X, S>(
+    listen: DNSListenAddr,
+    exchanger: X,
     #[cfg_attr(
         not(any(feature = "aws-lc-rs", feature = "ring")),
         allow(unused_variables)
     )]
-    cwd: &std::path::Path,
+    cwd: &Path,
+    shutdown: S,
 ) -> Option<futures::future::BoxFuture<'static, Result<(), DNSError>>>
 where
     X: DnsMessageExchanger + Sync + Send + Unpin + 'static,
+    S: Future<Output = ()> + Send + 'static,
 {
     let handler = DnsHandler { exchanger };
     let mut s = Server::new(handler);
@@ -399,7 +432,7 @@ where
     }
 
     if let Some(c) = listen.doh3 {
-        #[cfg(any(feature = "aws-lc-rs", feature = "ring"))]
+        #[cfg(any(feature = "doh3-aws-lc-rs", feature = "doh3-ring"))]
         {
             let started = UdpSocket::bind(c.addr)
                 .await
@@ -430,10 +463,10 @@ where
             has_server |= started;
             listener_failed |= !started;
         }
-        #[cfg(not(any(feature = "aws-lc-rs", feature = "ring")))]
+        #[cfg(not(any(feature = "doh3-aws-lc-rs", feature = "doh3-ring")))]
         {
             warn!(
-                "DoH3 listener {} ignored because chimera-dns was built without aws-lc-rs or ring",
+                "DoH3 listener {} requires the doh3-aws-lc-rs or doh3-ring feature",
                 c.addr
             );
             listener_failed = true;
@@ -446,14 +479,29 @@ where
             listener_failed,
             "DNS listener startup failed; every configured listener must start"
         );
+        if has_server {
+            let _ = s.shutdown_gracefully().await;
+        }
         return None;
     }
 
     let mut l = DnsListener { server: s };
+    let server_shutdown = l.server.shutdown_token().clone();
 
     Some(Box::pin(async move {
         info!("starting DNS server");
-        l.server.block_until_done().await.map_err(|x| {
+        let completed = tokio::select! {
+            result = l.server.block_until_done() => Some(result),
+            _ = shutdown => None,
+        };
+        let result = match completed {
+            Some(result) => result,
+            None => {
+                server_shutdown.cancel();
+                l.server.block_until_done().await
+            }
+        };
+        result.map_err(|x| {
             warn!("dns server error: {}", x);
             DNSError::Io(new_io_error(format!("dns server error: {x}")))
         })
@@ -499,6 +547,9 @@ mod plain_tests {
     async fn udp_and_tcp_listeners_work_without_crypto_features()
     -> anyhow::Result<()> {
         let mut mock_exchanger = MockDnsMessageExchanger::new();
+        mock_exchanger
+            .expect_wait_for_publication()
+            .returning(|| std::future::ready(Ok(())).boxed());
         mock_exchanger.expect_ipv6().returning(|| false);
         mock_exchanger.expect_exchange().returning(|_| {
             async {
@@ -564,6 +615,9 @@ mod plain_tests {
     async fn upstream_failure_sends_servfail_over_udp_and_tcp() -> anyhow::Result<()>
     {
         let mut mock_exchanger = MockDnsMessageExchanger::new();
+        mock_exchanger
+            .expect_wait_for_publication()
+            .returning(|| std::future::ready(Ok(())).boxed());
         mock_exchanger.expect_ipv6().returning(|| false);
         mock_exchanger.expect_exchange().times(2).returning(|_| {
             async {
@@ -638,6 +692,9 @@ mod plain_tests {
     async fn multi_question_queries_return_formerr_over_udp_and_tcp()
     -> anyhow::Result<()> {
         let mut mock_exchanger = MockDnsMessageExchanger::new();
+        mock_exchanger
+            .expect_wait_for_publication()
+            .returning(|| std::future::ready(Ok(())).boxed());
         mock_exchanger.expect_exchange().never();
 
         let udp_sock = UdpSocket::bind("127.0.0.1:0").await?;
@@ -718,6 +775,9 @@ mod plain_tests {
     #[tokio::test]
     async fn srv_dnssec_ad_bit_is_forwarded_to_exchanger() -> anyhow::Result<()> {
         let mut mock_exchanger = MockDnsMessageExchanger::new();
+        mock_exchanger
+            .expect_wait_for_publication()
+            .returning(|| std::future::ready(Ok(())).boxed());
         mock_exchanger.expect_ipv6().returning(|| false);
         mock_exchanger
             .expect_exchange()
@@ -781,16 +841,18 @@ mod plain_tests {
 
 #[cfg(all(test, any(feature = "aws-lc-rs", feature = "ring")))]
 mod tests {
+    use crate::DoH3Config;
     use crate::{
-        DNSListenAddr, DoH3Config, DoHConfig, DoTConfig, MockDnsMessageExchanger,
+        DNSListenAddr, DoHConfig, DoTConfig, MockDnsMessageExchanger,
         tests::setup_default_crypto_provider,
         tls::{self, global_root_store},
     };
     use futures::FutureExt;
+    #[cfg(any(feature = "doh3-aws-lc-rs", feature = "doh3-ring"))]
+    use hickory_net::h3::H3ClientStream;
     use hickory_net::{
         client::{Client, ClientHandle},
         h2::HttpsClientStream,
-        h3::H3ClientStream,
         runtime::TokioRuntimeProvider,
         tcp::TcpClientStream,
         tls::tls_client_connect,
@@ -904,6 +966,9 @@ mod tests {
         let _ = env_logger::try_init();
 
         let mut mock_exchanger = MockDnsMessageExchanger::new();
+        mock_exchanger
+            .expect_wait_for_publication()
+            .returning(|| std::future::ready(Ok(())).boxed());
         mock_exchanger.expect_ipv6().returning(|| false);
         mock_exchanger.expect_exchange().returning(|_| {
             async {
@@ -939,9 +1004,13 @@ mod tests {
         let doh_addr = doh_sock.local_addr()?;
         drop(doh_sock);
 
-        let doh3_sock = UdpSocket::bind("127.0.0.1:0").await?;
-        let doh3_addr = doh3_sock.local_addr()?;
-        drop(doh3_sock);
+        #[cfg(any(feature = "doh3-aws-lc-rs", feature = "doh3-ring"))]
+        let doh3_addr = {
+            let doh3_sock = UdpSocket::bind("127.0.0.1:0").await?;
+            let addr = doh3_sock.local_addr()?;
+            drop(doh3_sock);
+            addr
+        };
 
         let test_resources =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/resources");
@@ -968,12 +1037,15 @@ mod tests {
                 ca_key: Some(test_key.clone()),
                 ca_cert: Some(test_cert.clone()),
             }),
+            #[cfg(any(feature = "doh3-aws-lc-rs", feature = "doh3-ring"))]
             doh3: Some(DoH3Config {
                 addr: doh3_addr,
                 hostname: Some("dns.example.com".to_string()),
-                ca_key: Some(test_key),
-                ca_cert: Some(test_cert),
+                ca_key: Some(test_key.clone()),
+                ca_cert: Some(test_cert.clone()),
             }),
+            #[cfg(not(any(feature = "doh3-aws-lc-rs", feature = "doh3-ring")))]
+            doh3: None,
         };
 
         let listener =
@@ -1042,22 +1114,47 @@ mod tests {
         tokio::spawn(bg);
         send_query(&mut client).await?;
 
-        let mut tls_config = ClientConfig::builder()
-            .with_root_certificates(global_root_store())
-            .with_no_client_auth();
-        tls_config.alpn_protocols = vec!["h3".into()];
-        tls_config
-            .dangerous()
-            .set_certificate_verifier(Arc::new(tls::DummyTlsVerifier::new()));
+        #[cfg(any(feature = "doh3-aws-lc-rs", feature = "doh3-ring"))]
+        {
+            let mut tls_config = ClientConfig::builder()
+                .with_root_certificates(global_root_store())
+                .with_no_client_auth();
+            tls_config.alpn_protocols = vec!["h3".into()];
+            tls_config
+                .dangerous()
+                .set_certificate_verifier(Arc::new(tls::DummyTlsVerifier::new()));
 
-        let stream = H3ClientStream::builder()
-            .crypto_config(tls_config)
-            .build(doh3_addr, "dns.example.com".into(), "/dns-query".into())
-            .await?;
-        let (mut client, bg) = Client::<TokioRuntimeProvider>::from_sender(stream);
-        tokio::spawn(bg);
-        send_query(&mut client).await?;
+            let stream = H3ClientStream::builder()
+                .crypto_config(tls_config)
+                .build(doh3_addr, "dns.example.com".into(), "/dns-query".into())
+                .await?;
+            let (mut client, bg) =
+                Client::<TokioRuntimeProvider>::from_sender(stream);
+            tokio::spawn(bg);
+            send_query(&mut client).await?;
+        }
 
         Ok(())
+    }
+
+    #[tokio::test]
+    #[cfg(not(any(feature = "doh3-aws-lc-rs", feature = "doh3-ring")))]
+    async fn doh3_listener_without_feature_is_rejected() {
+        let listener = super::get_dns_listener(
+            DNSListenAddr {
+                doh3: Some(DoH3Config {
+                    addr: "127.0.0.1:0".parse().unwrap(),
+                    ca_cert: None,
+                    ca_key: None,
+                    hostname: Some("dns.example.com".to_owned()),
+                }),
+                ..Default::default()
+            },
+            MockDnsMessageExchanger::new(),
+            std::path::Path::new("."),
+        )
+        .await;
+
+        assert!(listener.is_none());
     }
 }

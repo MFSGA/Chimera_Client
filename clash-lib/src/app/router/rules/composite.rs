@@ -18,6 +18,47 @@ enum RuleExpression {
 }
 
 impl RuleExpression {
+    fn should_resolve_ip(&self) -> bool {
+        match self {
+            Self::Rule(rule) => rule.should_resolve_ip(),
+            Self::And(expressions) | Self::Or(expressions) => {
+                expressions.iter().any(Self::should_resolve_ip)
+            }
+            Self::Not(expression) => expression.should_resolve_ip(),
+        }
+    }
+
+    fn should_resolve_ip_for_session(&self, session: &Session) -> bool {
+        match self {
+            Self::Rule(rule) => rule.should_resolve_ip_for_session(session),
+            Self::And(expressions) => {
+                for expression in expressions {
+                    if expression.should_resolve_ip_for_session(session) {
+                        return true;
+                    }
+                    if !expression.evaluate(session) {
+                        return false;
+                    }
+                }
+                false
+            }
+            Self::Or(expressions) => {
+                for expression in expressions {
+                    if expression.should_resolve_ip_for_session(session) {
+                        return true;
+                    }
+                    if expression.evaluate(session) {
+                        return false;
+                    }
+                }
+                false
+            }
+            Self::Not(expression) => {
+                expression.should_resolve_ip_for_session(session)
+            }
+        }
+    }
+
     fn evaluate(&self, session: &Session) -> bool {
         match self {
             Self::Rule(rule) => rule.apply(session),
@@ -28,6 +69,85 @@ impl RuleExpression {
                 expressions.iter().any(|expr| expr.evaluate(session))
             }
             Self::Not(expression) => !expression.evaluate(session),
+        }
+    }
+
+    fn evaluate_for_route(
+        &self,
+        session: &Session,
+        allow_ip_resolution: bool,
+    ) -> Option<bool> {
+        match self {
+            Self::Rule(rule) => {
+                rule.evaluate_for_route(session, allow_ip_resolution)
+            }
+            Self::And(expressions) => {
+                for expression in expressions {
+                    if !expression
+                        .evaluate_for_route(session, allow_ip_resolution)?
+                    {
+                        return Some(false);
+                    }
+                }
+                Some(true)
+            }
+            Self::Or(expressions) => {
+                for expression in expressions {
+                    if expression.evaluate_for_route(session, allow_ip_resolution)? {
+                        return Some(true);
+                    }
+                }
+                Some(false)
+            }
+            Self::Not(expression) => expression
+                .evaluate_for_route(session, allow_ip_resolution)
+                .map(|matched| !matched),
+        }
+    }
+
+    fn evaluate_for_route_with_process(
+        &self,
+        session: &mut Session,
+        allow_ip_resolution: bool,
+        find_process: &mut dyn FnMut(&mut Session),
+    ) -> Option<bool> {
+        match self {
+            Self::Rule(rule) => rule.evaluate_for_route_with_process(
+                session,
+                allow_ip_resolution,
+                find_process,
+            ),
+            Self::And(expressions) => {
+                for expression in expressions {
+                    if !expression.evaluate_for_route_with_process(
+                        session,
+                        allow_ip_resolution,
+                        find_process,
+                    )? {
+                        return Some(false);
+                    }
+                }
+                Some(true)
+            }
+            Self::Or(expressions) => {
+                for expression in expressions {
+                    if expression.evaluate_for_route_with_process(
+                        session,
+                        allow_ip_resolution,
+                        find_process,
+                    )? {
+                        return Some(true);
+                    }
+                }
+                Some(false)
+            }
+            Self::Not(expression) => expression
+                .evaluate_for_route_with_process(
+                    session,
+                    allow_ip_resolution,
+                    find_process,
+                )
+                .map(|matched| !matched),
         }
     }
 }
@@ -213,6 +333,36 @@ impl RuleMatcher for CompositeRule {
     fn type_name(&self) -> &str {
         &self.operator
     }
+
+    fn should_resolve_ip(&self) -> bool {
+        self.expression.should_resolve_ip()
+    }
+
+    fn should_resolve_ip_for_session(&self, session: &Session) -> bool {
+        self.expression.should_resolve_ip_for_session(session)
+    }
+
+    fn evaluate_for_route(
+        &self,
+        session: &Session,
+        allow_ip_resolution: bool,
+    ) -> Option<bool> {
+        self.expression
+            .evaluate_for_route(session, allow_ip_resolution)
+    }
+
+    fn evaluate_for_route_with_process(
+        &self,
+        session: &mut Session,
+        allow_ip_resolution: bool,
+        find_process: &mut dyn FnMut(&mut Session),
+    ) -> Option<bool> {
+        self.expression.evaluate_for_route_with_process(
+            session,
+            allow_ip_resolution,
+            find_process,
+        )
+    }
 }
 
 #[cfg(test)]
@@ -337,6 +487,38 @@ mod tests {
     }
 
     #[test]
+    fn composite_process_lookup_respects_short_circuiting() {
+        let process = rule("OR", "((DOMAIN,example.com),(PROCESS-NAME,browser))");
+        let mut session = session("example.com", 443, Network::Tcp);
+        let lookups = std::sync::atomic::AtomicUsize::new(0);
+        let mut find_process = |_sess: &mut Session| {
+            lookups.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        };
+
+        assert_eq!(
+            process.evaluate_for_route_with_process(
+                &mut session,
+                false,
+                &mut find_process,
+            ),
+            Some(true)
+        );
+        assert_eq!(lookups.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        let process_first =
+            rule("OR", "((PROCESS-NAME,browser),(DOMAIN,example.com))");
+        assert_eq!(
+            process_first.evaluate_for_route_with_process(
+                &mut session,
+                false,
+                &mut find_process,
+            ),
+            Some(true)
+        );
+        assert_eq!(lookups.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
     fn source_cidr_and_domain_regex_work_as_leaves() {
         let mut source_session = session("example.com", 443, Network::Tcp);
         source_session.source = "192.168.1.20:50000".parse().unwrap();
@@ -415,5 +597,33 @@ mod tests {
         assert!(rule.apply(&session("b.com", 53, Network::Udp)));
         assert!(!rule.apply(&session("a.com", 53, Network::Udp)));
         assert!(!rule.apply(&session("b.com", 443, Network::Tcp)));
+    }
+
+    #[test]
+    fn ip_resolution_respects_composite_short_circuiting() {
+        let and = rule("AND", "((NETWORK,TCP),(IP-CIDR,192.0.2.0/24))");
+        assert!(and.should_resolve_ip());
+        assert!(!and.should_resolve_ip_for_session(&session(
+            "example.com",
+            443,
+            Network::Udp,
+        )));
+        assert!(and.should_resolve_ip_for_session(&session(
+            "example.com",
+            443,
+            Network::Tcp,
+        )));
+
+        let or = rule("OR", "((DOMAIN,example.com),(IP-CIDR,192.0.2.0/24))");
+        assert!(!or.should_resolve_ip_for_session(&session(
+            "example.com",
+            443,
+            Network::Tcp,
+        )));
+        assert!(or.should_resolve_ip_for_session(&session(
+            "other.example",
+            443,
+            Network::Tcp,
+        )));
     }
 }

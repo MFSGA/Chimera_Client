@@ -424,7 +424,6 @@ impl Runner for ApiRunner {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take();
 
-        tracing::debug!("API controller configuration: {:?}", controller_cfg);
         let ipc_addr = controller_cfg.external_controller_ipc;
         let tcp_addr = controller_cfg.external_controller;
         let endpoint_count =

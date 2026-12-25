@@ -6,12 +6,19 @@ use std::{
     time::Duration,
 };
 
-use futures::StreamExt;
 use tokio::sync::{Mutex, RwLock};
 use tracing::{debug, error, info};
 use uuid::Uuid;
 
 use erased_serde::Serialize;
+
+mod pool_retirement;
+#[cfg(test)]
+use pool_retirement::reset_unique_connection_pools;
+use pool_retirement::{
+    PoolResetOutcome, PoolRetirementState, ensure_pool_generation_current,
+    handler_identity, reset_unique_connection_pools_detailed, summarize_pool_resets,
+};
 
 use crate::{
     Error,
@@ -72,12 +79,20 @@ use crate::proxy::trojan;
 #[cfg(feature = "wireguard")]
 use crate::proxy::wg;
 
+struct DeferredProxyProvider {
+    provider: ThreadSafeProxyProvider,
+    cached: bool,
+    needs_dns: bool,
+    required: bool,
+}
+
 pub struct OutboundManager {
     /// name -> handler
     /// handlers: HashMap<String, AnyOutboundHandler>,
     /// proxy_names: Vec<String>,
     /// name -> provider
     proxy_providers: HashMap<String, ThreadSafeProxyProvider>,
+    deferred_proxy_providers: Vec<DeferredProxyProvider>,
     proxy_manager: ProxyManager,
     selector_control: HashMap<String, ThreadSafeSelectorControl>,
     cache_store: ThreadSafeCacheFile,
@@ -91,143 +106,8 @@ pub struct OutboundManager {
     pool_retirement: Mutex<PoolRetirementState>,
 }
 
-#[derive(Default)]
-struct PoolRetirementState {
-    generation: Option<u64>,
-    ready: HashMap<usize, Weak<dyn crate::proxy::OutboundHandler>>,
-    failed: HashMap<usize, String>,
-}
-
-struct PoolResetOutcome {
-    identity: usize,
-    handler: Weak<dyn crate::proxy::OutboundHandler>,
-    result: io::Result<u32>,
-}
-
-fn handler_identity(handler: &AnyOutboundHandler) -> usize {
-    Arc::as_ptr(handler) as *const () as usize
-}
-
-async fn reset_unique_connection_pools_detailed(
-    handlers: Vec<AnyOutboundHandler>,
-) -> Vec<PoolResetOutcome> {
-    let mut seen = HashSet::new();
-    let mut pending = futures::stream::FuturesUnordered::new();
-    for handler in handlers {
-        let identity = handler_identity(&handler);
-        if seen.insert(identity) {
-            let weak = Arc::downgrade(&handler);
-            pending.push(async move {
-                let result = tokio::time::timeout(
-                    Duration::from_secs(5),
-                    handler.reset_connection_pool(),
-                )
-                .await
-                .unwrap_or_else(|_| {
-                    Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "outbound pool reset timed out",
-                    ))
-                });
-                PoolResetOutcome {
-                    identity,
-                    handler: weak,
-                    result,
-                }
-            });
-        }
-    }
-    let mut outcomes = Vec::new();
-    while let Some(outcome) = pending.next().await {
-        outcomes.push(outcome);
-    }
-    outcomes
-}
-
-fn summarize_pool_resets(outcomes: &[PoolResetOutcome]) -> io::Result<u32> {
-    let mut reset = 0_u32;
-    let mut errors = Vec::new();
-    for outcome in outcomes {
-        match &outcome.result {
-            Ok(count) => reset = reset.saturating_add(*count),
-            Err(error) => errors.push(error.to_string()),
-        }
-    }
-    if errors.is_empty() {
-        Ok(reset)
-    } else {
-        Err(io::Error::other(errors.join("; ")))
-    }
-}
-
 pub type ThreadSafeOutboundManager = Arc<OutboundManager>;
 static DEFAULT_LATENCY_TEST_URL: &str = "http://www.gstatic.com/generate_204";
-
-impl PoolRetirementState {
-    fn record(&mut self, generation: u64, outcomes: &[PoolResetOutcome]) {
-        self.generation = Some(generation);
-        self.ready.clear();
-        self.failed.clear();
-        for outcome in outcomes {
-            match &outcome.result {
-                Ok(_) => {
-                    self.ready.insert(outcome.identity, outcome.handler.clone());
-                }
-                Err(error) => {
-                    self.failed.insert(outcome.identity, error.to_string());
-                }
-            }
-        }
-    }
-}
-
-#[cfg(test)]
-async fn reset_unique_connection_pools(
-    handlers: Vec<AnyOutboundHandler>,
-) -> io::Result<u32> {
-    summarize_pool_resets(&reset_unique_connection_pools_detailed(handlers).await)
-}
-
-async fn ensure_pool_generation_current<F, Fut>(
-    network_path_source: &NetworkPathSource,
-    reset_gate: &Mutex<()>,
-    pool_generation: &Mutex<Option<u64>>,
-    mut reset_pools: F,
-) -> io::Result<bool>
-where
-    F: FnMut(u64) -> Fut,
-    Fut: std::future::Future<Output = io::Result<()>>,
-{
-    let _reset_gate = reset_gate.lock().await;
-    let mut pool_generation = pool_generation.lock().await;
-    // A flow can wait behind manual recovery or another flow's pool reset.
-    // Read the observed generation only after acquiring the reset gate.
-    // If a second network change happens during retirement, retry against
-    // the newest generation, but bound the work under a flapping network.
-    const MAX_GENERATION_ATTEMPTS: usize = 3;
-    for _ in 0..MAX_GENERATION_ATTEMPTS {
-        let Some((generation, ..)) = network_path_source.snapshot().await else {
-            return Ok(false);
-        };
-        if *pool_generation == Some(generation) {
-            return Ok(false);
-        }
-
-        reset_pools(generation).await?;
-        let current_generation = network_path_source
-            .snapshot()
-            .await
-            .map(|(current, ..)| current);
-        if current_generation == Some(generation) {
-            *pool_generation = Some(generation);
-            return Ok(true);
-        }
-    }
-    Err(io::Error::new(
-        io::ErrorKind::Interrupted,
-        "network changed repeatedly while retiring stale outbound pools",
-    ))
-}
 
 /// Init process:
 /// 1. Load all plaint outbounds from config using the unbounded function
@@ -270,6 +150,7 @@ impl OutboundManager {
             registry,
             NetworkPathSource::default(),
             false,
+            false,
         )
         .await
     }
@@ -286,6 +167,7 @@ impl OutboundManager {
         registry: OutboundHandlerRegistry,
         network_path_source: NetworkPathSource,
         protect_provider_dns: bool,
+        defer_http_provider_initialization: bool,
     ) -> Result<Self, Error> {
         // Build all handlers in a plain HashMap during initialization.
         // Once fully assembled it is written into the shared registry so that
@@ -301,6 +183,7 @@ impl OutboundManager {
             proxy_manager,
             selector_control,
             proxy_providers: provider_registry,
+            deferred_proxy_providers: Vec::new(),
             cache_store: cache_store.clone(),
             network_path_source,
             pool_reset_gate: Mutex::new(()),
@@ -309,13 +192,16 @@ impl OutboundManager {
         };
 
         debug!("initializing proxy providers");
-        m.load_proxy_providers(
-            cwd,
-            proxy_providers,
-            dns_resolver,
-            protect_provider_dns,
-        )
-        .await?;
+        m.deferred_proxy_providers = m
+            .load_proxy_providers(
+                cwd,
+                proxy_providers,
+                dns_resolver,
+                protect_provider_dns,
+                defer_http_provider_initialization,
+                &outbound_groups,
+            )
+            .await?;
 
         debug!("initializing handlers");
         m.load_handlers(
@@ -635,6 +521,26 @@ impl OutboundManager {
         r
     }
 
+    /// List group handlers only, using the same metadata as /proxies.
+    pub async fn get_groups(
+        &self,
+    ) -> Vec<HashMap<String, Box<dyn Serialize + Send>>> {
+        let mut handlers: Vec<_> = self
+            .registry
+            .read()
+            .await
+            .iter()
+            .filter(|(_, handler)| handler.try_as_group_handler().is_some())
+            .map(|(name, handler)| (name.clone(), handler.clone()))
+            .collect();
+        handlers.sort_by(|(a, _), (b, _)| a.cmp(b));
+        let mut groups = Vec::with_capacity(handlers.len());
+        for (_, handler) in handlers {
+            groups.push(self.get_proxy(&handler).await);
+        }
+        groups
+    }
+
     pub async fn get_proxy(
         &self,
         proxy: &AnyOutboundHandler,
@@ -710,6 +616,80 @@ impl OutboundManager {
 
     pub fn get_proxy_providers(&self) -> HashMap<String, ThreadSafeProxyProvider> {
         self.proxy_providers.clone()
+    }
+
+    /// A live GeoSite bootstrap can use cached nodes and IP-address
+    /// subscriptions immediately. Drain each provider once, leaving only
+    /// protected reload candidates for the separate post-commit path.
+    pub(crate) async fn initialize_providers_for_geosite(
+        &mut self,
+        geosite_ready: bool,
+    ) -> Result<(), Error> {
+        if self.deferred_proxy_providers.is_empty() {
+            return Ok(());
+        }
+        for pending in std::mem::take(&mut self.deferred_proxy_providers) {
+            if !geosite_ready && (pending.cached || pending.needs_dns) {
+                self.deferred_proxy_providers.push(pending);
+                continue;
+            }
+            let provider = pending.provider.read().await;
+            // A prepared cache is already visible to the selector, but still
+            // needs its health checks and refresh loop activated. A cold fetch
+            // should fail immediately, as it would in ordinary live startup.
+            let result = if pending.cached {
+                provider.activate_after_commit().await
+            } else {
+                provider.initialize().await
+            };
+            if result.is_err() {
+                let name = provider.name();
+                if pending.required {
+                    return Err(Error::Operation(format!(
+                        "failed to initialize HTTP proxy provider {name} during GeoSite bootstrap"
+                    )));
+                }
+                // Preserve ordinary startup semantics for an unused provider.
+                error!(provider = name, "skipping unavailable HTTP proxy provider");
+                self.proxy_providers.remove(name);
+            }
+        }
+        // Selectors were constructed before all provider nodes were visible.
+        // Reapply a saved selection if the downloaded subscription contains it.
+        for (name, selector) in &self.selector_control {
+            if let Some(saved) = self.cache_store.get_selected(name).await {
+                let _ = selector.select(&saved).await;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn activate_deferred_providers_after_commit(&self) {
+        for pending in &self.deferred_proxy_providers {
+            let provider = pending.provider.clone();
+            tokio::spawn(async move {
+                let provider = provider.read().await;
+                if provider.activate_after_commit().await.is_err() {
+                    error!(
+                        provider = provider.name(),
+                        "deferred proxy provider initialization failed after bounded retries; provider remains registered (details withheld)"
+                    );
+                }
+            });
+        }
+    }
+
+    /// Initial provider health probes may be suppressed while the candidate
+    /// DNS owner is unpublished. Run a fresh probe after the successful
+    /// protected runtime commit, without blocking the reload control loop.
+    #[cfg(all(target_os = "macos", feature = "tun"))]
+    pub(crate) fn resume_provider_health_checks_after_commit(&self) {
+        for provider in self.proxy_providers.values() {
+            let provider = Arc::clone(provider);
+            tokio::spawn(async move {
+                provider.read().await.healthcheck().await;
+            });
+        }
     }
 
     /// S04b-l: prove that this manager's *socket path planning* source
@@ -1372,18 +1352,28 @@ impl OutboundManager {
         proxy_providers: HashMap<String, OutboundProxyProviderDef>,
         resolver: ThreadSafeDNSResolver,
         protect_provider_dns: bool,
-    ) -> Result<(), Error> {
+        defer_http_provider_initialization: bool,
+        groups: &[OutboundGroupProtocol],
+    ) -> Result<Vec<DeferredProxyProvider>, Error> {
         let provider_registry = &mut self.proxy_providers;
+        let mut deferred_provider_names = HashSet::new();
+        let mut deferred_providers = Vec::new();
         for (name, provider) in proxy_providers.into_iter() {
             match provider {
                 OutboundProxyProviderDef::Http(http) => {
                     debug!("loading http proxy provider `{}`", name);
+                    let url = http.url.parse::<hyper::Uri>().map_err(|e| {
+                        Error::InvalidConfig(format!(
+                            "invalid http proxy provider `{name}` url: {e}"
+                        ))
+                    })?;
+                    let needs_dns = url.host().is_none_or(|host| {
+                        host.trim_matches(['[', ']'])
+                            .parse::<std::net::IpAddr>()
+                            .is_err()
+                    });
                     let vehicle = Arc::new(http_vehicle::Vehicle::new(
-                        http.url.parse::<hyper::Uri>().map_err(|e| {
-                            Error::InvalidConfig(format!(
-                                "invalid http proxy provider `{name}` url: {e}"
-                            ))
-                        })?,
+                        url,
                         &http.path,
                         Some(&cwd),
                         resolver.clone(),
@@ -1417,6 +1407,29 @@ impl OutboundManager {
                             ))
                         })?,
                     ));
+                    if defer_http_provider_initialization {
+                        let cached = provider
+                            .read()
+                            .await
+                            .prepare_candidate_from_cache()
+                            .await
+                            .map_err(|error| {
+                                Error::Operation(format!(
+                                    "failed to prepare cached HTTP proxy provider {name}: {error}"
+                                ))
+                            })?;
+                        deferred_provider_names.insert(name.clone());
+                        deferred_providers.push(DeferredProxyProvider {
+                            provider: provider.clone(),
+                            cached,
+                            needs_dns,
+                            required: groups.iter().any(|group| {
+                                group
+                                    .use_providers()
+                                    .is_some_and(|names| names.contains(&name))
+                            }),
+                        });
+                    }
                     provider_registry.insert(name, provider);
                 }
                 OutboundProxyProviderDef::File(file) => {
@@ -1544,6 +1557,9 @@ impl OutboundManager {
             .collect();
         let mut failed = Vec::new();
         for (name, provider) in providers {
+            if deferred_provider_names.contains(&name) {
+                continue;
+            }
             info!("initializing provider {}", name);
             if let Err(err) = provider.read().await.initialize().await {
                 error!("failed to initialize proxy provider {}: {}", name, err);
@@ -1556,7 +1572,7 @@ impl OutboundManager {
             provider_registry.remove(&name);
         }
 
-        Ok(())
+        Ok(deferred_providers)
     }
 }
 
@@ -1865,6 +1881,7 @@ ip: not-an-ip
             .collect::<HashMap<_, _>>();
         OutboundManager {
             proxy_providers: HashMap::new(),
+            deferred_proxy_providers: Vec::new(),
             proxy_manager: ProxyManager::new(dns, None),
             selector_control: HashMap::new(),
             cache_store: ThreadSafeCacheFile::new(

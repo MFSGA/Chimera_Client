@@ -123,6 +123,45 @@ fn s00_fake_ip_filter_and_range_remain_legacy_values() {
 }
 
 #[test]
+fn mihomo_whitelist_mode_reaches_runtime_dns_configuration() {
+    let dns = load(
+        r#"
+  enable: true
+  enhanced-mode: fake-ip
+  nameserver: [1.1.1.1]
+  default-nameserver: [223.5.5.5]
+  fake-ip-filter-mode: whitelist
+  fake-ip-filter: ["*.protected.example"]
+"#,
+        false,
+    );
+    assert_eq!(format!("{:?}", dns.fake_ip_filter_mode), "Whitelist");
+    assert_eq!(dns.fake_ip_filter, ["*.protected.example"]);
+}
+
+#[test]
+fn mihomo_unsupported_fake_ip_filter_sources_fail_instead_of_leaking() {
+    for pattern in [
+        "rule-set:proxy-filter",
+        "geosite:gfw",
+        "RULE-SET,proxy-filter,fake-ip",
+        "GEOSITE,gfw,fake-ip",
+        "MATCH,fake-ip",
+    ] {
+        let body = format!(
+            "  enable: true\n  enhanced-mode: fake-ip\n  nameserver: [1.1.1.1]\n  default-nameserver: [223.5.5.5]\n  fake-ip-filter-mode: whitelist\n  fake-ip-filter: ['{pattern}']\n"
+        );
+        let diagnostic = error(&body);
+        assert!(
+            diagnostic.contains("dns.fake-ip-filter")
+                && diagnostic.contains("unsupported")
+                && !diagnostic.contains(pattern),
+            "unsupported Mihomo filter must be rejected without exposing the private selector: {diagnostic}"
+        );
+    }
+}
+
+#[test]
 fn s00_nameserver_policy_single_string_keeps_original_server() {
     let dns = load(
         r#"
@@ -135,7 +174,9 @@ fn s00_nameserver_policy_single_string_keeps_original_server() {
         false,
     );
     assert_eq!(dns.nameserver_policy.len(), 1);
-    let server = &dns.nameserver_policy["+.corp.internal"];
+    let servers = &dns.nameserver_policy["+.corp.internal"];
+    assert_eq!(servers.len(), 1);
+    let server = &servers[0];
     assert_eq!(server.net, DNSNetMode::Tcp);
     assert_eq!(server.host.to_string(), "192.0.2.53");
     assert_eq!(server.port, 1053);
@@ -194,12 +235,27 @@ fn s00_proxy_and_direct_nameservers_remain_distinct() {
 }
 
 #[test]
+fn s00_respect_rules_without_proxy_bootstrap_is_rejected() {
+    // Fixed Mihomo ref 63bd52e: config/config.go::parseDNS rejects this
+    // before constructing a resolver, even if nameserver has #proxy.
+    let diagnostic = error(
+        "  enable: true\n  nameserver: ['udp://1.1.1.1#proxy=PROXY']\n  respect-rules: true\n",
+    );
+    assert!(diagnostic.contains("dns.respect-rules"), "{diagnostic}");
+    assert!(
+        diagnostic.contains("dns.proxy-server-nameserver"),
+        "{diagnostic}"
+    );
+}
+
+#[test]
 fn s00_respect_rules_and_legacy_proxy_modifier_are_preserved() {
     let dns = load(
         r#"
   enable: true
   nameserver: ["udp://1.1.1.1#proxy=PROXY"]
   default-nameserver: [223.5.5.5]
+  proxy-server-nameserver: [9.9.9.9]
   respect-rules: true
 "#,
         false,
@@ -272,17 +328,18 @@ fn s00_business_rule_order_and_no_resolve_options_are_preserved() {
 }
 
 #[test]
-fn s00_old_nameserver_policy_does_not_accept_new_array_syntax() {
-    let result = error(
+fn s00_nameserver_policy_array_preserves_legacy_scalar_and_order() {
+    let dns = load(
         r#"
   enable: true
   nameserver: [1.1.1.1]
   nameserver-policy:
     example.com: [1.1.1.1, 8.8.8.8]
 "#,
+        false,
     );
-    assert!(
-        result.contains("invalid type") || result.contains("expected a string"),
-        "unexpected error for legacy single-string policy: {result}"
-    );
+    let servers = &dns.nameserver_policy["example.com"];
+    assert_eq!(servers.len(), 2);
+    assert_eq!(servers[0].host.to_string(), "1.1.1.1");
+    assert_eq!(servers[1].host.to_string(), "8.8.8.8");
 }

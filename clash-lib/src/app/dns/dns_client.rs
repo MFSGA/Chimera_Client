@@ -149,6 +149,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             Arc::new(Mutex::new(DnsPathUse::default())),
         )
         .await;
@@ -714,6 +715,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn network_reset_bootstrap_timeout_fails_before_transport_rebuild() {
+        // A network-path reset must not dial the previous upstream address or
+        // fall back to the system resolver when managed bootstrap times out.
+        let mut bootstrap = MockClashResolver::new();
+        bootstrap
+            .expect_reset_transports()
+            .once()
+            .returning(|| Ok(0));
+        bootstrap
+            .expect_resolve()
+            .with(
+                mockall::predicate::eq("example.org"),
+                mockall::predicate::eq(false),
+            )
+            .once()
+            .returning(|_, _| Err(anyhow::anyhow!("managed bootstrap timeout")));
+        let mut outbound = MockClashResolver::new();
+        outbound
+            .expect_reset_transports()
+            .once()
+            .returning(|| Ok(0));
+        let mut client = client_with_ecs(None);
+        client.bootstrap_resolver = Some(Arc::new(bootstrap));
+        client.outbound_resolver = Some(Arc::new(outbound));
+        let original_address = client.cfg.read().await.addr();
+
+        client.reset_transport().await.unwrap();
+        let error = match client.rebuild_with_retries().await {
+            Ok(_) => panic!("network reset must fail closed on bootstrap timeout"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("managed bootstrap timeout"), "{error}");
+        assert_eq!(client.cfg.read().await.addr(), original_address);
+        assert!(client.inner.read().await.c.is_none());
+        assert!(client.refresh_address_on_rebuild.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
     async fn reset_transport_aborts_background_and_marks_address_refresh() {
         let client = client_with_ecs(None);
         client.inner.write().await.bg_handle =
@@ -740,6 +779,202 @@ mod tests {
 
         assert_eq!(client.reset_transport().await.unwrap(), 4);
         assert!(client.refresh_address_on_rebuild.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn reset_transport_resets_distinct_managed_outbound_resolver() {
+        // After a network-path change, a distinct transport resolver must
+        // release its old upstream sockets, not just the bootstrap resolver.
+        let mut bootstrap = MockClashResolver::new();
+        bootstrap
+            .expect_reset_transports()
+            .once()
+            .returning(|| Ok(2));
+        let mut outbound = MockClashResolver::new();
+        outbound
+            .expect_reset_transports()
+            .once()
+            .returning(|| Ok(4));
+        let mut client = client_with_ecs(None);
+        client.bootstrap_resolver = Some(Arc::new(bootstrap));
+        client.outbound_resolver = Some(Arc::new(outbound));
+
+        assert_eq!(client.reset_transport().await.unwrap(), 7);
+        assert!(client.inner.read().await.c.is_none());
+        assert!(client.refresh_address_on_rebuild.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn reset_transport_clears_distinct_outbound_even_if_bootstrap_reset_fails()
+    {
+        // A bootstrap reset error must not skip cleanup of a separate
+        // managed transport resolver or reactivate the old DNS stream.
+        let mut bootstrap = MockClashResolver::new();
+        bootstrap
+            .expect_reset_transports()
+            .once()
+            .returning(|| Err(anyhow::anyhow!("bootstrap reset unavailable")));
+        let mut outbound = MockClashResolver::new();
+        outbound
+            .expect_reset_transports()
+            .once()
+            .returning(|| Ok(2));
+        let mut client = client_with_ecs(None);
+        client.bootstrap_resolver = Some(Arc::new(bootstrap));
+        client.outbound_resolver = Some(Arc::new(outbound));
+        client.inner.write().await.bg_handle =
+            Some(tokio::spawn(std::future::pending::<()>()));
+
+        let error = client.reset_transport().await.unwrap_err().to_string();
+        assert!(error.contains("bootstrap reset unavailable"), "{error}");
+        let inner = client.inner.read().await;
+        assert!(inner.c.is_none());
+        assert!(inner.bg_handle.is_none());
+        assert!(client.refresh_address_on_rebuild.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn reset_transport_reports_both_managed_resolver_failures() {
+        // Both managed reset attempts run even when the first fails; losing
+        // the outbound error would hide a network-path cleanup failure.
+        let mut bootstrap = MockClashResolver::new();
+        bootstrap
+            .expect_reset_transports()
+            .once()
+            .returning(|| Err(anyhow::anyhow!("bootstrap reset timeout")));
+        let mut outbound = MockClashResolver::new();
+        outbound
+            .expect_reset_transports()
+            .once()
+            .returning(|| Err(anyhow::anyhow!("outbound transport reset error")));
+        let mut client = client_with_ecs(None);
+        client.bootstrap_resolver = Some(Arc::new(bootstrap));
+        client.outbound_resolver = Some(Arc::new(outbound));
+
+        let error = client.reset_transport().await.unwrap_err().to_string();
+        assert!(error.contains("bootstrap reset timeout"), "{error}");
+        assert!(error.contains("outbound transport reset error"), "{error}");
+        assert!(client.inner.read().await.c.is_none());
+        assert!(client.refresh_address_on_rebuild.load(Ordering::Acquire));
+    }
+
+    struct StalledBootstrapReset;
+
+    #[async_trait]
+    impl ClashResolver for StalledBootstrapReset {
+        async fn resolve(
+            &self,
+            _host: &str,
+            _enhanced: bool,
+        ) -> anyhow::Result<Option<net::IpAddr>> {
+            unreachable!("DNS lookup not needed in reset test")
+        }
+
+        async fn resolve_v4(
+            &self,
+            _host: &str,
+            _enhanced: bool,
+        ) -> anyhow::Result<Option<net::Ipv4Addr>> {
+            unreachable!("IPv4 lookup not needed in reset test")
+        }
+
+        async fn resolve_v6(
+            &self,
+            _host: &str,
+            _enhanced: bool,
+        ) -> anyhow::Result<Option<net::Ipv6Addr>> {
+            unreachable!("IPv6 lookup not needed in reset test")
+        }
+
+        async fn cached_for(&self, _ip: net::IpAddr) -> Option<String> {
+            None
+        }
+
+        async fn exchange(&self, _message: &Message) -> anyhow::Result<Message> {
+            unreachable!("DNS exchange not needed in reset test")
+        }
+
+        async fn reverse_lookup(&self, _ip: net::IpAddr) -> Option<String> {
+            None
+        }
+
+        async fn is_fake_ip(&self, _ip: net::IpAddr) -> bool {
+            false
+        }
+
+        async fn fake_ip_for_host(&self, _host: &str) -> Option<net::IpAddr> {
+            None
+        }
+
+        fn fake_ip_enabled(&self) -> bool {
+            false
+        }
+
+        fn ipv6(&self) -> bool {
+            false
+        }
+
+        fn set_ipv6(&self, _enable: bool) {}
+
+        async fn reset_transports(&self) -> anyhow::Result<u32> {
+            std::future::pending().await
+        }
+
+        fn kind(&self) -> crate::app::dns::ResolverKind {
+            crate::app::dns::ResolverKind::Clash
+        }
+    }
+
+    #[tokio::test]
+    async fn stalled_bootstrap_reset_cannot_prevent_outbound_reset_attempt() {
+        // EnhancedResolver bounds each client's reset to five seconds. A
+        // stalled bootstrap must not keep a *different* managed outbound
+        // resolver from receiving its own reset before that deadline.
+        let called = Arc::new(AtomicBool::new(false));
+        let observed = called.clone();
+        let mut outbound = MockClashResolver::new();
+        outbound
+            .expect_reset_transports()
+            .times(0..=1)
+            .returning(move || {
+                observed.store(true, Ordering::SeqCst);
+                Ok(1)
+            });
+        let mut client = client_with_ecs(None);
+        client.bootstrap_resolver = Some(Arc::new(StalledBootstrapReset));
+        client.outbound_resolver = Some(Arc::new(outbound));
+
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(100),
+                client.reset_transport(),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            called.load(Ordering::SeqCst),
+            "outbound resolver reset was skipped while bootstrap hung"
+        );
+        assert!(client.inner.read().await.c.is_none());
+        assert!(client.refresh_address_on_rebuild.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn reset_transport_does_not_reset_shared_resolver_twice() {
+        // The normal node-DNS configuration uses the same managed resolver
+        // for bootstrap and transport, which must receive only one reset.
+        let mut resolver = MockClashResolver::new();
+        resolver
+            .expect_reset_transports()
+            .once()
+            .returning(|| Ok(3));
+        let shared: Arc<dyn ClashResolver> = Arc::new(resolver);
+        let mut client = client_with_ecs(None);
+        client.bootstrap_resolver = Some(shared.clone());
+        client.outbound_resolver = Some(shared);
+
+        assert_eq!(client.reset_transport().await.unwrap(), 4);
     }
 
     #[tokio::test]
@@ -1082,6 +1317,7 @@ impl DnsClient {
         let (client, background) = dns_stream_builder(
             &cfg,
             self.outbound_resolver.clone(),
+            self.rule_dispatch.as_ref().map(|_| self.host.clone()),
             self.rule_dispatch.clone(),
             self.network_path_source.clone(),
             #[cfg(test)]
@@ -1537,12 +1773,56 @@ impl Client for DnsClient {
             background.abort();
         }
         drop(inner);
-        let reset = if let Some(resolver) = &self.bootstrap_resolver {
-            resolver.reset_transports().await?
-        } else {
-            0
-        };
-        Ok(reset.saturating_add(1))
+        // Bootstrap and outbound DNS can use different managed resolvers.
+        // Clear both after a path change so a rebuilt transport never relies
+        // on an outbound resolver that still holds sockets from the old path.
+        // The normal node-DNS setup shares one resolver: reset it only once.
+        // Reset independent managed resolvers concurrently. The outer DNS
+        // reset has a bounded deadline; awaiting a stalled bootstrap first
+        // must not prevent the outbound resolver from being cleared at all.
+        let (bootstrap_reset, outbound_reset) = tokio::join!(
+            async {
+                if let Some(resolver) = &self.bootstrap_resolver {
+                    Some(resolver.reset_transports().await)
+                } else {
+                    None
+                }
+            },
+            async {
+                if let Some(resolver) = &self.outbound_resolver
+                    && self
+                        .bootstrap_resolver
+                        .as_ref()
+                        .is_none_or(|bootstrap| !Arc::ptr_eq(bootstrap, resolver))
+                {
+                    Some(resolver.reset_transports().await)
+                } else {
+                    None
+                }
+            },
+        );
+        let mut reset = 1_u32;
+        let mut errors = Vec::new();
+        if let Some(result) = bootstrap_reset {
+            match result {
+                Ok(count) => reset = reset.saturating_add(count),
+                Err(error) => {
+                    errors.push(format!("bootstrap resolver reset: {error}"))
+                }
+            }
+        }
+        if let Some(result) = outbound_reset {
+            match result {
+                Ok(count) => reset = reset.saturating_add(count),
+                Err(error) => {
+                    errors.push(format!("outbound resolver reset: {error}"))
+                }
+            }
+        }
+        if !errors.is_empty() {
+            return Err(anyhow!(errors.join("; ")));
+        }
+        Ok(reset)
     }
 
     #[instrument(skip(msg), level = "trace")]
@@ -1729,6 +2009,7 @@ impl DnsClient {
         let (tcp_client, tcp_background) = dns_stream_builder(
             &tcp_cfg,
             self.outbound_resolver.clone(),
+            self.rule_dispatch.as_ref().map(|_| self.host.clone()),
             self.rule_dispatch.clone(),
             self.network_path_source.clone(),
             #[cfg(test)]
@@ -1762,6 +2043,7 @@ impl DnsClient {
 async fn dns_stream_builder(
     cfg: &DnsConfig,
     outbound_resolver: Option<Arc<dyn ClashResolver>>,
+    route_host: Option<url::Host<String>>,
     rule_dispatch: Option<Arc<RuleDispatch>>,
     network_path_source: Option<NetworkPathSource>,
     #[cfg(test)] _tls_root_store: Option<Arc<rustls::RootCertStore>>,
@@ -1783,7 +2065,8 @@ async fn dns_stream_builder(
                     rule_dispatch.clone(),
                     network_path_source.clone(),
                     selected_path.clone(),
-                ),
+                )
+                .with_upstream_host(route_host.clone()),
             )
             .with_timeout(Some(Duration::from_secs(5)))
             .build();
@@ -1804,7 +2087,8 @@ async fn dns_stream_builder(
                     rule_dispatch.clone(),
                     network_path_source.clone(),
                     selected_path.clone(),
-                ),
+                )
+                .with_upstream_host(route_host.clone()),
             );
 
             let stream = stream_future
@@ -1842,7 +2126,8 @@ async fn dns_stream_builder(
                     rule_dispatch.clone(),
                     network_path_source.clone(),
                     selected_path.clone(),
-                ),
+                )
+                .with_upstream_host(route_host.clone()),
             );
 
             let stream = stream_future
@@ -1887,7 +2172,8 @@ async fn dns_stream_builder(
                     rule_dispatch.clone(),
                     network_path_source.clone(),
                     selected_path.clone(),
-                ),
+                )
+                .with_upstream_host(route_host.clone()),
             )
             .build(*addr, host.to_string().into(), path.clone().into())
             .await
@@ -1900,5 +2186,188 @@ async fn dns_stream_builder(
         DnsConfig::Tls(..) | DnsConfig::Https(..) => Err(Error::InvalidConfig(
             "encrypted DNS requires the `aws-lc-rs` or `ring` feature".to_owned(),
         )),
+    }
+}
+
+#[cfg(test)]
+mod dns_comparisons {
+    use super::*;
+    use crate::{
+        Session,
+        app::{
+            dispatcher::{BoxedChainedDatagram, BoxedChainedStream},
+            dns::MockClashResolver,
+            outbound::manager::OutboundManager,
+            profile::ThreadSafeCacheFile,
+            router::Router,
+        },
+        proxy::{AnyOutboundHandler, DialWithConnector, OutboundType},
+    };
+    use std::{collections::HashMap, io};
+    type Observed = (&'static str, Option<String>, Option<IpAddr>, Option<IpAddr>);
+    #[derive(Debug)]
+    struct Recorder(&'static str, tokio::sync::mpsc::UnboundedSender<Observed>);
+    impl Recorder {
+        fn stop(&self, s: &Session) -> io::Error {
+            self.1
+                .send((
+                    self.0,
+                    s.iface.as_ref().map(|i| i.name.clone()),
+                    s.destination.ip(),
+                    s.resolved_ip,
+                ))
+                .unwrap();
+            io::Error::other("recorded locally")
+        }
+    }
+    #[async_trait]
+    impl DialWithConnector for Recorder {}
+    #[async_trait]
+    impl OutboundHandler for Recorder {
+        fn name(&self) -> &str {
+            self.0
+        }
+        fn proto(&self) -> OutboundType {
+            OutboundType::Socks5
+        }
+        async fn connect_stream(
+            &self,
+            s: &Session,
+            _: Arc<dyn ClashResolver>,
+        ) -> io::Result<BoxedChainedStream> {
+            Err(self.stop(s))
+        }
+        async fn connect_datagram(
+            &self,
+            s: &Session,
+            _: Arc<dyn ClashResolver>,
+        ) -> io::Result<BoxedChainedDatagram> {
+            Err(self.stop(s))
+        }
+    }
+
+    async fn dial(net: DNSNetMode, rules: &[&str]) -> Observed {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().to_string_lossy().to_string();
+        let cache = ThreadSafeCacheFile::new(
+            tmp.path().join("cache.db").to_str().unwrap(),
+            false,
+        );
+        let mut bootstrap = MockClashResolver::new();
+        bootstrap
+            .expect_resolve()
+            .with(
+                mockall::predicate::eq("dns.example.test"),
+                mockall::predicate::eq(false),
+            )
+            .returning(|_, _| Ok(Some("192.0.2.53".parse().unwrap())));
+        let mut resolver = MockClashResolver::new();
+        resolver.expect_fake_ip_enabled().return_const(false);
+        resolver.expect_resolve().never();
+        let resolver = Arc::new(resolver);
+        let router = Arc::new(
+            Router::new(
+                rules.iter().map(|s| s.parse().unwrap()).collect(),
+                HashMap::new(),
+                resolver.clone(),
+                None,
+                None,
+                None,
+                cwd.clone(),
+            )
+            .await
+            .unwrap(),
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let handlers: Vec<AnyOutboundHandler> = ["HIT", "MISS"]
+            .into_iter()
+            .map(|k| Arc::new(Recorder(k, tx.clone())) as AnyOutboundHandler)
+            .collect();
+        let m = Arc::new(
+            OutboundManager::new(
+                handlers,
+                vec![],
+                HashMap::new(),
+                vec![],
+                resolver.clone(),
+                cache,
+                cwd,
+                None,
+                Arc::new(RwLock::new(HashMap::new())),
+            )
+            .await
+            .unwrap(),
+        );
+        let d = RuleDispatch::new();
+        d.router.set(Arc::downgrade(&router)).unwrap();
+        d.outbound_manager.set(Arc::downgrade(&m)).unwrap();
+        let client = DnsClient::new_client(Opts {
+            father: Some(Arc::new(bootstrap)),
+            outbound_resolver: Some(resolver),
+            host: url::Host::Domain("dns.example.test".into()),
+            port: 53,
+            net: net.clone(),
+            iface: None,
+            proxy: Arc::new(Recorder("STATIC", tx)),
+            ecs: None,
+            #[cfg(any(feature = "aws-lc-rs", feature = "ring"))]
+            doh_path: None,
+            fw_mark: None,
+            rule_dispatch: Some(d),
+            network_path_source: None,
+        })
+        .await
+        .unwrap();
+        let mut msg = Message::new(123, op::MessageType::Query, op::OpCode::Query);
+        let mut q = op::Query::new();
+        q.set_name(
+            hickory_proto::rr::Name::from_ascii("query.example.test").unwrap(),
+        );
+        q.set_query_type(RecordType::A);
+        msg.add_query(q);
+        let value = tokio::select! {
+            signal=rx.recv()=>signal.unwrap(),
+            result=client.exchange(&msg)=>rx.try_recv().unwrap_or_else(|_|panic!("missing outbound for {net} {rules:?} {result:?}")),
+            _=tokio::time::sleep(Duration::from_secs(4))=>panic!("no dial from {net} {rules:?}"),
+        };
+        value
+    }
+
+    #[tokio::test]
+    async fn respect_rules_routes_dns_upstream_hostname_without_second_lookup() {
+        #[cfg(feature = "aws-lc-rs")]
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        #[cfg(all(not(feature = "aws-lc-rs"), feature = "ring"))]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        for net in [
+            DNSNetMode::Tcp,
+            DNSNetMode::Udp,
+            #[cfg(any(feature = "aws-lc-rs", feature = "ring"))]
+            DNSNetMode::DoT,
+            #[cfg(any(feature = "aws-lc-rs", feature = "ring"))]
+            DNSNetMode::DoH,
+        ] {
+            let result =
+                dial(net, &["DOMAIN,dns.example.test,HIT", "MATCH,MISS"]).await;
+            assert_eq!(result.0, "HIT");
+            assert_eq!(result.3, Some("192.0.2.53".parse().unwrap()));
+        }
+
+        let result =
+            dial(DNSNetMode::Tcp, &["IP-CIDR,192.0.2.0/24,HIT", "MATCH,MISS"]).await;
+        assert_eq!(result.0, "HIT");
+        assert_eq!(result.3, Some("192.0.2.53".parse().unwrap()));
+    }
+    #[cfg(feature = "tun")]
+    #[tokio::test]
+    async fn respect_rules_preserves_the_rule_selected_interface_for_dns_dials() {
+        let interface = crate::app::net::get_outbound_interface()
+            .expect("test environment must expose a usable outbound interface");
+        let rule = format!("MATCH,HIT,interface={}", interface.name);
+        for net in [DNSNetMode::Tcp, DNSNetMode::Udp] {
+            let result = dial(net, &[&rule]).await;
+            assert_eq!(result.0, "HIT");
+            assert_eq!(result.1.as_deref(), Some(interface.name.as_str()));
+        }
     }
 }

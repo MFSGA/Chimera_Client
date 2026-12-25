@@ -26,7 +26,7 @@ use crate::{
     },
     common::io::ShutdownMode,
     config::{
-        def::RunMode,
+        def::{FindProcessMode, RunMode},
         internal::proxy::{PROXY_DIRECT, PROXY_GLOBAL},
     },
     proxy::{
@@ -313,6 +313,7 @@ pub struct Dispatcher {
     proxy_resolve_local: bool,
     mode: Arc<RwLock<RuntimeModeState>>,
     configured_mode: RunMode,
+    find_process_mode: FindProcessMode,
     router: ThreadSafeRouter,
     network_generation: Arc<AtomicU64>,
     traffic_reporter: OnceLock<crate::app::runtime_state::TrafficReporter>,
@@ -363,6 +364,29 @@ impl Dispatcher {
         tcp_buffer_size: Option<usize>,
         proxy_resolve_local: bool,
     ) -> Self {
+        Self::new_with_process_mode(
+            outbound_manager,
+            router,
+            resolver,
+            mode,
+            FindProcessMode::Strict,
+            statistics_manager,
+            tcp_buffer_size,
+            proxy_resolve_local,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_with_process_mode(
+        outbound_manager: ThreadSafeOutboundManager,
+        router: ThreadSafeRouter,
+        resolver: ThreadSafeDNSResolver,
+        mode: RunMode,
+        find_process_mode: FindProcessMode,
+        statistics_manager: Arc<StatisticsManager>,
+        tcp_buffer_size: Option<usize>,
+        proxy_resolve_local: bool,
+    ) -> Self {
         Self {
             outbound_manager,
             resolver,
@@ -374,6 +398,7 @@ impl Dispatcher {
                 override_mode: None,
             })),
             configured_mode: mode,
+            find_process_mode,
             router,
             network_generation: Arc::new(AtomicU64::new(0)),
             traffic_reporter: OnceLock::new(),
@@ -730,6 +755,7 @@ impl Dispatcher {
         mut lhs: Box<dyn ClientStream>,
     ) {
         let inbound_destination = sess.destination.clone();
+        let process_destination = process_lookup_destination(&inbound_destination);
         if !self.resolver.ipv6()
             && sess.destination.ip().is_some_and(|ip| {
                 SocketAddr::new(ip, 0).to_canonical().ip().is_ipv6()
@@ -745,8 +771,12 @@ impl Dispatcher {
         // selection retain the same Explain attempt context.
         let explain_flow_id = uuid::Uuid::new_v4();
         let explain_versions_at_start = self.explain_versions().await;
-        let dest: SocksAddr = match reverse_lookup(&self.resolver, &sess.destination)
-            .await
+        let dest: SocksAddr = match reverse_lookup(
+            &self.resolver,
+            &sess.destination,
+            &mut sess.resolved_ip,
+        )
+        .await
         {
             Some(dest) => dest,
             None => {
@@ -771,18 +801,34 @@ impl Dispatcher {
         };
 
         sess.destination = dest.clone();
-        if sess.process_name.is_none() {
-            sess.process_name = find_process_name(
-                sess.source,
-                dest.clone().try_into_socket_addr(),
-                sess.network,
-            );
-        }
-
         let mode = self.mode.read().await.effective;
+        let find_process_mode = self.find_process_mode;
+        let mut process_lookup_attempted = false;
+        let mut find_process = |sess: &mut Session| {
+            if process_lookup_attempted {
+                return;
+            }
+            process_lookup_attempted = true;
+            if sess.process_name.is_none()
+                && find_process_mode != FindProcessMode::Off
+            {
+                sess.process_name = find_process_name(
+                    sess.source,
+                    process_destination,
+                    sess.network,
+                );
+            }
+        };
+        if find_process_mode == FindProcessMode::Always {
+            find_process(&mut sess);
+        }
         let (outbound_name, rule) = match mode {
             RunMode::Global => (PROXY_GLOBAL, None),
-            RunMode::Rule => self.router.match_route(&mut sess).await,
+            RunMode::Rule => {
+                self.router
+                    .match_route_with_process(&mut sess, &mut find_process)
+                    .await
+            }
             RunMode::Direct => (PROXY_DIRECT, None),
         };
 
@@ -1400,6 +1446,7 @@ impl Dispatcher {
         let router = self.router.clone();
         let outbound_manager = self.outbound_manager.clone();
         let resolver = self.resolver.clone();
+        let find_process_mode = self.find_process_mode;
         let mode = self.mode.clone();
         let manager = self.manager.clone();
         let proxy_resolve_local = self.proxy_resolve_local;
@@ -1474,7 +1521,13 @@ impl Dispatcher {
                     packet_generation,
                 )
                 .await;
-                let dest = match reverse_lookup(&resolver, &packet.dst_addr).await {
+                let dest = match reverse_lookup(
+                    &resolver,
+                    &packet.dst_addr,
+                    &mut sess.resolved_ip,
+                )
+                .await
+                {
                     Some(dest) => dest,
                     None => {
                         let versions_at_failure = explain_versions_from_status(
@@ -1509,17 +1562,35 @@ impl Dispatcher {
                 sess.source = packet.src_addr.clone().must_into_socket_addr();
                 sess.destination = dest.clone();
                 sess.inbound_user = packet.inbound_user.clone();
-                sess.process_name = find_process_name(
-                    sess.source,
-                    orig_dest.clone().try_into_socket_addr(),
-                    sess.network,
-                );
-
                 let mode = mode.read().await.effective;
+                let process_destination = orig_dest.clone().try_into_socket_addr();
+                let mut process_lookup_attempted = false;
+                let mut find_process = |sess: &mut Session| {
+                    if process_lookup_attempted {
+                        return;
+                    }
+                    process_lookup_attempted = true;
+                    if sess.process_name.is_none()
+                        && find_process_mode != FindProcessMode::Off
+                    {
+                        sess.process_name = find_process_name(
+                            sess.source,
+                            process_destination,
+                            sess.network,
+                        );
+                    }
+                };
+                if find_process_mode == FindProcessMode::Always {
+                    find_process(&mut sess);
+                }
 
                 let (outbound_name, rule) = match mode {
                     RunMode::Global => (PROXY_GLOBAL, None),
-                    RunMode::Rule => router.match_route(&mut sess).await,
+                    RunMode::Rule => {
+                        router
+                            .match_route_with_process(&mut sess, &mut find_process)
+                            .await
+                    }
                     RunMode::Direct => (PROXY_DIRECT, None),
                 };
 
@@ -2623,6 +2694,10 @@ fn direct_udp_health_destination(destination: &SocksAddr) -> Option<SocksAddr> {
     matches!(destination, SocksAddr::Ip(_)).then(|| destination.clone())
 }
 
+fn process_lookup_destination(destination: &SocksAddr) -> Option<SocketAddr> {
+    destination.clone().try_into_socket_addr()
+}
+
 // helper function to resolve the destination address
 // if the destination is an IP address, check if it's a fake IP
 // or look for cached IP
@@ -2630,12 +2705,18 @@ fn direct_udp_health_destination(destination: &SocksAddr) -> Option<SocksAddr> {
 async fn reverse_lookup(
     resolver: &Arc<dyn ClashResolver>,
     dst: &SocksAddr,
+    resolved_ip: &mut Option<IpAddr>,
 ) -> Option<SocksAddr> {
     let dst = match dst {
         crate::session::SocksAddr::Ip(socket_addr) => {
             if resolver.fake_ip_enabled() {
                 let ip = socket_addr.ip();
                 if resolver.is_fake_ip(ip).await {
+                    // Keep the inbound address for process attribution and replies.
+                    // IP rules must not treat a synthetic address as a DNS answer.
+                    if *resolved_ip == Some(ip) {
+                        *resolved_ip = None;
+                    }
                     trace!("looking up fake ip: {}", socket_addr.ip());
                     match resolver.reverse_lookup(ip).await {
                         Some(host) => (host, socket_addr.port())
@@ -3124,10 +3205,10 @@ mod tests {
         UdpFlowDecisionKey, capture_udp_health_proof, classify_flow_end_reason,
         classify_path_planning_failure, confirmed_udp_path,
         direct_udp_health_destination, dispatch_failure_record,
-        preferred_udp_path_address, queue_udp_packet_retry, reverse_lookup,
-        select_outbound_for_flow, should_track_global_selector,
-        try_queue_outbound_packet, udp_health_path, udp_path_cache_versions,
-        udp_path_selection_is_current,
+        preferred_udp_path_address, process_lookup_destination,
+        queue_udp_packet_retry, reverse_lookup, select_outbound_for_flow,
+        should_track_global_selector, try_queue_outbound_packet, udp_health_path,
+        udp_path_cache_versions, udp_path_selection_is_current,
     };
     use crate::{
         app::{
@@ -3767,6 +3848,7 @@ mod tests {
             registry,
             network_path_source,
             false,
+            false,
         )
         .await
         .expect("failed to construct outbound manager");
@@ -3975,6 +4057,7 @@ mod tests {
             registry,
             network_path_source,
             false,
+            false,
         )
         .await
         .expect("failed to construct outbound manager");
@@ -4119,6 +4202,26 @@ mod tests {
         let primary: ThreadSafeDNSResolver = Arc::new(MockClashResolver::new());
         let selected = Dispatcher::resolver_for_outbound(&primary, "PROXY");
         assert!(Arc::ptr_eq(&selected, &primary));
+    }
+
+    #[tokio::test]
+    async fn proxy_remote_domain_mode_never_invokes_local_resolver() {
+        // An unexpected DNS lookup is a mock panic. Both transports use this
+        // helper after the selected outbound has been determined.
+        let resolver: ThreadSafeDNSResolver = Arc::new(MockClashResolver::new());
+        for (host, port) in [("proxied.example", 443), ("udp-proxy.example", 53)] {
+            let destination = SocksAddr::Domain(host.to_owned(), port);
+            let mut sess = Session {
+                destination: destination.clone(),
+                ..Default::default()
+            };
+            Dispatcher::maybe_resolve_proxy_destination_locally(
+                &resolver, false, "PROXY", &mut sess,
+            )
+            .await;
+            assert_eq!(sess.destination, destination);
+            assert_eq!(sess.resolved_ip, None);
+        }
     }
 
     #[tokio::test]
@@ -4832,6 +4935,7 @@ mod tests {
         let resolved = reverse_lookup(
             &(Arc::new(resolver) as Arc<dyn ClashResolver>),
             &destination,
+            &mut None,
         )
         .await;
 
@@ -4842,6 +4946,7 @@ mod tests {
     async fn reverse_lookup_restores_domain_for_fake_ip() {
         let fake_ip: IpAddr = "198.18.0.11".parse().unwrap();
         let destination = SocksAddr::from_str("198.18.0.11:8443").unwrap();
+        let process_destination = process_lookup_destination(&destination);
 
         let mut resolver = MockClashResolver::new();
         resolver.expect_fake_ip_enabled().return_const(true);
@@ -4852,16 +4957,69 @@ mod tests {
             .expect_reverse_lookup()
             .returning(|_| Some("mapped.example.test".to_owned()));
 
-        let resolved = reverse_lookup(
-            &(Arc::new(resolver) as Arc<dyn ClashResolver>),
-            &destination,
-        )
-        .await;
-
+        resolver
+            .expect_fake_ip_for_host()
+            .return_const(Some(fake_ip));
+        let real_ip: IpAddr = "192.0.2.8".parse().unwrap();
+        resolver
+            .expect_resolve()
+            .withf(|name, enhanced| name == "mapped.example.test" && !enhanced)
+            .once()
+            .returning(move |_, _| Ok(Some(real_ip)));
+        let resolver: ThreadSafeDNSResolver = Arc::new(resolver);
+        let mut sess = Session {
+            network: Network::Udp,
+            resolved_ip: Some(fake_ip),
+            ..Default::default()
+        };
+        sess.destination =
+            reverse_lookup(&resolver, &destination, &mut sess.resolved_ip)
+                .await
+                .unwrap();
         assert_eq!(
-            resolved,
-            Some(SocksAddr::Domain("mapped.example.test".to_owned(), 8443))
+            sess.destination,
+            SocksAddr::Domain("mapped.example.test".to_owned(), 8443)
         );
+        assert_eq!(process_destination, Some(SocketAddr::new(fake_ip, 8443)));
+
+        let rules = [
+            "IP-CIDR,198.18.0.0/16,DIRECT,no-resolve",
+            "IP-CIDR,192.0.2.0/24,REJECT",
+            "MATCH,DIRECT",
+        ]
+        .into_iter()
+        .map(|s| RuleType::try_from(s.to_owned()).unwrap())
+        .collect();
+        let router = Router::new(
+            rules,
+            Default::default(),
+            resolver,
+            None,
+            None,
+            None,
+            String::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(router.match_route(&mut sess).await.0, "REJECT");
+        assert_eq!(sess.resolved_ip, Some(real_ip));
+    }
+
+    #[tokio::test]
+    async fn reverse_lookup_keeps_real_udp_ip_for_cached_host() {
+        let mut resolver = MockClashResolver::new();
+        resolver.expect_fake_ip_enabled().return_const(false);
+        resolver
+            .expect_cached_for()
+            .return_const(Some("cached.example.test".to_owned()));
+        let resolver: ThreadSafeDNSResolver = Arc::new(resolver);
+        let dst = SocksAddr::from_str("192.0.2.8:8443").unwrap();
+        let mut resolved = dst.ip();
+        let logical = reverse_lookup(&resolver, &dst, &mut resolved)
+            .await
+            .unwrap();
+        assert_eq!(logical.domain(), Some("cached.example.test"));
+        assert_eq!(resolved, dst.ip());
     }
 }
 

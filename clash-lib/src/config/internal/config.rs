@@ -86,6 +86,12 @@ fn xhttp_secondary_system_dns_risk(
         }
     }
     if matches!(vless.alpn.as_deref(), Some([version]) if version == "http/1.1")
+        && let Some(upload) = opts.upload_settings.as_ref()
+        && upload.address.parse::<IpAddr>().is_err()
+    {
+        return Some("upload-settings");
+    }
+    if matches!(vless.alpn.as_deref(), Some([version]) if version == "http/1.1")
         && vless.common_opts.server.parse::<IpAddr>().is_err()
     {
         return Some("http/1.1");
@@ -132,14 +138,110 @@ fn validate_default_nameserver_bootstrap(
     Ok(())
 }
 
+/// macOS DHCP discovery uses sockets scoped to a physical network service,
+/// not a DNS transport whose path has been proven to stay inside the TUN.
+/// In Fake-IP privacy mode, refuse DHCP sources in all general DNS pools,
+/// not just the dedicated node bootstrap pools checked below.
+#[cfg(target_os = "macos")]
+fn validate_macos_fake_ip_dns_egress(
+    dns: &dns::Config,
+    tun: &TunConfig,
+    external_controller: Option<&str>,
+) -> Result<(), Error> {
+    if !tun.enable || !dns.enable || dns.enhance_mode != def::DNSMode::FakeIp {
+        return Ok(());
+    }
+    if external_controller
+        .is_some_and(|address| address.parse::<SocketAddr>().is_err())
+    {
+        return Err(Error::InvalidConfig(
+            "external-controller must use an IP-literal socket address in macOS TUN + Fake-IP; hostname resolution uses the system resolver"
+                .to_owned(),
+        ));
+    }
+    let is_dhcp = |server: &dns::config::NameServer| {
+        server.net == dns::config::DNSNetMode::Dhcp
+    };
+    for (scope, unsafe_dhcp) in [
+        ("dns.nameserver", dns.nameserver.iter().any(is_dhcp)),
+        ("dns.fallback", dns.fallback.iter().any(is_dhcp)),
+        (
+            "dns.direct-nameserver",
+            dns.direct_nameserver
+                .as_ref()
+                .is_some_and(|servers| servers.iter().any(is_dhcp)),
+        ),
+        (
+            "dns.nameserver-policy",
+            dns.nameserver_policy.values().flatten().any(is_dhcp),
+        ),
+    ] {
+        if unsafe_dhcp {
+            return Err(Error::InvalidConfig(format!(
+                "{scope} cannot use DHCP in macOS TUN + Fake-IP; DHCP discovers service-scoped DNS outside verified managed egress"
+            )));
+        }
+    }
+    // An upstream #interface override pins DNS sockets to a named interface
+    // rather than the verified network-path selection. This is unsafe even
+    // for a DNS IP literal: the QNAME can leave over a physical service NIC.
+    let has_override = |server: &dns::config::NameServer| server.interface.is_some();
+    for (scope, explicit_interface) in [
+        ("dns.nameserver", dns.nameserver.iter().any(has_override)),
+        (
+            "dns.default-nameserver",
+            dns.default_nameserver.iter().any(has_override),
+        ),
+        ("dns.fallback", dns.fallback.iter().any(has_override)),
+        (
+            "dns.direct-nameserver",
+            dns.direct_nameserver
+                .as_ref()
+                .is_some_and(|servers| servers.iter().any(has_override)),
+        ),
+        (
+            "dns.nameserver-policy",
+            dns.nameserver_policy.values().flatten().any(has_override),
+        ),
+        (
+            "dns.proxy-server-nameserver",
+            dns.proxy_server_nameserver
+                .as_ref()
+                .is_some_and(|servers| servers.iter().any(has_override)),
+        ),
+        (
+            "dns.proxy-server-nameserver-policy",
+            dns.proxy_server_nameserver_policy
+                .iter()
+                .any(|(_, servers)| servers.iter().any(has_override)),
+        ),
+    ] {
+        if explicit_interface {
+            return Err(Error::InvalidConfig(format!(
+                "{scope} cannot force #interface in macOS TUN + Fake-IP; interface-bound DNS egress is outside the verified managed path"
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl Config {
-    pub fn validate(self) -> Result<Self, crate::Error> {
+    pub fn validate(mut self) -> Result<Self, crate::Error> {
+        dns::config::validate_doh3_listener_feature(self.dns.listen.doh3.is_some())?;
         validate_default_nameserver_bootstrap(&self.dns.default_nameserver)?;
         #[cfg(target_os = "macos")]
         if self.tun.enable && !self.tun.route_exclude_address.is_empty() {
             return Err(Error::InvalidConfig(
                 "tun.route-exclude-address is not implemented on macOS".to_owned(),
             ));
+        }
+        dns::config::validate_fake_ip_filter_patterns(&self.dns.fake_ip_filter)?;
+        self.dns.fallback_filter.domain =
+            dns::config::normalize_fallback_domain_patterns(
+                &self.dns.fallback_filter.domain,
+            )?;
+        if let Some(hosts) = &self.dns.hosts {
+            dns::config::validate_dns_hosts_trie(hosts)?;
         }
         #[cfg(not(feature = "tun"))]
         if self.tun.enable {
@@ -162,6 +264,206 @@ impl Config {
             ));
         }
 
+        #[cfg(target_os = "macos")]
+        validate_macos_fake_ip_dns_egress(
+            &self.dns,
+            &self.tun,
+            self.general.controller.external_controller.as_deref(),
+        )?;
+
+        // YAML conversion expands comma-delimited main DNS policy selectors.
+        // Keep GeoSite selectors only after syntax validation so internal
+        // reloads cannot bypass the same runtime matcher guarantees.
+        // The internal map can contain multiple spellings of the same DNS
+        // name, while the runtime trie lowercases keys and would pick an
+        // arbitrary policy based on HashMap iteration order.
+        let mut seen_policy_domains = HashSet::new();
+        for domain in self.dns.nameserver_policy.keys() {
+            let lower = domain.to_ascii_lowercase();
+            if let Some(code) = lower.strip_prefix("geosite:") {
+                if code.is_empty()
+                    || code.contains(':')
+                    || code.contains(',')
+                    || code.chars().any(char::is_whitespace)
+                {
+                    return Err(Error::InvalidConfig(
+                        "dns.nameserver-policy contains an invalid GeoSite selector"
+                            .to_owned(),
+                    ));
+                }
+                if !seen_policy_domains.insert(lower) {
+                    return Err(Error::InvalidConfig(
+                        "dns.nameserver-policy contains duplicate GeoSite selectors"
+                            .to_owned(),
+                    ));
+                }
+                continue;
+            }
+            if let Some(name) = lower.strip_prefix("rule-set:") {
+                if name.is_empty()
+                    || name.contains(':')
+                    || name.contains(',')
+                    || name.chars().any(char::is_whitespace)
+                {
+                    return Err(Error::InvalidConfig(
+                        "dns.nameserver-policy contains an invalid RuleSet selector"
+                            .to_owned(),
+                    ));
+                }
+                let matching: Vec<_> = self
+                    .rule_providers
+                    .iter()
+                    .filter(|(id, _)| id.eq_ignore_ascii_case(name))
+                    .collect();
+                let [(_, RuleProviderDef::Inline(inline))] = matching.as_slice()
+                else {
+                    return Err(Error::InvalidConfig(
+                        "dns.nameserver-policy RuleSet requires exactly one inline domain rule-provider"
+                            .to_owned(),
+                    ));
+                };
+                if inline.behavior != RuleSetBehavior::Domain
+                    || inline.inline_rules.is_empty()
+                    || inline.inline_rules.iter().any(|selector| {
+                        dns::config::normalize_dns_domain_pattern(selector).is_none()
+                    })
+                {
+                    return Err(Error::InvalidConfig(
+                        "dns.nameserver-policy RuleSet requires valid inline domain rules"
+                            .to_owned(),
+                    ));
+                }
+                if !seen_policy_domains.insert(lower) {
+                    return Err(Error::InvalidConfig(
+                        "dns.nameserver-policy contains duplicate RuleSet selectors"
+                            .to_owned(),
+                    ));
+                }
+                continue;
+            }
+            if domain.contains(',')
+                || !dns::config::valid_nameserver_policy_domain(domain)
+            {
+                return Err(Error::InvalidConfig(
+                    "dns.nameserver-policy unsupported or unexpanded domain selector".to_owned(),
+                ));
+            }
+            let normalized = dns::config::normalize_dns_domain_pattern(domain)
+                .ok_or_else(|| {
+                    Error::InvalidConfig(
+                        "dns.nameserver-policy contains an invalid domain selector"
+                            .to_owned(),
+                    )
+                })?;
+            if !seen_policy_domains.insert(normalized) {
+                return Err(Error::InvalidConfig(
+                    "dns.nameserver-policy contains duplicate normalized selectors"
+                        .to_owned(),
+                ));
+            }
+        }
+
+        // An explicitly configured empty node DNS pool is not the same as
+        // leaving it unspecified. Reject before a resolver can silently
+        // fall back to ordinary DNS during internal reloads.
+        if self
+            .dns
+            .proxy_server_nameserver
+            .as_ref()
+            .is_some_and(Vec::is_empty)
+        {
+            return Err(Error::InvalidConfig(
+                "dns.proxy-server-nameserver cannot be explicitly empty".to_owned(),
+            ));
+        }
+
+        // Preserve the dedicated bootstrap boundary for internal configs as
+        // well as for YAML. A policy without default proxy DNS is invalid.
+        if !self.dns.proxy_server_nameserver_policy.is_empty()
+            && self
+                .dns
+                .proxy_server_nameserver
+                .as_ref()
+                .is_none_or(Vec::is_empty)
+        {
+            return Err(Error::InvalidConfig(
+                "dns.proxy-server-nameserver-policy requires non-empty dns.proxy-server-nameserver".to_owned(),
+            ));
+        }
+
+        // Internal configs and reloads bypass the YAML parser. Reject node
+        // policy selectors and dialer overrides whose semantics are not yet
+        // supported, rather than silently treating them as literal domains.
+        let mut seen_proxy_policy_domains = HashSet::new();
+        for (domain, servers) in &self.dns.proxy_server_nameserver_policy {
+            let lower = domain.to_ascii_lowercase();
+            if lower.starts_with("geosite:")
+                || lower.starts_with("rule-set:")
+                || domain.contains(',')
+                || !dns::config::valid_nameserver_policy_domain(domain)
+            {
+                return Err(Error::InvalidConfig(
+                    "dns.proxy-server-nameserver-policy unsupported domain selector"
+                        .to_owned(),
+                ));
+            }
+            let normalized = dns::config::normalize_dns_domain_pattern(domain)
+                .ok_or_else(|| {
+                    Error::InvalidConfig(
+                        "dns.proxy-server-nameserver-policy contains an invalid domain selector"
+                            .to_owned(),
+                    )
+                })?;
+            if !seen_proxy_policy_domains.insert(normalized) {
+                return Err(Error::InvalidConfig(
+                    "dns.proxy-server-nameserver-policy contains duplicate normalized selectors"
+                        .to_owned(),
+                ));
+            }
+            if servers.is_empty()
+                || servers.iter().any(|server| server.proxy.is_some())
+            {
+                return Err(Error::InvalidConfig(
+                    "dns.proxy-server-nameserver-policy has no usable upstream or an unsupported #proxy dialer".to_owned(),
+                ));
+            }
+            if self.tun.enable
+                && self.dns.enable
+                && self.dns.enhance_mode == def::DNSMode::FakeIp
+                && servers
+                    .iter()
+                    .any(|server| server.net == dns::config::DNSNetMode::Dhcp)
+            {
+                return Err(Error::InvalidConfig(
+                    "dns.proxy-server-nameserver-policy cannot use DHCP in TUN + Fake-IP; DHCP resolver discovery is outside managed node DNS".to_owned(),
+                ));
+            }
+        }
+
+        // A dedicated node bootstrap resolver must not route through a proxy
+        // that may itself need this resolver, or discover an OS DHCP resolver
+        // outside the macOS TUN DNS hijack. The default DNS path remains
+        // available only for explicitly configured IP-literal DNS servers.
+        if self.tun.enable
+            && self.dns.enable
+            && self.dns.enhance_mode == def::DNSMode::FakeIp
+            && let Some(servers) = &self.dns.proxy_server_nameserver
+        {
+            if servers.iter().any(|server| server.proxy.is_some()) {
+                return Err(Error::InvalidConfig(
+                    "dns.proxy-server-nameserver cannot use #proxy in TUN + Fake-IP; node DNS bootstrap must not depend on a proxy".to_owned(),
+                ));
+            }
+            if servers
+                .iter()
+                .any(|server| server.net == dns::config::DNSNetMode::Dhcp)
+            {
+                return Err(Error::InvalidConfig(
+                    "dns.proxy-server-nameserver cannot use DHCP in TUN + Fake-IP; DHCP DNS discovery is outside the managed bootstrap boundary".to_owned(),
+                ));
+            }
+        }
+
         if self.tun.enable
             && self.dns.enable
             && self.dns.enhance_mode == def::DNSMode::FakeIp
@@ -171,6 +473,39 @@ impl Config {
                     validate_xhttp_secondary_managed_dns(server)?;
                 }
             }
+        }
+
+        // Do not bootstrap proxy-node DNS through the same rule-routed DNS
+        // transport which could itself depend on that proxy. Mihomo requires
+        // proxy-server-nameserver when respect-rules is enabled.
+        if self.dns.respect_rules
+            && self
+                .dns
+                .proxy_server_nameserver
+                .as_ref()
+                .is_none_or(Vec::is_empty)
+        {
+            return Err(Error::InvalidConfig(
+                "dns.respect-rules requires non-empty dns.proxy-server-nameserver (Mihomo compatibility; avoid proxy DNS bootstrap loops)".to_owned(),
+            ));
+        }
+
+        // A Fake-IP destination recovered into a domain must reach the
+        // selected PROXY outbound by name; the optional local resolution
+        // setting would otherwise turn it back into a real-IP lookup.
+        // Validate here, not only in YAML conversion: Internal configs and
+        // runtime reloads also pass through this boundary.
+        if self.tun.enable
+            && self.dns.enable
+            && self.dns.enhance_mode == def::DNSMode::FakeIp
+            && self
+                .experimental
+                .as_ref()
+                .is_some_and(|exp| exp.proxy_resolve_local)
+        {
+            return Err(Error::InvalidConfig(
+                "experimental.proxy-resolve-local cannot be enabled with TUN + Fake-IP: it resolves proxy-routed destination domains locally".to_owned(),
+            ));
         }
 
         self.validate_ipv6_policy()?;
@@ -275,19 +610,7 @@ impl Config {
             )));
         }
 
-        let name_servers = self
-            .dns
-            .nameserver
-            .iter()
-            .chain(self.dns.fallback.iter())
-            .chain(self.dns.default_nameserver.iter())
-            .chain(self.dns.proxy_server_nameserver.iter().flatten())
-            .chain(self.dns.direct_nameserver.iter().flatten())
-            .chain(self.dns.nameserver_policy.values());
-        if name_servers
-            .into_iter()
-            .any(|nameserver| matches!(&nameserver.host, url::Host::Ipv6(_)))
-        {
+        if self.dns.has_ipv6_nameserver() {
             return Err(invalid("a DNS nameserver uses an IPv6 address"));
         }
         let listen = &self.dns.listen;
@@ -378,6 +701,7 @@ pub struct General {
     pub bind_address: BindAddress,
     pub controller: Controller,
     pub mode: RunMode,
+    pub find_process_mode: def::FindProcessMode,
     pub log_level: LogLevel,
     pub ipv6: bool,
     pub interface: Option<Interface>,
@@ -618,6 +942,371 @@ mod tests {
             error.contains("proxy-server-nameserver"),
             "empty explicit bootstrap must fail closed: {error}"
         );
+    }
+
+    #[test]
+    fn internal_nameserver_policy_rejects_selectors_that_bypass_runtime_trie() {
+        let yaml = "dns:\n  enable: true\n  nameserver: [1.1.1.1]\n";
+        let server = crate::app::dns::config::Config::parse_nameserver(&[
+            "9.9.9.9".to_owned()
+        ])
+        .unwrap()
+        .remove(0);
+        for selector in [
+            " example.com",
+            "example.com bad.test",
+            "bad*.example.com",
+            "+",
+            "example.com,other.example",
+            "geosite:",
+            "geosite:private,cn",
+            "rule-set:private",
+        ] {
+            let mut config =
+                crate::Config::Str(yaml.to_owned()).try_parse().unwrap();
+            config
+                .dns
+                .nameserver_policy
+                .insert(selector.to_owned(), vec![server.clone()]);
+            let error = match config.validate() {
+                Ok(_) => panic!("internal config accepted selector {selector:?}"),
+                Err(error) => error.to_string(),
+            };
+            assert!(error.contains("dns.nameserver-policy"), "{error}");
+        }
+    }
+
+    #[test]
+    fn internal_proxy_server_policy_rejects_malformed_domain_selectors() {
+        let yaml = "dns:\n  enable: true\n  nameserver: [1.1.1.1]\n";
+        let server = crate::app::dns::config::Config::parse_nameserver(&[
+            "9.9.9.9".to_owned()
+        ])
+        .unwrap()
+        .remove(0);
+        for selector in [
+            " node.example",
+            "node.example other.example",
+            "bad*.node.example",
+            "node.+.example",
+            "node-a.example,node-b.example",
+        ] {
+            let mut config =
+                crate::Config::Str(yaml.to_owned()).try_parse().unwrap();
+            config.dns.proxy_server_nameserver = Some(vec![server.clone()]);
+            config
+                .dns
+                .proxy_server_nameserver_policy
+                .push((selector.to_owned(), vec![server.clone()]));
+            let error = match config.validate() {
+                Ok(_) => {
+                    panic!("internal node DNS policy accepted selector {selector:?}")
+                }
+                Err(error) => error.to_string(),
+            };
+            assert!(
+                error.contains("dns.proxy-server-nameserver-policy"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn internal_proxy_server_policy_accepts_dot_and_plus_suffix_selectors() {
+        let yaml = "dns:\n  enable: true\n  nameserver: [1.1.1.1]\n";
+        let server = crate::app::dns::config::Config::parse_nameserver(&[
+            "9.9.9.9".to_owned()
+        ])
+        .unwrap()
+        .remove(0);
+        let mut config = crate::Config::Str(yaml.to_owned()).try_parse().unwrap();
+        config.dns.proxy_server_nameserver = Some(vec![server.clone()]);
+        config
+            .dns
+            .proxy_server_nameserver_policy
+            .push(("+.example.com".to_owned(), vec![server.clone()]));
+        config
+            .dns
+            .proxy_server_nameserver_policy
+            .push((".example.com".to_owned(), vec![server]));
+
+        let config = config
+            .validate()
+            .expect("overlapping suffix selectors have a stable precedence");
+        assert_eq!(config.dns.proxy_server_nameserver_policy.len(), 2);
+    }
+
+    #[test]
+    fn internal_fallback_filter_normalizes_idna_and_rejects_invalid_patterns() {
+        let yaml = "dns:\n  enable: true\n  nameserver: [1.1.1.1]\n";
+        let mut config = crate::Config::Str(yaml.to_owned()).try_parse().unwrap();
+        config.dns.fallback_filter.domain = vec!["bücher.example".to_owned()];
+        let config = config.validate().expect("valid IDNA fallback selector");
+        assert_eq!(config.dns.fallback_filter.domain, ["xn--bcher-kva.example"]);
+
+        let mut config = crate::Config::Str(yaml.to_owned()).try_parse().unwrap();
+        config.dns.fallback_filter.domain =
+            vec!["geosite:private.example".to_owned()];
+        let error = match config.validate() {
+            Ok(_) => {
+                panic!("unsupported fallback rule must not be silently ignored")
+            }
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("dns.fallback-filter.domain"), "{error}");
+        assert!(!error.contains("geosite:private.example"), "{error}");
+    }
+
+    #[test]
+    fn internal_config_rejects_unnormalized_hosts_trie_keys() {
+        let yaml = "dns:\n  enable: true\n  nameserver: [1.1.1.1]\n";
+        let mut config = crate::Config::Str(yaml.to_owned()).try_parse().unwrap();
+        let mut hosts = crate::common::trie::StringTrie::new();
+        hosts.insert(
+            "bücher.example",
+            std::sync::Arc::new("192.0.2.25".parse::<IpAddr>().unwrap()),
+        );
+        config.dns.hosts = Some(hosts);
+
+        let error = match config.validate() {
+            Ok(_) => panic!("Internal config must reject non-canonical host keys"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("hosts"), "{error}");
+        assert!(!error.contains("bücher.example"), "{error}");
+    }
+
+    #[cfg(target_os = "macos")]
+    fn fake_physical_dns_iface() -> crate::app::net::OutboundInterface {
+        // A synthetic interface: never inspect or mutate the host NIC.
+        crate::app::net::OutboundInterface {
+            name: "en-test".into(),
+            addr_v4: None,
+            netmask_v4: None,
+            broadcast_v4: None,
+            addr_v6: None,
+            netmask_v6: None,
+            broadcast_v6: None,
+            index: 12345,
+            mac_addr: None,
+        }
+    }
+
+    #[cfg(all(target_os = "macos", feature = "tun"))]
+    #[test]
+    fn internal_macos_fake_ip_tun_rejects_physical_dns_interface_overrides() {
+        // A #interface modifier bypasses path-managed outbound selection.
+        // Reject each DNS upstream scope before any socket is opened.
+        let yaml = "tun:\n  enable: true\ndns:\n  enable: true\n  enhanced-mode: fake-ip\n  nameserver: [1.1.1.1]\n  default-nameserver: [223.5.5.5]\n";
+        let mut overridden = crate::app::dns::config::Config::parse_nameserver(&[
+            "9.9.9.9".to_owned(),
+        ])
+        .unwrap()
+        .remove(0);
+        overridden.interface = Some(fake_physical_dns_iface());
+        for scope in [
+            "nameserver",
+            "default-nameserver",
+            "fallback",
+            "direct-nameserver",
+            "nameserver-policy",
+            "proxy-server-nameserver",
+            "proxy-server-nameserver-policy",
+        ] {
+            let mut config =
+                crate::Config::Str(yaml.to_owned()).try_parse().unwrap();
+            match scope {
+                "nameserver" => config.dns.nameserver.push(overridden.clone()),
+                "default-nameserver" => {
+                    config.dns.default_nameserver.push(overridden.clone())
+                }
+                "fallback" => config.dns.fallback.push(overridden.clone()),
+                "direct-nameserver" => {
+                    config.dns.direct_nameserver = Some(vec![overridden.clone()]);
+                }
+                "nameserver-policy" => {
+                    config
+                        .dns
+                        .nameserver_policy
+                        .insert("private.example".into(), vec![overridden.clone()]);
+                }
+                "proxy-server-nameserver" => {
+                    config.dns.proxy_server_nameserver =
+                        Some(vec![overridden.clone()]);
+                }
+                "proxy-server-nameserver-policy" => {
+                    config.dns.proxy_server_nameserver =
+                        Some(config.dns.nameserver.clone());
+                    config
+                        .dns
+                        .proxy_server_nameserver_policy
+                        .push(("node.example".into(), vec![overridden.clone()]));
+                }
+                _ => unreachable!(),
+            }
+            let error = match config.validate() {
+                Ok(_) => panic!(
+                    "macOS TUN Fake-IP allowed dns.{scope} physical interface"
+                ),
+                Err(error) => error.to_string(),
+            };
+            assert!(
+                error.contains(&format!("dns.{scope}"))
+                    && error.contains("#interface"),
+                "{scope}: {error}"
+            );
+        }
+    }
+
+    #[cfg(all(target_os = "macos", feature = "tun"))]
+    #[test]
+    fn internal_macos_fake_ip_tun_rejects_hostname_controller_bind() {
+        let yaml = "external-controller: api.private.example:9090\ntun:\n  enable: true\ndns:\n  enable: true\n  enhanced-mode: fake-ip\n  nameserver: [1.1.1.1]\n  default-nameserver: [223.5.5.5]\n";
+        let error = match crate::Config::Str(yaml.to_owned()).try_parse() {
+            Ok(_) => panic!("Fake-IP TUN must not resolve an API bind hostname"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("external-controller"), "{error}");
+        assert!(!error.contains("api.private.example"), "{error}");
+
+        let literal = yaml.replace("api.private.example:9090", "127.0.0.1:9090");
+        crate::Config::Str(literal)
+            .try_parse()
+            .expect("IP-literal API bind should stay supported");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn non_tun_dns_interface_override_keeps_legacy_compatibility() {
+        let yaml = "dns:\n  enable: true\n  nameserver: [1.1.1.1]\n  default-nameserver: [223.5.5.5]\n";
+        let mut config = crate::Config::Str(yaml.to_owned()).try_parse().unwrap();
+        config.dns.nameserver[0].interface = Some(fake_physical_dns_iface());
+        config.dns.default_nameserver[0].interface = Some(fake_physical_dns_iface());
+        assert!(
+            config.validate().is_ok(),
+            "non-TUN legacy bindings must remain accepted"
+        );
+    }
+
+    #[cfg(all(target_os = "macos", feature = "tun"))]
+    #[test]
+    fn tun_normal_mode_dns_interface_override_keeps_legacy_compatibility() {
+        let yaml = "tun:\n  enable: true\ndns:\n  enable: true\n  enhanced-mode: normal\n  nameserver: [1.1.1.1]\n  default-nameserver: [223.5.5.5]\n";
+        let mut config = crate::Config::Str(yaml.to_owned()).try_parse().unwrap();
+        config.dns.nameserver[0].interface = Some(fake_physical_dns_iface());
+        assert!(
+            config.validate().is_ok(),
+            "non-Fake-IP TUN DNS retains legacy explicit interface selection"
+        );
+    }
+
+    #[cfg(all(target_os = "macos", feature = "tun"))]
+    #[test]
+    fn internal_macos_fake_ip_tun_rejects_service_scoped_dhcp_dns_egress() {
+        // Runtime reloads accept an Internal Config directly and must not
+        // bypass checks added for YAML conversion alone.
+        let yaml = "tun:\n  enable: true\ndns:\n  enable: true\n  enhanced-mode: fake-ip\n  nameserver: [1.1.1.1]\n  default-nameserver: [223.5.5.5]\n";
+        let dhcp = crate::app::dns::config::Config::parse_nameserver(&[
+            "dhcp://en0".to_owned(),
+        ])
+        .unwrap()
+        .remove(0);
+        for scope in [
+            "nameserver",
+            "fallback",
+            "direct-nameserver",
+            "nameserver-policy",
+        ] {
+            let mut config =
+                crate::Config::Str(yaml.to_owned()).try_parse().unwrap();
+            match scope {
+                "nameserver" => config.dns.nameserver.push(dhcp.clone()),
+                "fallback" => config.dns.fallback.push(dhcp.clone()),
+                "direct-nameserver" => {
+                    config.dns.direct_nameserver = Some(vec![dhcp.clone()])
+                }
+                "nameserver-policy" => {
+                    config
+                        .dns
+                        .nameserver_policy
+                        .insert("internal.example".into(), vec![dhcp.clone()]);
+                }
+                _ => unreachable!(),
+            }
+            let error = match config.validate() {
+                Ok(_) => {
+                    panic!("internal DNS {scope} accepted service DNS DHCP egress")
+                }
+                Err(error) => error.to_string(),
+            };
+            assert!(
+                error.contains(&format!("dns.{scope}")) && error.contains("DHCP"),
+                "{scope}: {error}"
+            );
+        }
+    }
+
+    #[cfg(all(target_os = "macos", not(feature = "tun")))]
+    #[test]
+    fn internal_macos_dhcp_cannot_mask_missing_tun_feature() {
+        let yaml = "dns:\n  enable: true\n  enhanced-mode: fake-ip\n  nameserver: [1.1.1.1]\n  default-nameserver: [223.5.5.5]\n";
+        let mut config = crate::Config::Str(yaml.to_owned()).try_parse().unwrap();
+        config.tun.enable = true;
+        config.dns.nameserver =
+            crate::app::dns::config::Config::parse_nameserver(&[
+                "dhcp://en0".to_owned()
+            ])
+            .unwrap();
+        let error = match config.validate() {
+            Ok(_) => panic!("internal config accepted unavailable TUN feature"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("without the `tun` feature"), "{error}");
+    }
+
+    #[test]
+    fn internal_nameserver_policy_rejects_case_insensitive_duplicate_selectors() {
+        // A direct Internal reload can bypass YAML normalization and provide
+        // two differently cased entries for a single DNS policy domain.
+        let yaml = "dns:\n  enable: true\n  nameserver: [1.1.1.1]\n";
+        let mut config = crate::Config::Str(yaml.to_owned()).try_parse().unwrap();
+        let upstreams = crate::app::dns::config::Config::parse_nameserver(&[
+            "9.9.9.9".to_owned(),
+            "8.8.8.8".to_owned(),
+        ])
+        .unwrap();
+        config
+            .dns
+            .nameserver_policy
+            .insert("Private.Example".to_owned(), vec![upstreams[0].clone()]);
+        config
+            .dns
+            .nameserver_policy
+            .insert("private.example".to_owned(), vec![upstreams[1].clone()]);
+        let error = match config.validate() {
+            Ok(_) => panic!("case-duplicate DNS selectors were silently accepted"),
+            Err(error) => error.to_string(),
+        };
+        assert!(
+            error.contains("dns.nameserver-policy") && error.contains("duplicate"),
+            "{error}"
+        );
+        assert!(
+            !error.contains("Private.Example"),
+            "domain values should not be logged"
+        );
+    }
+
+    #[test]
+    fn internal_explicit_empty_node_dns_fails_before_runtime_bootstrap() {
+        let yaml = "dns:\n  enable: true\n  nameserver: [1.1.1.1]\n";
+        let mut config = crate::Config::Str(yaml.to_owned()).try_parse().unwrap();
+        config.dns.proxy_server_nameserver = Some(vec![]);
+        let error = match config.validate() {
+            Ok(_) => panic!("explicit empty node DNS silently accepted"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("proxy-server-nameserver"), "{error}");
     }
 
     #[test]

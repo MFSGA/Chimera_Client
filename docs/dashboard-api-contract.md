@@ -88,6 +88,53 @@ checks the adapter and routes separately.
 
 ## Iteration record
 
+### 2026-12-24 — TUN readback for the desktop Agent
+
+Local `master` started at `fd9e3e3c`, with `origin/master` at `f94ca5bd`.
+`ref` at `2f624526` omits `tun`. Meow at `78eda596` uses its live TUN owner,
+and Mihomo at `100ff73a` reports listener state. Chimera exposes only the four
+fields used by the [desktop probe](https://github.com/MFSGA/Chimera/blob/50364f93ad467ba88c2157d6099366503eba99d4/backend/tauri/src/features/agent/core_probe.rs#L115-L138).
+The updated HTTP assertion first failed on a missing `tun` object.
+
+Checks on macOS arm64 with Rust 1.100.1 used `CARGO_INCREMENTAL=0`,
+`CARGO_PROFILE_DEV_DEBUG=0` and `CARGO_PROFILE_TEST_DEBUG=0`.
+
+- `cargo test --locked -p clash-lib --lib -- --test-threads=4` passed 1,298 tests with 11 ignored.
+- `cargo test --locked -p clash-lib --test api_smoke_tests --test api_config_view_tests --test ref_api_config_patch_tests --test api_reload_tests -- --test-threads=1` passed 20 tests.
+- `cargo test --locked -p clash-lib --no-default-features --features tun,ring --lib proxy::tun::runner::tests` passed four tests.
+- `cargo test --locked -p clash-lib --no-default-features --features port,ring --test api_smoke_tests test_dashboard_controller_response_shapes -- --exact` and `cargo test --locked -p clash-lib --no-default-features --lib config::internal::convert::tests::reject_enabled_tun_without_tun_feature -- --exact` passed one test each.
+  One HTTP rerun failed before the assertion because the SOCKS port was in use. Three consecutive retries passed.
+- `ci/check-feature-profiles.sh` passed all six builds. `cargo clippy --locked -p clash-lib --all-targets --all-features -- -D warnings`, `cargo fmt --all -- --check` and `git diff --check` passed.
+- `cargo build --locked -p clash-rs --no-default-features --features standard,aws-lc-rs` passed. A loopback CLI probe used an inherited Unix datagram socket as an external FD. The Controller rejected unauthenticated reads, restored disabled state after an invalid device reload (500), and reported enabled then disabled after two successful reloads (204).
+- In `clash-dashboard/`, `pnpm run lint` and `pnpm run build --outDir "$D/dashboard-dist"` passed with a temporary output directory, Node 22.23.3 and pnpm 11.27.0.
+
+On `9866f8bc`, the first three commands below matched the local recovery
+job in `.github/workflows/candidate-validation.yml`. The five suites passed
+9, 4, 3, 55 and 17 tests respectively, with no ignored tests. The nine reload
+tests repeat coverage included in the 20 Controller tests above.
+
+```sh
+cargo test -p clash-lib --test api_reload_tests --locked -- --test-threads=1
+cargo test -p clash-lib --test direct_udp_integration_tests --locked -- --test-threads=1
+cargo test -p clash-lib --test lan_proxy_tests --locked -- --test-threads=1
+cargo test -p clash-lib --test dns_config_tests --locked -- --test-threads=1
+cargo test -p watfaq-netstack --lib --locked -- --test-threads=1
+```
+
+With the external FD active, a second loopback probe forced a replacement
+Controller bind failure. The reload returned 500 and the restored Controller
+still reported the old data plane as enabled. A subsequent reload disabled
+TUN successfully. This covers preserving the running task. Recreating a
+previously active TUN after data-plane teardown still needs separate testing.
+
+Two reduced profiles failed identically on the isolated `fd9e3e3c` baseline.
+The HTTP test above with `--features port` alone fails during Rustls provider
+selection. `cargo check --locked -p clash-lib --no-default-features --features tun`
+hits five dead-code errors in DNS, TLS and XHTTP. No lint or dependency
+changes were made. Linux, Windows Service and privileged TUN routing remain
+untested. Next, verify adapter name, default and specific routes, and rollback
+with a real Windows Service installation.
+
 ### 2026-10-25 — establish an executable Dashboard API contract
 
 - Baseline: local `master` at `redacted-client-snapshot-0135`;

@@ -63,11 +63,11 @@ pub(super) fn convert(mut c: def::Config) -> Result<config::Config, crate::Error
             _ => {}
         }
     }
-    let dns: crate::app::dns::Config = (&c).try_into()?;
+    let mut dns: crate::app::dns::Config = (&c).try_into()?;
     validate_global_ipv6(&c, &dns)?;
     let mut tun = tun::convert(c.tun.take())?;
     validate_dns_tun_ipv6(c.ipv6, &dns, &tun)?;
-    configure_fake_ip_route(&dns, &mut tun)?;
+    configure_fake_ip_route(&mut dns, &mut tun)?;
 
     config::Config {
         proxies: c.proxy.take().unwrap_or_default().into_iter().try_fold(
@@ -205,18 +205,7 @@ fn validate_global_ipv6(
         }
     }
 
-    let name_servers = dns
-        .nameserver
-        .iter()
-        .chain(dns.fallback.iter())
-        .chain(dns.default_nameserver.iter())
-        .chain(dns.proxy_server_nameserver.iter().flatten())
-        .chain(dns.direct_nameserver.iter().flatten())
-        .chain(dns.nameserver_policy.values());
-    if name_servers
-        .into_iter()
-        .any(|nameserver| matches!(&nameserver.host, url::Host::Ipv6(_)))
-    {
+    if dns.has_ipv6_nameserver() {
         return Err(Error::InvalidConfig(
             "ipv6 is disabled but a DNS nameserver uses an IPv6 address".to_owned(),
         ));
@@ -321,7 +310,7 @@ fn validate_dns_tun_ipv6(
 }
 
 fn configure_fake_ip_route(
-    dns: &crate::app::dns::Config,
+    dns: &mut crate::app::dns::Config,
     tun: &mut config::TunConfig,
 ) -> Result<(), Error> {
     if !tun.enable || !dns.enable || dns.enhance_mode != def::DNSMode::FakeIp {
@@ -337,15 +326,24 @@ fn configure_fake_ip_route(
         }
     };
 
-    let tun_network = tun.gateway.trunc();
-    if tun_network.contains(&fake_ip_range.network())
-        || fake_ip_range.contains(&tun_network.network())
-    {
-        return Err(Error::InvalidConfig(format!(
-            "tun gateway subnet `{tun_network}` overlaps fake-ip-range \
-             `{fake_ip_range}`; use separate subnets"
-        )));
+    let mut reserved_ips = vec![std::net::IpAddr::V4(tun.gateway.addr())];
+    if tun.gateway.prefix_len() < 31 {
+        reserved_ips.push(std::net::IpAddr::V4(tun.gateway.broadcast()));
     }
+    reserved_ips.extend(tun.dns_hijack_rules.iter().filter_map(|rule| {
+        match rule.address {
+            config::DnsHijackAddress::Any => None,
+            config::DnsHijackAddress::Ip(address) => Some(address),
+        }
+    }));
+    reserved_ips.sort_unstable();
+    reserved_ips.dedup();
+    crate::app::dns::fakeip::FakeDns::validate_reserved_ips(
+        ipnet::IpNet::V4(fake_ip_range),
+        crate::app::dns::fakeip::IpFamily::V4,
+        &reserved_ips,
+    )?;
+    dns.tun_reserved_ips = reserved_ips;
 
     let fake_ip_route = ipnet::IpNet::V4(fake_ip_range.trunc());
     if !tun.route_all && !tun.routes.contains(&fake_ip_route) {
@@ -407,74 +405,50 @@ profile: {{}}
     }
 
     #[test]
-    fn ipv6_disabled_rejects_literal_ipv6_proxy_server() {
-        let error = match convert(parse_config(
-            "proxies:\n  - name: ipv6-node\n    type: socks5\n    server: '2001:db8::1'\n    port: 1080\n",
-        )) {
-            Ok(_) => panic!("IPv6 proxy endpoint must be rejected globally"),
-            Err(error) => error.to_string(),
-        };
-        assert!(error.contains("ipv6-node"), "{error}");
-        assert!(error.contains("IPv6 server address"), "{error}");
-    }
-
-    #[test]
-    fn ipv6_disabled_keeps_domain_proxy_servers_valid() {
-        convert(parse_config(
-            "proxies:\n  - name: domain-node\n    type: socks5\n    server: node.example\n    port: 1080\n",
-        ))
-        .expect("domain endpoints are filtered to IPv4 at runtime");
-    }
-
-    #[test]
-    fn ipv6_enabled_accepts_literal_ipv6_proxy_server() {
-        let mut config = parse_config(
-            "proxies:\n  - name: ipv6-node\n    type: socks5\n    server: '2001:db8::1'\n    port: 1080\n",
-        );
-        config.ipv6 = true;
-        convert(config).expect("IPv6 endpoint should be accepted when enabled");
-    }
-
-    #[test]
-    fn global_ipv6_is_independent_from_dns_aaaa_responses() {
-        let mut config = parse_config("");
-        config.ipv6 = true;
-        config.dns.ipv6 = false;
-
-        let converted = convert(config).expect("global IPv6 should be enabled");
-        assert!(converted.general.ipv6);
-        assert!(converted.dns.global_ipv6);
-        assert!(!converted.dns.dns_ipv6);
-        assert!(!converted.dns.ipv6);
-    }
-
-    #[test]
-    fn ipv6_disabled_rejects_ipv6_tun_dns_hijack_address() {
-        let error = match convert(parse_config(
-            "tun:\n  enable: true\n  dns-hijack:\n    - 'udp://[2001:db8::1]:53'\n",
-        )) {
-            Ok(_) => panic!("IPv6 DNS hijack address must be rejected globally"),
-            Err(error) => error.to_string(),
+    fn mihomo_respect_rules_requires_proxy_server_nameserver() {
+        let mut cfg = parse_config("");
+        cfg.dns.respect_rules = true;
+        cfg.dns.nameserver = vec!["1.1.1.1".to_owned()];
+        let err = match convert(cfg) {
+            Ok(_) => panic!("respect-rules needs bootstrap DNS for proxy nodes"),
+            Err(err) => err,
         };
         assert!(
-            error.contains("DNS hijack rule uses an IPv6 address"),
-            "{error}"
+            matches!(err, Error::InvalidConfig(msg) if msg.contains("proxy-server-nameserver"))
         );
     }
 
-    #[cfg(feature = "anytls")]
+    #[cfg(feature = "tun")]
     #[test]
-    fn ipv6_disabled_rejects_literal_ipv6_anytls_fallback() {
-        let error = match convert(parse_config(
-            "listeners:\n  - name: anytls-in\n    type: anytls\n    listen: 127.0.0.1\n    port: 8443\n    password: test\n    fallback: '[2001:db8::1]:443'\n",
-        )) {
-            Ok(_) => panic!("IPv6 AnyTLS fallback must be rejected globally"),
-            Err(error) => error.to_string(),
+    fn tun_fake_ip_rejects_local_resolution_of_proxy_destinations() {
+        let mut cfg = parse_config("tun:\n  enable: true");
+        cfg.dns.enable = true;
+        cfg.dns.nameserver = vec!["1.1.1.1".to_owned()];
+        cfg.dns.enhanced_mode = def::DNSMode::FakeIp;
+        cfg.experimental =
+            Some(serde_yaml::from_str("proxy-resolve-local: true").unwrap());
+        let err = match convert(cfg) {
+            Ok(_) => panic!(
+                "proxy destination local DNS must not be allowed in Fake-IP TUN"
+            ),
+            Err(err) => err,
         };
         assert!(
-            error.contains("AnyTLS fallback uses an IPv6 address"),
-            "{error}"
+            matches!(err, Error::InvalidConfig(msg) if msg.contains("proxy-resolve-local"))
         );
+    }
+
+    #[cfg(feature = "tun")]
+    #[test]
+    fn tun_fake_ip_accepts_remote_domain_proxy_mode() {
+        let mut cfg = parse_config("tun:\n  enable: true\n  dns-hijack: true");
+        cfg.dns.enable = true;
+        cfg.dns.nameserver = vec!["1.1.1.1".to_owned()];
+        cfg.dns.enhanced_mode = def::DNSMode::FakeIp;
+        cfg.experimental =
+            Some(serde_yaml::from_str("proxy-resolve-local: false").unwrap());
+        convert(cfg)
+            .expect("Fake-IP TUN with proxy remote domain mode must be valid");
     }
 
     #[cfg(feature = "tun")]
@@ -514,6 +488,35 @@ profile: {{}}
                 "{err}"
             );
         }
+
+        let mut cfg = parse_config(
+            r#"
+tun:
+  enable: true
+proxies:
+  - name: XHTTP
+    type: vless
+    server: 192.0.2.10
+    port: 443
+    uuid: b831381d-6324-4d53-ad4f-8cda48b30811
+    network: xhttp
+    alpn: [http/1.1]
+    xhttp-opts:
+      mode: auto
+      upload-settings:
+        address: private-upload.example
+        port: 443
+"#,
+        );
+        cfg.dns.enable = true;
+        cfg.dns.nameserver = vec!["1.1.1.1".to_owned()];
+        cfg.dns.enhanced_mode = def::DNSMode::FakeIp;
+        let error = match convert(cfg) {
+            Ok(_) => panic!("XHTTP upload reconnect must not use OS DNS"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("xhttp upload-settings"), "{error}");
+        assert!(!error.contains("private-upload.example"), "{error}");
     }
 
     #[cfg(feature = "tun")]
@@ -612,6 +615,315 @@ proxies:
         assert!(!error.contains("hidden.example"), "{error}");
     }
 
+    #[cfg(feature = "tun")]
+    #[test]
+    fn xhttp_upload_hostname_cannot_bypass_dns_safety_gate_after_reload() {
+        let mut cfg = parse_config(
+            r#"
+proxies:
+  - name: XHTTP
+    type: vless
+    server: 192.0.2.10
+    port: 443
+    uuid: b831381d-6324-4d53-ad4f-8cda48b30811
+    network: xhttp
+    alpn: [http/1.1]
+    xhttp-opts:
+      mode: auto
+      upload-settings:
+        address: hidden-upload.example
+        port: 443
+"#,
+        );
+        cfg.dns.enable = true;
+        cfg.dns.nameserver = vec!["1.1.1.1".to_owned()];
+        cfg.dns.enhanced_mode = def::DNSMode::FakeIp;
+        let mut internal =
+            convert(cfg).expect("non-TUN keeps the existing XHTTP behavior");
+        internal.tun.enable = true;
+        let error = match crate::Config::Internal(internal).try_parse() {
+            Ok(_) => panic!("reload must reject upload endpoint system DNS"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("xhttp upload-settings"), "{error}");
+        assert!(!error.contains("hidden-upload.example"), "{error}");
+    }
+
+    #[test]
+    fn internal_dns_config_cannot_bypass_unsupported_mihomo_filter_gate() {
+        for selector in [
+            "geosite:private.example",
+            "part*.private.example",
+            " private.example",
+            "private..example",
+        ] {
+            let mut cfg = parse_config("");
+            cfg.dns.enable = true;
+            cfg.dns.nameserver = vec!["1.1.1.1".to_owned()];
+            cfg.dns.enhanced_mode = def::DNSMode::FakeIp;
+            let mut internal =
+                convert(cfg).expect("build a valid internal Fake-IP config");
+            internal.dns.fake_ip_filter = vec![selector.to_owned()];
+            let err = match crate::Config::Internal(internal).try_parse() {
+                Ok(_) => panic!(
+                    "internal config must reject unsafe filter selector {selector:?}"
+                ),
+                Err(err) => err,
+            };
+            assert!(
+                matches!(err, Error::InvalidConfig(ref msg) if msg.contains("dns.fake-ip-filter")
+                    && !msg.contains(selector)),
+                "internal filter must fail without disclosing its selector: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn converted_fallback_domain_selector_is_normalized_to_dns_wire_name() {
+        let mut cfg = parse_config("");
+        cfg.dns.fallback_filter.domain = vec!["BÜCHER.example".to_owned()];
+        let internal = convert(cfg).expect("IDNA fallback domain should normalize");
+        assert_eq!(
+            internal.dns.fallback_filter.domain,
+            ["xn--bcher-kva.example"]
+        );
+    }
+
+    #[test]
+    fn internal_proxy_server_dns_policy_requires_dedicated_nameserver() {
+        let mut cfg = parse_config("");
+        cfg.dns.enable = true;
+        cfg.dns.nameserver = vec!["1.1.1.1".to_owned()];
+        let mut internal = convert(cfg).expect("build a valid internal DNS config");
+        let nameservers = crate::app::dns::config::Config::parse_nameserver(&[
+            "9.9.9.9".to_owned(),
+        ])
+        .unwrap();
+        internal
+            .dns
+            .proxy_server_nameserver_policy
+            .push(("node.example".to_owned(), nameservers));
+        let err = match crate::Config::Internal(internal).try_parse() {
+            Ok(_) => panic!("internal node policy must require dedicated bootstrap"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, Error::InvalidConfig(msg) if msg.contains("proxy-server-nameserver-policy"))
+        );
+    }
+
+    #[test]
+    fn internal_node_dns_policy_cannot_bypass_advanced_selector_gate() {
+        let mut cfg = parse_config("");
+        cfg.dns.enable = true;
+        cfg.dns.nameserver = vec!["1.1.1.1".to_owned()];
+        cfg.dns.proxy_server_nameserver = vec!["8.8.8.8".to_owned()];
+        let mut internal =
+            convert(cfg).expect("build internal config with dedicated proxy DNS");
+        let servers = crate::app::dns::config::Config::parse_nameserver(&[
+            "9.9.9.9".to_owned(),
+        ])
+        .unwrap();
+        internal
+            .dns
+            .proxy_server_nameserver_policy
+            .push(("geosite:private".to_owned(), servers));
+        let err = match crate::Config::Internal(internal).try_parse() {
+            Ok(_) => panic!(
+                "internal config cannot silently ignore GeoSite node DNS selector"
+            ),
+            Err(err) => err.to_string(),
+        };
+        assert!(
+            err.contains("proxy-server-nameserver-policy")
+                && err.contains("unsupported")
+                && !err.contains("geosite:private"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn internal_node_dns_policy_rejects_whitespace_selector() {
+        let mut cfg = parse_config("");
+        cfg.dns.enable = true;
+        cfg.dns.nameserver = vec!["1.1.1.1".to_owned()];
+        cfg.dns.proxy_server_nameserver = vec!["8.8.8.8".to_owned()];
+        let mut internal = convert(cfg).unwrap();
+        let servers = crate::app::dns::config::Config::parse_nameserver(&[
+            "9.9.9.9".to_owned(),
+        ])
+        .unwrap();
+        internal
+            .dns
+            .proxy_server_nameserver_policy
+            .push(("node.example ".to_owned(), servers));
+        let err = crate::Config::Internal(internal)
+            .try_parse()
+            .err()
+            .expect("whitespace selector must fail closed");
+        assert!(err.to_string().contains("proxy-server-nameserver-policy"));
+    }
+
+    #[test]
+    fn internal_main_dns_policy_rejects_malformed_geosite_and_combined_keys() {
+        for selector in [
+            "geosite:",
+            "geosite:private,cn",
+            "rule-set:protected",
+            "a.example,b.example",
+        ] {
+            let mut cfg = parse_config("");
+            cfg.dns.enable = true;
+            cfg.dns.nameserver = vec!["1.1.1.1".to_owned()];
+            let mut internal = convert(cfg).expect("valid DNS config");
+            let server = crate::app::dns::config::Config::parse_nameserver(&[
+                "9.9.9.9".to_owned(),
+            ])
+            .expect("valid upstream")
+            .remove(0);
+            internal
+                .dns
+                .nameserver_policy
+                .insert(selector.to_owned(), vec![server]);
+            let error = match crate::Config::Internal(internal).try_parse() {
+                Ok(_) => panic!(
+                    "unsupported internal DNS selector {selector} must be rejected"
+                ),
+                Err(error) => error.to_string(),
+            };
+            assert!(
+                error.contains("dns.nameserver-policy") && !error.contains(selector),
+                "{error}"
+            );
+        }
+    }
+
+    #[cfg(feature = "tun")]
+    #[test]
+    fn internal_tun_fake_ip_cannot_bypass_proxy_dns_privacy_gate() {
+        let mut cfg = parse_config("tun:\n  enable: true");
+        cfg.dns.enable = true;
+        cfg.dns.nameserver = vec!["1.1.1.1".to_owned()];
+        cfg.dns.enhanced_mode = def::DNSMode::FakeIp;
+        let mut internal =
+            convert(cfg).expect("build a valid internal Fake-IP config");
+        internal.experimental =
+            Some(serde_yaml::from_str("proxy-resolve-local: true").unwrap());
+        let err = match crate::Config::Internal(internal).try_parse() {
+            Ok(_) => panic!("internal configs must honor the same DNS privacy gate"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, Error::InvalidConfig(msg) if msg.contains("proxy-resolve-local"))
+        );
+    }
+
+    #[test]
+    fn proxy_dns_policy_ipv6_gate_checks_every_upstream() {
+        let yaml = r#"
+ipv6: false
+bind-address: 127.0.0.1
+dns:
+  enable: true
+  nameserver: [192.0.2.53]
+  proxy-server-nameserver: [192.0.2.54]
+  proxy-server-nameserver-policy:
+    node.example: [192.0.2.55, 'udp://[2001:db8::53]:53']
+"#;
+        let raw = yaml.parse::<def::Config>().unwrap();
+        let err = convert(raw).err().expect("second upstream must be checked");
+        assert!(
+            err.to_string()
+                .contains("DNS nameserver uses an IPv6 address"),
+            "{err}"
+        );
+
+        let mut raw = yaml.parse::<def::Config>().unwrap();
+        raw.ipv6 = true;
+        let mut internal = convert(raw).expect("IPv6 policy allowed when enabled");
+        internal.general.ipv6 = false;
+        let err = crate::Config::Internal(internal)
+            .try_parse()
+            .err()
+            .expect("internal config cannot bypass IPv6 policy");
+        assert!(
+            err.to_string()
+                .contains("DNS nameserver uses an IPv6 address"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn ipv6_disabled_rejects_literal_ipv6_proxy_server() {
+        let error = match convert(parse_config(
+            "proxies:\n  - name: ipv6-node\n    type: socks5\n    server: '2001:db8::1'\n    port: 1080\n",
+        )) {
+            Ok(_) => panic!("IPv6 proxy endpoint must be rejected globally"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("ipv6-node"), "{error}");
+        assert!(error.contains("IPv6 server address"), "{error}");
+    }
+
+    #[test]
+    fn ipv6_disabled_keeps_domain_proxy_servers_valid() {
+        convert(parse_config(
+            "proxies:\n  - name: domain-node\n    type: socks5\n    server: node.example\n    port: 1080\n",
+        ))
+        .expect("domain endpoints are filtered to IPv4 at runtime");
+    }
+
+    #[test]
+    fn ipv6_enabled_accepts_literal_ipv6_proxy_server() {
+        let mut config = parse_config(
+            "proxies:\n  - name: ipv6-node\n    type: socks5\n    server: '2001:db8::1'\n    port: 1080\n",
+        );
+        config.ipv6 = true;
+        convert(config).expect("IPv6 endpoint should be accepted when enabled");
+    }
+
+    #[test]
+    fn global_ipv6_is_independent_from_dns_aaaa_responses() {
+        let mut config = parse_config("");
+        config.ipv6 = true;
+        config.dns.ipv6 = false;
+
+        let converted = convert(config).expect("global IPv6 should be enabled");
+        assert!(converted.general.ipv6);
+        assert!(converted.dns.global_ipv6);
+        assert!(!converted.dns.dns_ipv6);
+        assert!(!converted.dns.ipv6);
+    }
+
+    #[test]
+    fn ipv6_disabled_rejects_ipv6_tun_dns_hijack_address() {
+        let error = match convert(parse_config(
+            "tun:\n  enable: true\n  dns-hijack:\n    - 'udp://[2001:db8::1]:53'\n",
+        )) {
+            Ok(_) => panic!("IPv6 DNS hijack address must be rejected globally"),
+            Err(error) => error.to_string(),
+        };
+        assert!(
+            error.contains("DNS hijack rule uses an IPv6 address"),
+            "{error}"
+        );
+    }
+
+    #[cfg(feature = "anytls")]
+    #[test]
+    fn ipv6_disabled_rejects_literal_ipv6_anytls_fallback() {
+        let error = match convert(parse_config(
+            "listeners:\n  - name: anytls-in\n    type: anytls\n    listen: 127.0.0.1\n    port: 8443\n    password: test\n    fallback: '[2001:db8::1]:443'\n",
+        )) {
+            Ok(_) => panic!("IPv6 AnyTLS fallback must be rejected globally"),
+            Err(error) => error.to_string(),
+        };
+        assert!(
+            error.contains("AnyTLS fallback uses an IPv6 address"),
+            "{error}"
+        );
+    }
+
     #[cfg(all(feature = "tun", feature = "anytls"))]
     #[test]
     fn fake_ip_tun_rejects_anytls_fallback_system_dns_hostname() {
@@ -682,6 +994,37 @@ proxies:
             "{error}"
         );
         assert!(!error.contains("private.example"), "{error}");
+    }
+
+    #[cfg(feature = "tun")]
+    #[test]
+    fn internal_tun_fake_ip_rejects_proxy_bootstrap_dialer_and_dhcp() {
+        for (upstream, reason) in [
+            ("udp://9.9.9.9#proxy=PROXY", "#proxy"),
+            ("dhcp://en0", "DHCP"),
+        ] {
+            let mut cfg = parse_config("tun:\n  enable: true");
+            cfg.dns.enable = true;
+            cfg.dns.enhanced_mode = def::DNSMode::FakeIp;
+            cfg.dns.nameserver = vec!["1.1.1.1".to_owned()];
+            let mut internal = convert(cfg).expect("valid protected DNS baseline");
+            internal.dns.proxy_server_nameserver = Some(
+                crate::app::dns::config::Config::parse_nameserver(&[
+                    upstream.to_owned()
+                ])
+                .unwrap(),
+            );
+            let error = match crate::Config::Internal(internal).try_parse() {
+                Ok(_) => {
+                    panic!("internal bootstrap {upstream} bypassed privacy gate")
+                }
+                Err(error) => error.to_string(),
+            };
+            assert!(
+                error.contains("proxy-server-nameserver") && error.contains(reason),
+                "{upstream}: {error}"
+            );
+        }
     }
 
     #[cfg(not(feature = "tun"))]
@@ -971,12 +1314,13 @@ tun:
     }
 
     #[test]
-    fn reject_overlapping_tun_and_fake_ip_subnets() {
+    fn fake_ip_mode_allows_overlapping_tun_and_fake_ip_subnets() {
         let mut cfg = parse_config(
             r#"
 tun:
   enable: true
-  gateway: 198.18.0.1/30
+  gateway: 198.18.0.2/30
+  dns-hijack: ["198.18.0.4:53"]
 "#,
         );
         cfg.dns.enable = true;
@@ -984,13 +1328,44 @@ tun:
         cfg.dns.fake_ip_range = "198.18.0.0/16".to_string();
         cfg.dns.nameserver = vec!["1.1.1.1".to_string()];
 
-        match convert(cfg) {
-            Err(Error::InvalidConfig(message)) => {
-                assert!(message.contains("overlaps fake-ip-range"));
-            }
-            Err(other) => panic!("unexpected error: {other}"),
-            Ok(_) => panic!("overlapping subnets must be rejected"),
-        }
+        let converted =
+            convert(cfg).expect("compatible overlapping ranges should work");
+        assert!(
+            converted
+                .tun
+                .routes
+                .contains(&"198.18.0.0/16".parse().unwrap())
+        );
+        assert_eq!(
+            converted.dns.tun_reserved_ips,
+            ["198.18.0.2", "198.18.0.3", "198.18.0.4"]
+                .map(|ip| ip.parse::<std::net::IpAddr>().unwrap())
+        );
+    }
+
+    #[test]
+    fn fake_ip_tun_rejects_reservations_that_consume_the_entire_pool() {
+        let mut cfg = parse_config(
+            r#"
+tun:
+  enable: true
+  gateway: 198.18.0.1/30
+  dns-hijack: ["198.18.0.2:53"]
+"#,
+        );
+        cfg.dns.enable = true;
+        cfg.dns.enhanced_mode = def::DNSMode::FakeIp;
+        cfg.dns.fake_ip_range = "198.18.0.0/30".to_string();
+        cfg.dns.nameserver = vec!["1.1.1.1".to_string()];
+
+        let error = match convert(cfg) {
+            Err(error) => error,
+            Ok(_) => panic!("no Fake-IP lease must remain"),
+        };
+        assert!(
+            matches!(error, Error::InvalidConfig(ref message) if message.contains("no allocatable addresses")),
+            "{error}"
+        );
     }
 
     #[test]
