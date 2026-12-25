@@ -322,3 +322,39 @@ meow 对照要点：meow `RuleSet` 暴露 `should_resolve_ip()`，Classical set 
 - 完整 ignored TUN fake-IP / direct-proxy / API network-reset 测试在 namespace 中使用稳定 dummy 默认路由，最新 Release 二进制 **1/1 通过**。测试现在等待 `/runtime` 报告非零 `networkVersion` 和 `lastObservedAtMs` 后才发出业务流量；否则首个 Direct DNS 查询可能与启动中的首次网络采样竞争并 fail-closed。这个等待只稳定测试前置条件，没有验证或修复真实运行时首样本前的可用性窗口。仅有 loopback 时，稳定样本不可建立；benchmark-only loopback 测试不需要 network snapshot。dummy 路由场景不适合本地 UDP echo 性能对照，因为 Direct 出站按所选接口发包，不能用 loopback echo 模拟该出口。
 - 验证：懒查实现的 `process_lookup` 定向单测 **3 passed**；router 单测 **42 passed**；RuleProvider provider 单测 **10 passed**；`direct_udp_integration_tests` **4 passed**；`connection_chain_tests` **10 passed**；TUN ignored 测试 Release 编译成功，隔离 benchmark strict/always/off **15/15 通过**，完整隔离 TUN 集成 **1 passed**；`cargo check -p clash-lib --no-default-features --features tun,ring --locked` 与 `cargo fmt --all -- --check` 通过。默认 Clippy 命令 `cargo clippy -p clash-lib --all-targets --locked -- -D warnings` 通过；显式启用未依赖 Dashboard 的受支持 feature 组合后，`cargo clippy -p clash-lib --all-targets --no-default-features --features zero_copy,tls,extended-health-check,transport-bench-api,splice-diagnostics,aws-lc-rs,ring,dns-doh3-aws-lc-rs,dns-doh3-ring,ws,anytls,shadowsocks,wireguard,trojan,hysteria,xhttp-h3,tun,tproxy,redir,http_port,mixed_port,tracing,port,reality,vless-encryption --locked -- -D warnings` 通过。全 feature Clippy 因隔离 worktree 没有 `clash-dashboard/dist` 未能运行；不能声称 Dashboard feature 已验证。`git diff --check` 通过；输出保留既有 vendor manifest 与 unused-dependency 警告。
 - 尚未验证多流批量吞吐、CPU/RSS 的稳定基线、其它 Linux 内核、物理 NIC/WAN、macOS/Windows。性能收益适用于 strict 且没有实际执行到 PROCESS 规则的流量；进入 PROCESS matcher 后仍按规则需要做进程归因。启动首次网络观察前，首个需要严格 DNS 出站的真实流量仍存在可用性验证缺口。集成前应由独立 L2 Reviewer 审查最终 SHA；本轮没有推送、合并或发布。
+
+## 15. 本地功能整合与上游参考更新（2026-12-25）
+
+整合分支 `codex/next-batches` 从 `258a43dd` 接续，包含远端 `9de420fa`（v0.32.0）和三项已整理的运行时、TUN 与路径解释改动。本地 `348a3495` 与远端从 `f94ca5bd` 起分别独有 113、28 笔。按文件和功能重组，原始历史保留。检查整合结果请比较文件树和测试，不能用旧分支的领先数判断剩余工作量。
+
+| 范围 | 整合结果 |
+| --- | --- |
+| DNS 与配置 | `e82526b8` 到 `600adc60` 引入隐私校验、策略顺序、订阅引导、DHCP 和缓存事务。域名类型的内联规则使用纯域名，避免以空规则集测试控制器。 |
+| 进程与控制器 | `837b95f9` 和 `dd105c89` 保留 UDP 归属、IPC 升级和分组列表。控制器仅返回自己绑定的 TUN 运行状态，调试日志不打印完整控制器配置。 |
+| 传输与路由 | `673a72bb` 和 `75d74e93` 保留独立协议库、Vision/XUDP、按代理链隔离的多连接池、Quinn 端点校验和流控、按需进程识别、规则快照及重载恢复。沿用简化的手动发版和现有平台矩阵。仅在现有吞吐工作流增加协议库路径，验证脚本增加两个性能档位。 |
+| 旧 DNS 分支 | 复用截至 `975ee08d` 的监听器取消保护及 `44af3227`、`88ac0bec` 的地址族与 CNAME 校验。适配拆分后的解析器，保留专用解析的缓存隔离。监听器取消后不发送 SERVFAIL，实际解析失败仍返回 SERVFAIL。未生效的局部 AAAA 应答同样等待发布。YAML 和内部配置共同检查代理解析策略的每一个 IPv6 上游。 |
+| 未迁入 | 旧的签名发布流程、被替代的吞吐实现、独立依赖升级和实验草稿。完整配置、密钥与本机缓存不进入提交。现有 PR 仍由各自分支处理。 |
+
+旧快照 `39d06a49`、`3bf59376`、`63bd52ec` 已经在 `31e3d459` 更新到下表三个提交。相对旧本地开发线，原参考提交依次为 `2f624526`、`78eda596`、`100ff73a`。三个仓库仅供源码比较，未作为依赖编译。
+
+| 对照 | 关注点 |
+| --- | --- |
+| [clash-rs 04a85af4](https://github.com/oxi-proxy/clash-rs/tree/04a85af4e0dd3c972e1aa5895818a76d06713e07) | 对照诊断阶段、节点质量历史和 DNS 统计。保留本项目已发生连接的路径证据，避免用当前规则推断旧连接。 |
+| [meow-rs a69472d7](https://github.com/meow-rs/meow-rs/tree/a69472d78e6057005467258e74a36ac0e50cc63d) | 对照链路健康的目标维度、无样本状态和恢复。单次测速成功不能证明代理链上的每一跳可达。 |
+| [Mihomo 95492550](https://github.com/MetaCubeX/mihomo/tree/95492550edb230dbaf3dc4bfe1ca87b51ede4f7a) | 对照 `dns/resolver.go` 的全地址过滤。这里按请求地址族检查所有同族记录，保留本地专用解析防护。 |
+
+本地 macOS arm64，整合后 `rust-toolchain.toml` 使用 Rust 1.100.1。前 3 个 DNS 批次逐个执行同一组集成测试，依次通过 93、101、101 项。IPC 第一次拆分漏带 `get_groups`，补入同一提交后 14 项通过。监听器回归曾在无默认特性时收到取消后的 UDP 响应，修复后该用例连续通过 10 次。另复现并修复了 AAAA 提前响应、DNS 隐私字段拼写漏检和代理策略第二项 IPv6 漏检。
+
+| 本轮本地命令 | 结果 |
+| --- | --- |
+| `cargo test --locked -p clash-lib --lib -- --test-threads=3` | 1,345 通过，11 项按原设置忽略 |
+| `cargo test --locked -p clash-lib --lib --no-default-features -- app::dns::server::tests:: enhanced::tests::answers:: config::def::tests:: proxy_dns_policy_ipv6_gate_checks_every_upstream --test-threads=2` | 81 通过 |
+| `cargo test --locked -p clash-lib --test dns_config_tests --test dns_legacy_golden_tests --test dns_policy_s01_tests --test dns_policy_s02_tests -- --test-threads=1` | 101 通过 |
+| `cargo test --locked -p chimera-dns` 及追加 `--no-default-features` | 7 和 4 项通过 |
+| `cargo test --locked -p chimera-hysteria2-core --all-features` 与 `cargo test --locked -p chimera-reality-core --all-features` | 20 和 171 项通过，REALITY 另忽略 3 个文档示例 |
+| `cargo fmt --all -- --check`、`cargo clippy --locked -p clash-lib --all-targets --all-features -- -D warnings`、`cargo clippy --locked -p chimera-dns --all-targets --all-features -- -D warnings` | 通过。Cargo 另有清单警告 |
+| `bash ci/check-feature-profiles.sh`、`cargo check --workspace --locked` | 整合时通过 |
+| `RUSTFLAGS='--cfg tokio_unstable --cfg docker_test --cfg throughput_test' cargo check --locked -p clash-lib --tests --all-features` | 测试代码编译通过，未执行 Docker 吞吐测试 |
+| `python3 -B -m unittest discover -s tools/tests`、`python3 -B -m unittest discover -s ci -p test_release.py`、`actionlint .github/workflows/proxy-throughput.yml` | 150、22 项离线测试和工作流静态检查通过 |
+
+尚需在 Windows、Linux 和真实 TUN 路由环境验证，并复测多连接、网络切换与混合负载吞吐。下一步在独立 AI 分支复用现有控制器只读接口。按依赖倒序撤销对应批次即可回退，参考版本可单独回退。
