@@ -1,4 +1,7 @@
+import { useState } from 'react';
 import { Badge } from '@/components/ui/badge';
+import { SummaryPreview } from '@/features/connections/SummaryPreview';
+import { describeOutcome, isFailedAttempt, summarizeRoute } from '@/features/connections/routeSummary';
 import type { NetworkPathDecisionRecord, RuntimeNetworkStatus } from '@/lib/api/types/network';
 import { formatTimestamp, pathKey, pathLabel, phaseLabel, phaseVariant } from '@/features/network/networkUtils';
 
@@ -95,14 +98,34 @@ export function RuntimeComponents({ components }: { components: RuntimeNetworkSt
   );
 }
 
+function attemptKey(record: NetworkPathDecisionRecord) {
+  return `${record.flowId}:${record.recordedAtMs}`;
+}
+
 export function DecisionsTable({ records }: { records: NetworkPathDecisionRecord[] }) {
+  const [failuresOnly, setFailuresOnly] = useState(false);
+  const [selected, setSelected] = useState<string | null>(null);
+  const failures = records.filter(isFailedAttempt);
+  const visible = failuresOnly ? failures : records;
+  // A refresh may remove, replace or reorder a record. Never save its raw details.
+  const attempt = selected ? failures.find(record => attemptKey(record) === selected) : undefined;
+  if (selected && !attempt) setSelected(null);
+  const summary = attempt ? summarizeRoute(attempt) : null;
+
   if (records.length === 0) {
     return <div className="px-4 py-8 text-center text-[13px]" style={{ color: 'var(--color-text-secondary)' }}>No recent path decisions.</div>;
   }
 
   return (
     <div className="overflow-x-auto">
-      <table className="w-full text-left text-[13px]">
+      <label className="sticky left-0 flex w-fit items-center gap-2 px-4 py-3 text-[13px]">
+        <input type="checkbox" checked={failuresOnly} onChange={e => setFailuresOnly(e.target.checked)} />
+        Failed attempts only ({failures.length})
+      </label>
+      {visible.length === 0 && (
+        <p className="px-4 pb-4 text-[13px] text-(--color-text-secondary)">No failed attempts in the current records.</p>
+      )}
+      <table hidden={visible.length === 0} className="w-full text-left text-[13px]">
         <thead>
           <tr className="border-b text-[11px] uppercase tracking-wide" style={{ borderColor: 'var(--color-separator)', color: 'var(--color-text-secondary)' }}>
             <th className="px-4 py-3 font-semibold">Time</th>
@@ -113,8 +136,8 @@ export function DecisionsTable({ records }: { records: NetworkPathDecisionRecord
           </tr>
         </thead>
         <tbody>
-          {records.map((record) => (
-            <tr key={record.flowId} className="border-b last:border-0" style={{ borderColor: 'var(--color-separator)' }}>
+          {visible.map((record) => (
+            <tr key={attemptKey(record)} className="border-b last:border-0" style={{ borderColor: 'var(--color-separator)' }}>
               <td className="whitespace-nowrap px-4 py-3" style={{ color: 'var(--color-text-secondary)' }}>{formatTimestamp(record.recordedAtMs)}</td>
               <td className="px-4 py-3 font-medium" style={{ color: 'var(--color-text-primary)' }}>
                 <div>{record.failureKind === 'fakeIpMappingMissing' && record.route.outbound === 'notEvaluated' ? 'Not evaluated' : record.route.outbound}</div>
@@ -122,7 +145,7 @@ export function DecisionsTable({ records }: { records: NetworkPathDecisionRecord
                   {record.failureKind === 'fakeIpMappingMissing' && record.route.outbound === 'notEvaluated' ? 'Selection skipped' : record.route.rule ?? 'Mode selection'}
                 </div>
               </td>
-              <td className="px-4 py-3"><Badge variant={phaseVariant(record.outcome)}>{phaseLabel(record.outcome)}</Badge></td>
+              <td className="px-4 py-3"><Badge variant={phaseVariant(record.outcome)}>{describeOutcome(record.outcome).label}</Badge></td>
               <td className="min-w-56 px-4 py-3" style={{ color: 'var(--color-text-primary)' }}>{pathLabel(record.selectedPath)}</td>
               <td className="max-w-md px-4 py-3" style={{ color: record.failureKind ? '#ff3b30' : 'var(--color-text-secondary)' }}>
                 {record.failureKind ? `${record.failureKind}: ` : ''}{record.reason}
@@ -197,6 +220,22 @@ export function DecisionsTable({ records }: { records: NetworkPathDecisionRecord
                     )}
                   </div>
                 </details>
+                {isFailedAttempt(record) && (
+                  <button
+                    type="button"
+                    className="mt-2 text-[12px] font-medium text-[#0071e3] hover:underline"
+                    aria-expanded={attempt === record}
+                    onClick={() => setSelected(attempt === record ? null : attemptKey(record))}
+                  >
+                    {attempt === record ? 'Hide AI summary' : 'AI summary'}
+                  </button>
+                )}
+                {attempt === record && summary && (
+                  <div className="mt-2 min-w-64 text-(--color-text-secondary)">
+                    <p>{summary.hint}</p>
+                    <SummaryPreview key={summary.prompt} prompt={summary.prompt} />
+                  </div>
+                )}
               </td>
             </tr>
           ))}
