@@ -116,14 +116,17 @@ jobs:
             proxy::vless::tests:: \
             -- --test-threads=1 --nocapture 2>&1 | tee vless-e2e-test.log
 
-      # Download once so parallel clash-rs instances don't race to fetch it
+      # All CLI samples use the same database.
       - name: Download Country.mmdb
         run: |
           mmdb_path="clash-bin/tests/data/config/Country.mmdb"
           curl -fL https://github.com/Loyalsoldier/geoip/releases/latest/download/Country.mmdb \
             -o "$mmdb_path"
 
+      # Creating a second container changes the host veth list and can reset
+      # another CLI's QUIC session. Isolate both network changes and load.
       - name: Run throughput tests
+        id: measure
         env:
           # Absolute path: cargo test -p clash-lib sets the test binary's CWD
           # to clash-lib/, so a relative path would land there instead of the
@@ -137,9 +140,10 @@ jobs:
           RUSTFLAGS="--cfg tokio_unstable --cfg docker_test --cfg throughput_test" \
           cargo test -p clash-lib --lib --release --locked --all-features \
             e2e_throughput \
-            -- --test-threads=4 --nocapture 2>&1 | tee throughput-test.log
+            -- --test-threads=1 --nocapture 2>&1 | tee throughput-test.log
 
       - name: Run network reset reconnect tests
+        if: ${{ !cancelled() && (steps.measure.outcome == 'success' || steps.measure.outcome == 'failure') }}
         env:
           RUST_LOG: ${{ env.RUST_LOG }}
           CLASH_RS_CI: "true"
@@ -150,16 +154,20 @@ jobs:
             proxy::hysteria2::e2e::e2e_network_reset_reauthenticates_hysteria2 \
             -- --exact --nocapture 2>&1 | tee network-reset-test.log
 
-      - name: Require executed tests and nonempty throughput measurements
+      - name: Require all throughput samples and executed reconnect tests
         run: |
           set -euo pipefail
           for log in vless-e2e-test.log throughput-test.log network-reset-test.log; do
             grep -Eq 'test result: ok[.] [1-9][0-9]* passed' "$log"
           done
-          jq -se 'length > 0 and all(.[];
-            (.runs | type == "number" and . > 0) and
-            (.total_bytes | type == "number" and . > 0)
-          )' "$THROUGHPUT_RESULTS_FILE"
+          jq -se '
+            def samples: type == "array" and length == 3 and all(.[]; type == "number" and . > 0);
+            length >= 19 and (map(.label) | unique | length) == length and
+            all(.[];
+              (.label | type == "string" and length > 0) and
+              .runs == 3 and (.total_bytes | type == "number" and . > 0) and
+              (.upload_samples_mbps | samples) and (.download_samples_mbps | samples)
+            )' "$THROUGHPUT_RESULTS_FILE"
 
       - name: Format results as Markdown
         if: always()
