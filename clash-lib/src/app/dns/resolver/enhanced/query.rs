@@ -574,6 +574,23 @@ impl EnhancedResolver {
                 .await
         };
 
+        // A dedicated proxy endpoint must not be dialed at an unspecified
+        // address such as 0.0.0.0 or ::, even if an upstream returned it as
+        // a syntactically successful DNS answer. Do not switch to generic
+        // DNS: that could expose a protected proxy hostname. Keep ordinary
+        // DNS blocklist responses unchanged for legacy configurations.
+        if (used_dedicated_node_dns || self.proxy_node_resolver)
+            && EnhancedResolver::is_ip_request(q)
+            && let Ok(answer) = &rv
+            && EnhancedResolver::ip_list_of_message(answer)
+                .iter()
+                .any(|ip| ip.is_unspecified())
+        {
+            return Err(anyhow!(
+                "unusable proxy node DNS address; refusing bootstrap"
+            ));
+        }
+
         if let Some(source) = dedicated_source.as_deref_mut() {
             *source = used_dedicated_node_dns;
         }
@@ -715,7 +732,7 @@ impl EnhancedResolver {
         if populate_shared_cache
             && let Ok(msg) = &rv
             && ResolverCache::cache_safe_request(message)
-            && ResolverCache::cache_safe_response(msg)
+            && ResolverCache::cache_safe_response(q, msg)
             && let Some(lru) = &self.cache.lru_cache
             && !(q.query_type() == rr::RecordType::TXT
                 && q.name().to_ascii().starts_with("_acme-challenge."))
@@ -741,7 +758,7 @@ impl EnhancedResolver {
             && ResolverCache::cache_safe_request(message)
             && self.cache.lru_cache.is_some()
             && let Ok(msg) = &rv
-            && ResolverCache::cache_safe_response(msg)
+            && ResolverCache::cache_safe_response(q, msg)
             && !(q.query_type() == rr::RecordType::TXT
                 && q.name().to_ascii().starts_with("_acme-challenge."))
             && {
@@ -852,13 +869,9 @@ impl EnhancedResolver {
                 && let Some(clients) =
                     self.proxy_server_nameserver_policy_for(&domain)
             {
-                return self
-                    .batch_exchange_if_transport_usable(clients, message)
-                    .await;
+                return self.exchange_node_addresses(clients, message).await;
             }
-            return self
-                .batch_exchange_if_transport_usable(&self.main, message)
-                .await;
+            return self.exchange_node_addresses(&self.main, message).await;
         }
 
         // Static proxy node domains do not change within this resolver and
@@ -899,13 +912,9 @@ impl EnhancedResolver {
                     "using proxy-server-nameserver-policy for proxy domain: {}",
                     domain
                 );
-                return self
-                    .batch_exchange_if_transport_usable(clients, message)
-                    .await;
+                return self.exchange_node_addresses(clients, message).await;
             }
-            return self
-                .batch_exchange_if_transport_usable(proxy_resolver, message)
-                .await;
+            return self.exchange_node_addresses(proxy_resolver, message).await;
         }
 
         if let Some(matched) = self.policy.match_policy(message).await? {
@@ -937,8 +946,16 @@ impl EnhancedResolver {
 
         let main_result = main_query.await;
         if let Ok(main_response) = &main_result {
-            let ip_list = EnhancedResolver::ip_list_of_message(main_response);
-            if !ip_list.is_empty() && !self.should_ip_fallback(&ip_list[0]) {
+            let query = message
+                .queries
+                .first()
+                .ok_or_else(|| anyhow!("invalid query"))?;
+            let ip_list =
+                Self::ip_list_of_message_for_type(main_response, query.query_type());
+            // Any blocked address of the requested family requires fallback.
+            if !ip_list.is_empty()
+                && ip_list.iter().all(|ip| !self.should_ip_fallback(ip))
+            {
                 return main_result;
             }
         }
@@ -990,6 +1007,151 @@ impl EnhancedResolver {
         m.queries
             .first()
             .map(|x| x.name().to_ascii().trim_end_matches('.').to_owned())
+    }
+
+    pub(super) fn sanitize_proxy_node_answer(
+        request: &op::Message,
+        response: &mut op::Message,
+    ) -> anyhow::Result<()> {
+        let Some(query) = request.queries.first() else {
+            return Err(anyhow!("invalid proxy node DNS question"));
+        };
+        if !Self::is_ip_request(query) {
+            return Ok(());
+        }
+        let normalized = |name: &rr::Name| {
+            name.to_ascii().trim_end_matches('.').to_ascii_lowercase()
+        };
+        if let Some(echo) = response.queries.first()
+            && (normalized(echo.name()) != normalized(query.name())
+                || echo.query_type() != query.query_type()
+                || echo.query_class() != query.query_class()
+                || response.queries.len() != 1)
+        {
+            return Err(anyhow!("proxy node DNS response question mismatch"));
+        }
+        if response.metadata.response_code != op::ResponseCode::NoError {
+            return Ok(());
+        }
+        let mut owner = normalized(query.name());
+        let mut visited = std::collections::HashSet::new();
+        let mut links = Vec::new();
+        const MAX_CNAME_DEPTH: usize = 16;
+
+        // A valid CNAME owner has one canonical target. Follow the chain
+        // independent of RR order, reject loops/ambiguous target branches
+        // and stop after a bounded depth even for hostile DNS responses.
+        for depth in 0..=MAX_CNAME_DEPTH {
+            if !visited.insert(owner.clone()) {
+                return Err(anyhow!("proxy node DNS CNAME loop"));
+            }
+            let mut next: Option<String> = None;
+            for record in &response.answers {
+                if record.dns_class == query.query_class()
+                    && normalized(&record.name) == owner
+                    && let rr::RData::CNAME(target) = &record.data
+                {
+                    let destination = normalized(&target.0);
+                    if destination.is_empty() {
+                        // A DNS CNAME to "." is sometimes used as a
+                        // sinkhole, not a usable proxy server endpoint.
+                        return Err(anyhow!("invalid proxy node DNS CNAME target"));
+                    }
+                    if next.as_ref().is_some_and(|value| value != &destination) {
+                        return Err(anyhow!(
+                            "ambiguous proxy node DNS CNAME target"
+                        ));
+                    }
+                    next = Some(destination);
+                }
+            }
+            let Some(destination) = next else {
+                break;
+            };
+            if depth == MAX_CNAME_DEPTH {
+                return Err(anyhow!("proxy node DNS CNAME chain too deep"));
+            }
+            links.push((owner, destination.clone()));
+            owner = destination;
+        }
+
+        let had_address = response.answers.iter().any(|record| {
+            matches!(record.data, rr::RData::A(_) | rr::RData::AAAA(_))
+        });
+        let requested_type = query.query_type();
+        response.answers.retain(|record| {
+            if record.dns_class != query.query_class() {
+                return false;
+            }
+            match &record.data {
+                rr::RData::A(_) | rr::RData::AAAA(_) => {
+                    record.record_type() == requested_type
+                        && normalized(&record.name) == owner
+                }
+                rr::RData::CNAME(target) => {
+                    let source = normalized(&record.name);
+                    let destination = normalized(&target.0);
+                    links
+                        .iter()
+                        .any(|(from, to)| from == &source && to == &destination)
+                }
+                _ => false,
+            }
+        });
+
+        if response.answers.iter().any(|record| match &record.data {
+            rr::RData::A(ip) => ip.0.is_unspecified(),
+            rr::RData::AAAA(ip) => ip.0.is_unspecified(),
+            _ => false,
+        }) {
+            return Err(anyhow!(
+                "unusable proxy node DNS address; refusing bootstrap"
+            ));
+        }
+        let has_valid_ip = Self::has_positive_answer_for_query(query, response);
+        if !links.is_empty() && !has_valid_ip {
+            // A CNAME without its terminal A/AAAA must not enter the static
+            // node positive cache as a nominally successful reply.
+            return Err(anyhow!("proxy node DNS CNAME target unresolved"));
+        }
+        if had_address && !has_valid_ip {
+            return Err(anyhow!("proxy node DNS answer owner mismatch"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn has_positive_answer_for_query(
+        query: &op::Query,
+        response: &op::Message,
+    ) -> bool {
+        // A/AAAA queries need a matching address RR. An AAAA-only reply to
+        // A must not win the upstream race or suppress fallback to a healthy
+        // answer. Other DNS record types keep their existing semantics.
+        if Self::is_ip_request(query) {
+            response
+                .answers
+                .iter()
+                .any(|answer| answer.record_type() == query.query_type())
+        } else {
+            !response.answers.is_empty()
+        }
+    }
+
+    pub(super) fn ip_list_of_message_for_type(
+        message: &op::Message,
+        record_type: rr::RecordType,
+    ) -> Vec<net::IpAddr> {
+        message
+            .answers
+            .iter()
+            .filter_map(|record| match (record_type, &record.data) {
+                (rr::RecordType::A, rr::RData::A(v4)) => Some(net::IpAddr::V4(**v4)),
+                (rr::RecordType::AAAA, rr::RData::AAAA(v6)) => {
+                    Some(net::IpAddr::V6(**v6))
+                }
+                _ => None,
+            })
+            .collect()
     }
 
     pub(crate) fn ip_list_of_message(m: &op::Message) -> Vec<net::IpAddr> {

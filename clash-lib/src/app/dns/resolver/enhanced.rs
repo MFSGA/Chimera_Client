@@ -159,6 +159,9 @@ pub struct EnhancedResolver {
     )>,
     /// Dedicated node resolver must honor the node policy at transport dial-time.
     proxy_node_resolver: bool,
+    // Check Answer ownership only on dedicated proxy DNS upstreams.
+    // Generic DNS and DIRECT retain their legacy response semantics.
+    strict_proxy_node_dns_answers: bool,
     proxy_server_domains: Option<trie::StringTrie<bool>>,
     /// Live provider-host ownership is independent of the startup static
     /// outbound trie; each refreshed provider replaces only its own names.
@@ -299,6 +302,18 @@ impl EnhancedResolver {
         )
     }
 
+    fn node_bootstrap_from_clients(
+        clients: Vec<ThreadSafeDNSClient>,
+        ipv6: Arc<AtomicBool>,
+        dns_ipv6: bool,
+    ) -> Self {
+        let mut resolver =
+            Self::from_clients_with_ipv6_policy(clients, None, ipv6, dns_ipv6);
+        resolver.proxy_node_resolver = true;
+        resolver.strict_proxy_node_dns_answers = true;
+        resolver
+    }
+
     fn from_clients_with_ipv6_policy(
         main: Vec<ThreadSafeDNSClient>,
         fallback: Option<Vec<ThreadSafeDNSClient>>,
@@ -324,6 +339,7 @@ impl EnhancedResolver {
             proxy_resolver: None,
             proxy_server_nameserver_policy: Vec::new(),
             proxy_node_resolver: false,
+            strict_proxy_node_dns_answers: false,
             proxy_server_domains: None,
             provider_proxy_server_domains: RwLock::new(Default::default()),
             provider_dns_epoch: AtomicU64::new(0),
@@ -387,6 +403,7 @@ impl EnhancedResolver {
             proxy_resolver: None,
             proxy_server_nameserver_policy: Vec::new(),
             proxy_node_resolver: false,
+            strict_proxy_node_dns_answers: false,
             proxy_server_domains: None,
             provider_proxy_server_domains: RwLock::new(Default::default()),
             provider_dns_epoch: AtomicU64::new(0),
@@ -486,6 +503,7 @@ impl EnhancedResolver {
             proxy_resolver: None,
             proxy_server_nameserver_policy: Vec::new(),
             proxy_node_resolver: false,
+            strict_proxy_node_dns_answers: false,
             proxy_server_domains: None,
             provider_proxy_server_domains: RwLock::new(Default::default()),
             provider_dns_epoch: AtomicU64::new(0),
@@ -627,13 +645,11 @@ impl EnhancedResolver {
         let outbound_resolver: Arc<dyn ClashResolver> = proxy_resolver
             .as_ref()
             .map(|clients| {
-                let mut resolver = Self::from_clients_with_ipv6_policy(
+                let mut resolver = Self::node_bootstrap_from_clients(
                     clients.clone(),
-                    None,
                     ipv6_policy.clone(),
                     dns_ipv6,
                 );
-                resolver.proxy_node_resolver = true;
                 resolver.proxy_server_nameserver_policy =
                     proxy_server_nameserver_policy.clone();
                 Arc::new(resolver) as Arc<dyn ClashResolver>
@@ -992,6 +1008,7 @@ impl EnhancedResolver {
             proxy_resolver,
             proxy_server_nameserver_policy,
             proxy_node_resolver: false,
+            strict_proxy_node_dns_answers: true,
             proxy_server_domains: proxy_server_domains_trie,
             provider_proxy_server_domains: RwLock::new(Default::default()),
             provider_dns_epoch: AtomicU64::new(0),
@@ -1024,7 +1041,7 @@ impl EnhancedResolver {
         clients: &Vec<ThreadSafeDNSClient>,
         message: &op::Message,
     ) -> anyhow::Result<op::Message> {
-        upstream::exchange(clients, message).await
+        upstream::exchange(clients, message, false).await
     }
 
     /// guaranteed to return at least 1 IP address when Ok
@@ -1057,7 +1074,9 @@ impl EnhancedResolver {
                 ));
             }
         }
-        let ip_list = EnhancedResolver::ip_list_of_message(&result);
+        // Mixed or malformed answers must not pass the wrong address family
+        // to the family-specific resolve_v4 / resolve_v6 callers.
+        let ip_list = Self::ip_list_of_message_for_type(&result, record_type);
         if ip_list.is_empty() {
             return Err(anyhow!("DNS NODATA for hostname: {host} ({record_type})"));
         }
@@ -1119,6 +1138,16 @@ impl EnhancedResolver {
             ));
         }
         Ok(())
+    }
+
+    async fn exchange_node_addresses(
+        &self,
+        clients: &[ThreadSafeDNSClient],
+        message: &op::Message,
+    ) -> anyhow::Result<op::Message> {
+        self.ensure_transport_dispatch_ready()?;
+        upstream::exchange(clients, message, self.strict_proxy_node_dns_answers)
+            .await
     }
 
     async fn batch_exchange_if_transport_usable(
@@ -1743,6 +1772,8 @@ impl ClashResolver for EnhancedResolver {
 
 #[cfg(test)]
 mod tests {
+    mod answers;
+
     use super::{
         CACHE_CANDIDATE_TEST_PAUSE, CacheCandidateKind, CacheCandidateTestPause,
         GeoSiteMatcher, PROVIDER_EPOCH_CACHE_CAPACITY, PROVIDER_EPOCH_CACHE_MAX_TTL,
@@ -9902,9 +9933,12 @@ mod tests {
             hits: main_hits.clone(),
             id: "main-dns",
         })];
+        let mut policy_answer = response_with_a(Ipv4Addr::new(192, 0, 2, 12));
+        policy_answer.answers[0].name =
+            rr::Name::from_utf8("xn--bcher-kva.example.").unwrap();
         resolver.proxy_server_nameserver_policy[0].2 =
             vec![Arc::new(CountingClient {
-                response: response_with_a(Ipv4Addr::new(192, 0, 2, 12)),
+                response: policy_answer,
                 hits: policy_hits.clone(),
                 id: "idna-policy-dns",
             })];

@@ -13,6 +13,7 @@ use super::EnhancedResolver;
 pub(super) async fn exchange(
     clients: &[ThreadSafeDNSClient],
     message: &op::Message,
+    strict_node_answers: bool,
 ) -> anyhow::Result<op::Message> {
     if clients.is_empty() {
         return Err(
@@ -51,14 +52,27 @@ pub(super) async fn exchange(
     let timeout = tokio::time::sleep(Duration::from_secs(10));
     tokio::pin!(timeout);
     let mut timed_out = false;
+    let mut invalid_node_answer = None;
     while !pending.is_empty() {
         tokio::select! {
             result = pending.next() => {
-                let Some((index, result)) = result else { break };
+                let Some((index, mut result)) = result else { break };
+                // Validate each peer before the race is decided. A malformed node
+                // reply must not mask a healthy, slower dedicated upstream.
+                if strict_node_answers
+                    && let Ok(response) = &mut result
+                    && let Err(error) = EnhancedResolver::sanitize_proxy_node_answer(message, response)
+                {
+                    errors[index] = Some(error.to_string());
+                    invalid_node_answer.get_or_insert(error);
+                    continue;
+                }
                 let client_id = &client_ids[index];
                 match result {
                     Ok(response) if response.metadata.response_code == op::ResponseCode::NoError
-                        && !response.answers.is_empty() => {
+                        && message.queries.first().is_some_and(|query|
+                            EnhancedResolver::has_positive_answer_for_query(query, &response)
+                        ) => {
                         debug!(
                             client = %client_id,
                             query = %query_name,
@@ -135,6 +149,11 @@ pub(super) async fn exchange(
     // Policy-selected upstreams are still isolated before batch_exchange.
     if let Some(response) = negatives.into_iter().flatten().next() {
         return Ok(response);
+    }
+
+    // Keep a rejected node's hostname out of the validation error.
+    if let Some(error) = invalid_node_answer {
+        return Err(error);
     }
 
     let details = client_ids

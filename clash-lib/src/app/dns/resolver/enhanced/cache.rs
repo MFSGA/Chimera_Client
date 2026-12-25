@@ -279,7 +279,7 @@ impl ResolverCache {
         let ttl = if let Some(ttl) = negative_ttl {
             ttl
         } else {
-            if !Self::cache_safe_response(response)
+            if !Self::cache_safe_response(query, response)
                 || (query.query_type() == rr::RecordType::TXT
                     && query.name().to_ascii().starts_with("_acme-challenge."))
             {
@@ -366,9 +366,12 @@ impl ResolverCache {
             && message.signature.is_none()
     }
 
-    pub(super) fn cache_safe_response(message: &op::Message) -> bool {
+    pub(super) fn cache_safe_response(
+        query: &op::Query,
+        message: &op::Message,
+    ) -> bool {
         message.metadata.response_code == op::ResponseCode::NoError
-            && !message.answers.is_empty()
+            && EnhancedResolver::has_positive_answer_for_query(query, message)
             && message.all_sections().all(|record| record.ttl > 0)
             && !message.metadata.truncation
             && !message.metadata.authentic_data
