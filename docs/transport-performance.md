@@ -104,3 +104,54 @@ cargo test --offline --locked -p clash-lib --lib --all-features -- proxy::hyster
 丢包和各轮吞吐。特别核对容器网桥的出接口、并行代理链和限速丢包场景的耗时。
 仍待验证 Windows、Linux、动态代理组内部切换、真实对端及特权网络场景。
 若需回退原生路径，可先反向提交本批改动，同时保留新的测速工具。
+
+## 4. 修复真实代理通路上的首包与握手
+
+[Linux 运行 51714635324](https://github.com/MFSGA/Chimera_Client/actions/runs/51714635324/job/159866624927)
+基于 `c5eac21e`，19 个吞吐用例中 6 个通过、13 个失败，后续重连步骤跳过。
+保留上述三个固定子模块指针，另参考 clash-rs `04a85af4` 和 meow-rs `e1c89828` 独立快照。
+
+| 现场 | 更改与复核 |
+| --- | --- |
+| Shadowsocks 建隧道后停滞 | 复现了 64 KiB 首写触发 shadowsocks 1.25 的长度断言。参照 clash-rs 给地址和长度字段留出空间，仅在首写成功后解除限制。覆盖最长域名、小缓冲背压、AEAD 和 AEAD-2022。 |
+| obfs-tls 对端重置 | 本地旧首包达 16,612 字节。参照 clash-rs 将首个 ticket 限为 2 KiB，后续记录继续使用 16 KiB，检查重组后的字节。 |
+| ShadowTLS V3 报 ClientHello 校验失败 | 在握手摘要生成前签名。仅 Shadowsocks 依赖固定到 `oxi-proxy/rustls@194ced94` 的第二份 rustls，其他 TLS 调用仍用原依赖。保留根证书验证和严格模式，覆盖签名、双向数据、短帧、未授权对端和不受信证书。新环境需能获取这个 Git 源，注意构建时间和体积。 |
+| Trojan TCP、netem、WS 服务端报告空 SNI | 让实际 TLS ClientHello 与服务端配置的名称相符。用内存流读取客户端握手，在有无 WS 的组合验证。 |
+| HY2 建连期间发生网络变化，XHTTP/3 探测成功但 CLI 握手超时 | 改成串行启动容器，仅向回环地址发布 QUIC UDP 端口。H3 探测和 CLI 使用同一端点，netem 保留在容器内。另复现了网络监测开启时 H3 拒绝回环握手的问题，限定为同一网络代次、无指定接口、双方均确认的直接回环路径，保留连接池检查。容器网卡变化和实际 UDP 选路对原 CI 失败的影响还需 Linux 复跑确认。 |
+
+Linux CI 的回显地址使用显式 CLIENT_IP 或桥接网关，避免日志中已出现的 Docker Desktop 名称解析失败。
+上传写完后最多等待 30 秒收据，外层 120 秒限制不变，取消时中止回显任务。所有样本仍要求
+MATCH,proxy 和完整双向校验。吞吐失败也执行独立的 HY2 重连检查。工作流校验至少 19 个不同标签、
+每个标签 3 轮正数双向数据。原先仅有 6 行的文件会被拒绝。
+
+本机 macOS、Rust 1.99.1，以下命令通过。首次获取锁内新增依赖后使用离线模式。
+全功能定向测试 179 项，Docker 辅助测试 10 项，三组 Shadowsocks 组合分别 12、18、18 项。
+另用两份默认 CLI、临时目录和回环 TCP 转发器，分别验证 AES-256-GCM 和 2022-BLAKE3-AES-256-GCM
+各 3 轮，每轮上、下行各 32 MiB。逐字节检查收发内容，并确认转发端双向流量均大于明文长度。
+
+```sh
+cargo fmt --all -- --check
+CARGO_NET_OFFLINE=true bash ci/check-feature-profiles.sh
+cargo build --offline --locked -p clash-rs
+cargo check --offline --locked -p clash-lib --no-default-features --features shadowsocks
+cargo check --offline --locked -p clash-lib --no-default-features --features hysteria,aws-lc-rs
+cargo check --offline --locked -p clash-lib --no-default-features --features xhttp-h3,aws-lc-rs
+for features in shadowsocks shadowsocks,aws-lc-rs shadowsocks,ring; do
+  cargo test --offline --locked -p clash-lib --lib --no-default-features --features "$features" -- proxy::transport::shadow_tls:: proxy::shadowsocks::outbound::stream:: proxy::converters::shadowsocks:: --test-threads=1
+done
+cargo test --locked -p clash-lib --lib --no-default-features --features trojan,aws-lc-rs -- client_hello_matches_trojan_go_sni
+cargo test --offline --locked -p clash-lib --lib --all-features -- proxy::hysteria2:: proxy::converters::hysteria2:: proxy::utils::proxy_connector::direct_connector::tests:: proxy::transport::xhttp::tests:: proxy::transport::grpc::tests:: proxy::converters::trojan:: proxy::trojan:: proxy::transport::shadow_tls:: proxy::shadowsocks:: proxy::transport::simple_obfs:: proxy::converters::shadowsocks:: --test-threads=1
+cargo clippy --offline --locked -p clash-lib --lib --tests --no-default-features --features shadowsocks,aws-lc-rs -- -D warnings
+cargo clippy --offline --locked -p clash-lib --all-targets --all-features -- -D warnings
+env RUSTFLAGS="--cfg tokio_unstable --cfg docker_test --cfg throughput_test" cargo test --offline --locked -p clash-lib --lib --all-features -- throughput_metrics_tests docker_runner::tests xhttp_tls_readiness_retry --test-threads=1
+env RUSTFLAGS="--cfg tokio_unstable --cfg docker_test --cfg throughput_test" cargo test --offline --locked -p clash-lib --lib --all-features -- e2e_throughput --list
+env RUSTFLAGS="--cfg tokio_unstable --cfg docker_test --cfg throughput_test" cargo test --offline --locked -p clash-lib --lib --all-features -- e2e_network_reset_reauthenticates_hysteria2 --list
+env RUSTFLAGS="--cfg tokio_unstable --cfg docker_test --cfg throughput_test" cargo clippy --offline --locked -p clash-lib --lib --tests --all-features -- -D warnings
+python3 -B ci/test_release.py -v
+python3 -B -m unittest discover -s bench -p test_format_throughput.py -v
+actionlint .github/workflows/{ci,release,windows-network-regression,candidate-validation,proxy-throughput}.yml
+```
+
+本机没有 Docker。上面的列表检查只确认发现 19 个吞吐用例和 1 个重连用例。
+下一步在 Linux 同一 SHA 实测，尤其关注带丢包的三项、ShadowTLS 外部 TLS 站点可用性及重连。
+按功能独立回滚，优先撤销工作流与配套测试；撤销 ShadowTLS 时同时还原依赖与锁文件。

@@ -19,6 +19,21 @@
 | 编号 | 发现日期 | 模块 | 关联证据                             | 状态 |
 | ---- | -------- | ---- | ------------------------------------ | ---- |
 | LESSON-20261025-001 | 2026-10-25 | CI / 发布 | [Release run 40272290504](https://github.com/MFSGA/Chimera_Client/actions/runs/40272290504) | 已修工作流；新发布尚未触发 |
+| LESSON-20261224-001 | 2026-12-24 | Shadowsocks 首包 | [Linux 吞吐 51714635324](https://github.com/MFSGA/Chimera_Client/actions/runs/51714635324) | 本地回归通过，待 Linux 实测 |
+
+### LESSON-20261224-001  大首包不能只看写入返回值
+
+2026-12-24（America/Los_Angeles），Linux 基线 `c5eac21e`，固定参考版本
+clash-rs `39d06a49`、Mihomo `63bd52ec`、meow-rs `3bf59376`。日志显示部分
+Shadowsocks 对端已建立隧道，随后测试超时。macOS、Rust 1.99.1 在内存双工流
+重现了独立的首包缺陷。首次调用附加目的地址后可能超过加密记录上限。
+shadowsocks 1.25 的编码器会截短，客户端包装层却按完整输入长度报告成功。
+
+在旧实现上加入 `large_initial_relay_write_survives_backpressure`，执行
+`cargo test --offline --locked -p clash-lib --lib --all-features -- large_initial_relay_write`
+会触发 `n == buffer.len()` 断言。修复后验证最长域名、64 KiB 数据和后续标记完整抵达。
+以后涉及首写聚合、记录分块或缓冲区调大时，都应在接收端核对完整数据。
+详见[传输性能记录](docs/transport-performance.md)。
 
 ### LESSON-20261025-001：Release 版本提升会修改 vendor Cargo 清单
 
