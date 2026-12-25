@@ -1001,75 +1001,104 @@ async fn spawn_s04bv_observed_h3_server() -> (
 #[tokio::test]
 async fn s04bw_unpooled_h3_stream_drop_closes_quic_driver() {
     for explicitly_disabled_pool in [false, true] {
-        let (addr, closed_rx) = spawn_s04bv_observed_h3_server().await;
-        let endpoint = XhttpEndpointConfig {
-            server: "127.0.0.1".into(),
-            port: addr.port(),
-            security: XhttpSecurity::Tls,
-            server_name: "xhttp.example.com".into(),
-            alpn_protocols: vec!["h3".into()],
-            skip_cert_verify: true,
-            fingerprint: None,
-            verify_name: None,
-            tls_cert: None,
-            tls_key: None,
-            reality: None,
-        };
-        let mut client = Client::new(
-            "127.0.0.1".into(),
-            addr.port(),
-            "/xhttp/".into(),
-            None,
-            HashMap::new(),
-            true,
-            XhttpMode::StreamOne,
-            1_000_000,
-            false,
-            None,
-            None,
-        )
-        .with_upload_endpoint(Some(endpoint))
-        .with_http_version(XhttpHttpVersion::Http3);
-        if explicitly_disabled_pool {
-            client = client.with_reuse_policy(Some(XhttpReusePolicy {
-                // No concurrency policy: max-connections=0 genuinely
-                // disables pooling rather than enabling concurrency pooling.
-                max_concurrency: None,
-                max_connections: Some(XhttpReuseValueRange { min: 0, max: 0 }),
-                c_max_reuse_times: Some(XhttpReuseValueRange { min: 0, max: 0 }),
-                h_max_request_times: Some(XhttpReuseValueRange { min: 0, max: 0 }),
-                h_max_reusable_secs: Some(XhttpReuseValueRange { min: 0, max: 0 }),
-                h_keep_alive_period: 0,
-            }));
-        }
-        let mut stream = timeout(
-            Duration::from_secs(3),
-            client.connect_stream_with_connector(
-                &Session::default(),
-                ipv6_enabled_mock_resolver(),
-                &DirectConnector::new(),
-            ),
-        )
+        check_unpooled_h3_echo(&DirectConnector::new(), explicitly_disabled_pool)
+            .await;
+    }
+}
+
+#[cfg(feature = "xhttp-h3")]
+#[tokio::test]
+async fn observed_loopback_h3_can_handshake_without_a_physical_nic() {
+    use crate::{
+        app::network::NetworkStatus,
+        proxy::utils::{NetworkPathSource, RemoteConnector},
+    };
+    let mut status = NetworkStatus::default();
+    status.set_automatic_supported_for_test(true);
+    let source = NetworkPathSource::default();
+    source
+        .attach(Arc::new(tokio::sync::RwLock::new(status)))
+        .await;
+    let connector = DirectConnector::with_path_source(source);
+    let planned = connector.connection_pool_context(None).await;
+    assert!(planned.eligible_path_ids.is_some());
+    assert!(!planned.permits(planned.network_generation, None));
+    check_unpooled_h3_echo(&connector, false).await;
+}
+
+#[cfg(feature = "xhttp-h3")]
+async fn check_unpooled_h3_echo(
+    connector: &DirectConnector,
+    explicitly_disabled_pool: bool,
+) {
+    let (addr, closed_rx) = spawn_s04bv_observed_h3_server().await;
+    let endpoint = XhttpEndpointConfig {
+        server: "127.0.0.1".into(),
+        port: addr.port(),
+        security: XhttpSecurity::Tls,
+        server_name: "xhttp.example.com".into(),
+        alpn_protocols: vec!["h3".into()],
+        skip_cert_verify: true,
+        fingerprint: None,
+        verify_name: None,
+        tls_cert: None,
+        tls_key: None,
+        reality: None,
+    };
+    let mut client = Client::new(
+        "127.0.0.1".into(),
+        addr.port(),
+        "/xhttp/".into(),
+        None,
+        HashMap::new(),
+        true,
+        XhttpMode::StreamOne,
+        1_000_000,
+        false,
+        None,
+        None,
+    )
+    .with_upload_endpoint(Some(endpoint))
+    .with_http_version(XhttpHttpVersion::Http3);
+    if explicitly_disabled_pool {
+        client = client.with_reuse_policy(Some(XhttpReusePolicy {
+            // No concurrency policy: max-connections=0 genuinely
+            // disables pooling rather than enabling concurrency pooling.
+            max_concurrency: None,
+            max_connections: Some(XhttpReuseValueRange { min: 0, max: 0 }),
+            c_max_reuse_times: Some(XhttpReuseValueRange { min: 0, max: 0 }),
+            h_max_request_times: Some(XhttpReuseValueRange { min: 0, max: 0 }),
+            h_max_reusable_secs: Some(XhttpReuseValueRange { min: 0, max: 0 }),
+            h_keep_alive_period: 0,
+        }));
+    }
+    let mut stream = timeout(
+        Duration::from_secs(3),
+        client.connect_stream_with_connector(
+            &Session::default(),
+            ipv6_enabled_mock_resolver(),
+            connector,
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .unwrap();
+    stream.write_all(b"probe").await.unwrap();
+    stream.flush().await.unwrap();
+    let mut response = [0; 5];
+    timeout(Duration::from_secs(3), stream.read_exact(&mut response))
         .await
         .unwrap()
-        .unwrap()
         .unwrap();
-        stream.write_all(b"probe").await.unwrap();
-        stream.flush().await.unwrap();
-        let mut response = [0; 5];
-        timeout(Duration::from_secs(3), stream.read_exact(&mut response))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(&response, b"probe");
-        assert!(client.h3_reuse_pool.lock().await.is_empty());
-        drop(stream);
-        timeout(Duration::from_secs(3), closed_rx)
-            .await
-            .expect("unpooled QUIC must close on last app stream Drop")
-            .expect("server must see QUIC close");
-        assert_eq!(client.reset_connection_pool().await.unwrap(), 0);
-    }
+    assert_eq!(&response, b"probe");
+    assert!(client.h3_reuse_pool.lock().await.is_empty());
+    drop(stream);
+    timeout(Duration::from_secs(3), closed_rx)
+        .await
+        .expect("unpooled QUIC must close on last app stream Drop")
+        .expect("server must see QUIC close");
+    assert_eq!(client.reset_connection_pool().await.unwrap(), 0);
 }
 
 #[cfg(feature = "xhttp-h3")]
@@ -1589,6 +1618,46 @@ fn s04bu_h3_unreported_socket_does_not_bypass_explicit_path_candidates() {
     // to a verified candidate, even if the generation number matches.
     assert!(!current.permits(Some(12), None));
     assert!(NetworkPoolContext::for_generation(Some(12)).permits(Some(12), None));
+}
+
+#[cfg(feature = "xhttp-h3")]
+#[test]
+fn h3_loopback_requires_direct_route_evidence_in_the_same_generation() {
+    use super::h3_path_is_current;
+    let mut current = NetworkPoolContext {
+        network_generation: Some(12),
+        eligible_path_ids: Some(Default::default()),
+        direct_local_route_pooling_supported: true,
+        ..Default::default()
+    };
+    let local = std::net::Ipv6Addr::LOCALHOST.into();
+    let remote = std::net::Ipv4Addr::new(192, 0, 2, 1).into();
+    let mut connected = current.clone();
+    assert!(!h3_path_is_current(
+        &current, &connected, local, false, true
+    ));
+    connected.generation_only_local_route = true;
+    assert!(h3_path_is_current(&current, &connected, local, false, true));
+    assert!(!connected.can_pool_connected_path());
+    assert!(!h3_path_is_current(
+        &current, &connected, remote, false, true
+    ));
+    assert!(!h3_path_is_current(&current, &connected, local, true, true));
+    assert!(!h3_path_is_current(
+        &current, &connected, local, false, false
+    ));
+    current.network_generation = Some(13);
+    assert!(!h3_path_is_current(
+        &current, &connected, local, false, true
+    ));
+    current.network_generation = Some(12);
+    current.direct_local_route_pooling_supported = false;
+    assert!(!h3_path_is_current(
+        &current, &connected, local, false, true
+    ));
+    assert!(!h3_path_is_current(
+        &connected, &current, local, false, true
+    ));
 }
 
 #[cfg(feature = "xhttp-h3")]

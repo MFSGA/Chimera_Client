@@ -1695,6 +1695,28 @@ impl Drop for PendingH3Socket {
 }
 
 #[cfg(feature = "xhttp-h3")]
+fn h3_path_is_current(
+    current: &NetworkPoolContext,
+    connected: &NetworkPoolContext,
+    peer: std::net::IpAddr,
+    explicit_interface: bool,
+    direct_loopback_supported: bool,
+) -> bool {
+    if connected.generation_only_local_route {
+        // The direct connector deliberately used the OS loopback route.
+        // This only validates a fresh handshake. Pool eligibility is unchanged.
+        return peer.is_loopback()
+            && !explicit_interface
+            && direct_loopback_supported
+            && current.direct_local_route_pooling_supported
+            && connected.direct_local_route_pooling_supported
+            && connected.path_id.is_none()
+            && current.network_generation == connected.network_generation;
+    }
+    current.permits(connected.network_generation, connected.path_id.as_ref())
+}
+
+#[cfg(feature = "xhttp-h3")]
 async fn connect_h3_sender(
     endpoint_config: &XhttpEndpointConfig,
     sess: &Session,
@@ -1807,9 +1829,12 @@ async fn connect_h3_sender(
         let pending = PendingH3Socket::new(endpoint, connection);
         let current_context =
             connector.connection_pool_context(sess.iface.as_ref()).await;
-        if !current_context.permits(
-            connected_context.network_generation,
-            connected_context.path_id.as_ref(),
+        if !h3_path_is_current(
+            &current_context,
+            &connected_context,
+            peer_addr.ip(),
+            sess.iface.is_some(),
+            connector.supports_generation_only_local_route_pooling(),
         ) {
             // The PendingH3Socket Drop closes both handles, even when the
             // connector supplies an unlabelled path but eligible NICs exist.
