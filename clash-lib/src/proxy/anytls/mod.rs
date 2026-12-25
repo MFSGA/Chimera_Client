@@ -1570,6 +1570,7 @@ mod e2e {
     #[tokio::test]
     async fn e2e_throughput_anytls_tls() -> anyhow::Result<()> {
         initialize();
+        let binary = find_clash_rs_binary();
         let socks_port = alloc_port();
         let echo_port = alloc_port();
 
@@ -1587,7 +1588,7 @@ mod e2e {
 socks-port: {socks_port}
 bind-address: 127.0.0.1
 mmdb: "{mmdb}"
-mode: global
+mode: rule
 log-level: error
 proxies:
   - name: proxy
@@ -1606,7 +1607,6 @@ rules:
             server = server,
             port = CONTAINER_PORT,
         );
-        let binary = find_clash_rs_binary();
 
         container
             .run_and_cleanup(async move {

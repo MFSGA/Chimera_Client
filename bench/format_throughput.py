@@ -1,10 +1,5 @@
 #!/usr/bin/env python3
-"""Format proxy test results as Markdown.
-
-This accepts the throughput JSON-lines format used by the reference project,
-but also produces a useful placeholder summary while this repository only runs
-the currently available Docker E2E tests.
-"""
+"""Format proxy throughput JSON lines as Markdown."""
 
 import argparse
 import json
@@ -24,10 +19,13 @@ def split_label(label: str) -> tuple[str, str]:
     return parts[0], parts[1] if len(parts) > 1 else "plain"
 
 
-def fmt_mbps(value: float, stdev: float) -> str:
+def fmt_mbps(value: float, stdev: float, samples: list[float] | None = None) -> str:
+    summary = f"{value:.1f}"
     if stdev > 0:
-        return f"{value:.1f} +/- {stdev:.1f}"
-    return f"{value:.1f}"
+        summary += f" +/- {stdev:.1f}"
+    if samples:
+        summary += " [" + ", ".join(f"{rate:.1f}" for rate in samples) + "]"
+    return summary
 
 
 def render_throughput(results_path: str) -> str:
@@ -54,20 +52,29 @@ def render_throughput(results_path: str) -> str:
             [
                 f"### {display_name}",
                 "",
-                "| Transport | Payload | Runs | Upload Mbps | Download Mbps |",
-                "|-----------|---------|:----:|:-----------:|:-------------:|",
+                "| Transport | Profile | Path | Payload | Runs | Upload Mbps | Download Mbps |",
+                "|-----------|---------|------|---------|:----:|:-----------:|:-------------:|",
             ]
         )
         for row in groups[proto]:
             _, transport = split_label(row.get("label", "?"))
-            payload_mb = row.get("total_bytes", 0) // (1024 * 1024)
-            upload = fmt_mbps(row.get("upload_mbps", 0.0), row.get("upload_stdev_mbps", 0.0))
+            payload_mib = row.get("total_bytes", 0) / (1024 * 1024)
+            payload = f"{payload_mib:g} MiB"
+            profile = row.get("profile", "unknown")
+            destination_kind = row.get("destination_kind", "unknown")
+            upload = fmt_mbps(
+                row.get("upload_mbps", 0.0),
+                row.get("upload_stdev_mbps", 0.0),
+                row.get("upload_samples_mbps"),
+            )
             download = fmt_mbps(
                 row.get("download_mbps", 0.0),
                 row.get("download_stdev_mbps", 0.0),
+                row.get("download_samples_mbps"),
             )
             lines.append(
-                f"| `{transport}` | {payload_mb} MB | {row.get('runs', 1)} | {upload} | {download} |"
+                f"| `{transport}` | `{profile}` | `{destination_kind}` | {payload} | "
+                f"{row.get('runs', 1)} | {upload} | {download} |"
             )
         lines.append("")
 
@@ -75,22 +82,7 @@ def render_throughput(results_path: str) -> str:
 
 
 def render_placeholder() -> str:
-    return "\n".join(
-        [
-            "## Proxy E2E Results",
-            "",
-            "Throughput result collection is not enabled in this repository yet.",
-            "",
-            "This trimmed workflow currently runs the available Docker E2E tests:",
-            "",
-            "- `test_vless_ws`",
-            "- `test_trojan_ws`",
-            "",
-            "Switch this workflow back to the full throughput command after the",
-            "throughput helpers and `e2e_throughput_*` tests are migrated.",
-            "",
-        ]
-    )
+    return "## Proxy Throughput Results\n\nNo throughput result file was found.\n"
 
 
 def append_env(markdown: str, env_json: str | None) -> str:

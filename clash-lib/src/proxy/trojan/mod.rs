@@ -760,7 +760,7 @@ mod e2e {
 socks-port: {socks_port}
 bind-address: 127.0.0.1
 mmdb: "{mmdb}"
-mode: global
+mode: rule
 log-level: error
 proxies:
   - name: proxy
@@ -851,6 +851,7 @@ rules:
     #[tokio::test]
     async fn e2e_throughput_trojan_tcp() -> anyhow::Result<()> {
         initialize();
+        let binary = find_clash_rs_binary();
         let socks_port = alloc_port();
         let echo_port = alloc_port();
 
@@ -860,7 +861,6 @@ rules:
 
         let extra = r#"    tls: true"#;
         let config = base_config(&server, CONTAINER_PORT, socks_port, extra);
-        let binary = find_clash_rs_binary();
 
         container
             .run_and_cleanup(async move {
@@ -882,6 +882,7 @@ rules:
     #[tokio::test]
     async fn e2e_throughput_trojan_tcp_netem() -> anyhow::Result<()> {
         initialize();
+        let binary = find_clash_rs_binary();
         let socks_port = alloc_port();
         let echo_port = alloc_port();
 
@@ -892,7 +893,6 @@ rules:
 
         let extra = r#"    tls: true"#;
         let config = base_config(&server, CONTAINER_PORT, socks_port, extra);
-        let binary = find_clash_rs_binary();
 
         container
             .run_and_cleanup(async move {
@@ -914,6 +914,7 @@ rules:
     #[tokio::test]
     async fn e2e_throughput_trojan_ws() -> anyhow::Result<()> {
         initialize();
+        let binary = find_clash_rs_binary();
         let socks_port = alloc_port();
         let echo_port = alloc_port();
 
@@ -928,7 +929,6 @@ rules:
       headers:
         Host: example.org"#;
         let config = base_config(&server, CONTAINER_PORT, socks_port, extra);
-        let binary = find_clash_rs_binary();
 
         container
             .run_and_cleanup(async move {

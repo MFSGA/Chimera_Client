@@ -1420,7 +1420,7 @@ mod e2e_throughput {
 socks-port: {socks_port}
 bind-address: 127.0.0.1
 mmdb: "{mmdb}"
-mode: global
+mode: rule
 log-level: error
 proxies:
   - name: proxy
@@ -1447,6 +1447,7 @@ rules:
     #[tokio::test]
     async fn e2e_throughput_ss_plain() -> anyhow::Result<()> {
         initialize();
+        let binary = find_clash_rs_binary();
         let container_port = alloc_port();
         let socks_port = alloc_port();
         let echo_port = alloc_port();
@@ -1455,7 +1456,6 @@ rules:
         let server = container.container_ip().unwrap_or(LOCAL_ADDR.to_owned());
         let gateway_ip = container.docker_gateway_ip();
         let config = ss_base_config(&server, container_port, socks_port, "");
-        let binary = find_clash_rs_binary();
 
         container
             .run_and_cleanup(async move {
@@ -1477,6 +1477,7 @@ rules:
     #[tokio::test]
     async fn e2e_throughput_ss_plain_netem() -> anyhow::Result<()> {
         initialize();
+        let binary = find_clash_rs_binary();
         let container_port = alloc_port();
         let socks_port = alloc_port();
         let echo_port = alloc_port();
@@ -1486,7 +1487,6 @@ rules:
         let server = container.container_ip().unwrap_or(LOCAL_ADDR.to_owned());
         let gateway_ip = container.docker_gateway_ip();
         let config = ss_base_config(&server, container_port, socks_port, "");
-        let binary = find_clash_rs_binary();
 
         container
             .run_and_cleanup(async move {
@@ -1508,6 +1508,7 @@ rules:
     #[tokio::test]
     async fn e2e_throughput_ss_obfs_http() -> anyhow::Result<()> {
         initialize();
+        let binary = find_clash_rs_binary();
         let ss_port = alloc_port();
         let obfs_port = alloc_port();
         let socks_port = alloc_port();
@@ -1533,7 +1534,6 @@ rules:
       mode: http
       host: www.bing.com"#;
         let config = ss_base_config(&server, obfs_port, socks_port, plugin_yaml);
-        let binary = find_clash_rs_binary();
 
         let mut chained = MultiDockerTestRunner::default();
         chained.add_with_runner(c1);
@@ -1558,6 +1558,7 @@ rules:
     #[tokio::test]
     async fn e2e_throughput_ss_obfs_tls() -> anyhow::Result<()> {
         initialize();
+        let binary = find_clash_rs_binary();
         let ss_port = alloc_port();
         let obfs_port = alloc_port();
         let socks_port = alloc_port();
@@ -1583,7 +1584,6 @@ rules:
       mode: tls
       host: www.bing.com"#;
         let config = ss_base_config(&server, obfs_port, socks_port, plugin_yaml);
-        let binary = find_clash_rs_binary();
 
         let mut chained = MultiDockerTestRunner::default();
         chained.add_with_runner(c1);
@@ -1608,6 +1608,7 @@ rules:
     #[tokio::test]
     async fn e2e_throughput_ss_v2ray_plugin() -> anyhow::Result<()> {
         initialize();
+        let binary = find_clash_rs_binary();
         let ss_port = alloc_port();
         let socks_port = alloc_port();
         let echo_port = alloc_port();
@@ -1624,7 +1625,6 @@ rules:
       skip-cert-verify: true
       path: /"#;
         let config = ss_base_config(&server, ss_port, socks_port, plugin_yaml);
-        let binary = find_clash_rs_binary();
 
         container
             .run_and_cleanup(async move {
@@ -1646,6 +1646,7 @@ rules:
     #[tokio::test]
     async fn e2e_throughput_ss_shadowtls() -> anyhow::Result<()> {
         initialize();
+        let binary = find_clash_rs_binary();
         let ss_port = alloc_port();
         let stls_port = alloc_port();
         let socks_port = alloc_port();
@@ -1669,7 +1670,6 @@ rules:
       password: password
       version: 3"#;
         let config = ss_base_config(&server, stls_port, socks_port, plugin_yaml);
-        let binary = find_clash_rs_binary();
 
         let mut chained = MultiDockerTestRunner::default();
         chained.add_with_runner(c1);

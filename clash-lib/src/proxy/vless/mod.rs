@@ -1634,6 +1634,7 @@ mod tests {
 #[cfg(all(test, docker_test, throughput_test))]
 mod e2e {
     use crate::{
+        proxy::transport::{TlsClient, Transport},
         proxy::utils::test_utils::{
             consts::*,
             docker_runner::{
@@ -1648,6 +1649,7 @@ mod e2e {
     };
 
     const CONTAINER_PORT: u16 = 8443;
+    const XRAY_CONTAINER_PORT: u16 = 10002;
     const UUID: &str = "b831381d-6324-4d53-ad4f-8cda48b30811";
     const E2E_PAYLOAD_BYTES: usize = 32 * 1024 * 1024;
 
@@ -1691,6 +1693,59 @@ mod e2e {
     "outbounds": [{"protocol": "freedom"}]
 }"#;
 
+    const VLESS_XHTTP_H2_SERVER_CONFIG: &str = r#"{
+  "log": {"loglevel": "warning"},
+  "inbounds": [{
+    "listen": "0.0.0.0",
+    "port": 10002,
+    "protocol": "vless",
+    "settings": {
+      "clients": [{"id": "b831381d-6324-4d53-ad4f-8cda48b30811"}],
+      "decryption": "none"
+    },
+    "streamSettings": {
+      "network": "xhttp",
+      "security": "tls",
+      "tlsSettings": {
+        "alpn": ["h2"],
+        "certificates": [{
+          "certificateFile": "/etc/ssl/v2ray/fullchain.pem",
+          "keyFile": "/etc/ssl/v2ray/privkey.pem"
+        }]
+      },
+      "xhttpSettings": {"mode": "stream-one", "path": "/xhttp/"}
+    }
+  }],
+  "outbounds": [{"protocol": "freedom"}]
+}"#;
+
+    #[cfg(feature = "xhttp-h3")]
+    const VLESS_XHTTP_H3_SERVER_CONFIG: &str = r#"{
+  "log": {"loglevel": "warning"},
+  "inbounds": [{
+    "listen": "0.0.0.0",
+    "port": 10002,
+    "protocol": "vless",
+    "settings": {
+      "clients": [{"id": "b831381d-6324-4d53-ad4f-8cda48b30811"}],
+      "decryption": "none"
+    },
+    "streamSettings": {
+      "network": "xhttp",
+      "security": "tls",
+      "tlsSettings": {
+        "alpn": ["h3"],
+        "certificates": [{
+          "certificateFile": "/etc/ssl/v2ray/fullchain.pem",
+          "keyFile": "/etc/ssl/v2ray/privkey.pem"
+        }]
+      },
+      "xhttpSettings": {"mode": "stream-one", "path": "/xhttp/"}
+    }
+  }],
+  "outbounds": [{"protocol": "freedom"}]
+}"#;
+
     async fn get_ws_runner() -> anyhow::Result<DockerTestRunner> {
         let test_config_dir = config_helper::test_config_base_dir();
         let cert = test_config_dir.join("certs/example.org.pem");
@@ -1712,9 +1767,228 @@ mod e2e {
         result
     }
 
+    async fn build_xhttp_runner(
+        server_config: &str,
+    ) -> anyhow::Result<DockerTestRunner> {
+        let test_config_dir = config_helper::test_config_base_dir();
+        let cert = test_config_dir.join("certs/example.org.pem");
+        let key = test_config_dir.join("certs/example.org-key.pem");
+        let mut tmp = tempfile::NamedTempFile::new_in(&test_config_dir)?;
+        use std::io::Write as _;
+        tmp.write_all(server_config.as_bytes())?;
+        let result = DockerTestRunnerBuilder::new()
+            .image(IMAGE_XRAY)
+            .no_port()
+            .mounts(&[
+                (tmp.path().to_str().unwrap(), "/etc/xray/config.json"),
+                (cert.to_str().unwrap(), "/etc/ssl/v2ray/fullchain.pem"),
+                (key.to_str().unwrap(), "/etc/ssl/v2ray/privkey.pem"),
+            ])
+            .build()
+            .await;
+        drop(tmp);
+        result
+    }
+
+    async fn get_xhttp_h2_runner() -> anyhow::Result<DockerTestRunner> {
+        let runner = build_xhttp_runner(VLESS_XHTTP_H2_SERVER_CONFIG).await?;
+        let readiness_timeout = std::time::Duration::from_secs(20);
+        let readiness_deadline = tokio::time::Instant::now() + readiness_timeout;
+        let readiness = tokio::time::timeout_at(readiness_deadline, async {
+            let server = runner
+                .container_ip()
+                .ok_or_else(|| anyhow::anyhow!("xray container has no IP"))?;
+            DockerTestRunner::wait_host_tcp_ready(
+                &server,
+                XRAY_CONTAINER_PORT,
+                readiness_timeout,
+            )
+            .await?;
+
+            let tls_probe = TlsClient::new(
+                true,
+                "example.org".to_owned(),
+                Some(vec!["h2".to_owned()]),
+                Some("h2".to_owned()),
+            );
+            loop {
+                let now = tokio::time::Instant::now();
+                if now >= readiness_deadline {
+                    return Err(anyhow::anyhow!(
+                        "VLESS XHTTP server did not become TLS/h2 ready in {readiness_timeout:?}"
+                    ));
+                }
+                let attempt_deadline = (now + std::time::Duration::from_secs(3))
+                    .min(readiness_deadline);
+                let result = tokio::time::timeout_at(attempt_deadline, async {
+                    let socket = tokio::net::TcpStream::connect((
+                        server.as_str(),
+                        XRAY_CONTAINER_PORT,
+                    ))
+                    .await?;
+                    tls_probe.proxy_stream(Box::new(socket)).await.map(|_| ())
+                })
+                .await;
+                if matches!(result, Ok(Ok(()))) {
+                    return Ok::<(), anyhow::Error>(());
+                }
+
+                let now = tokio::time::Instant::now();
+                let Some(retry_at) = next_readiness_retry_at(
+                    now,
+                    readiness_deadline,
+                    std::time::Duration::from_millis(250),
+                ) else {
+                    return Err(anyhow::anyhow!(
+                        "VLESS XHTTP server did not become TLS/h2 ready in {readiness_timeout:?}"
+                    ));
+                };
+                tokio::time::sleep_until(retry_at).await;
+            }
+        })
+        .await;
+        let readiness = match readiness {
+            Ok(result) => result,
+            Err(_) => Err(anyhow::anyhow!(
+                "VLESS XHTTP server did not become TLS/h2 ready in {readiness_timeout:?}"
+            )),
+        };
+        if let Err(readiness_error) = readiness {
+            return match runner.cleanup().await {
+                Ok(()) => Err(readiness_error),
+                Err(cleanup_error) => Err(readiness_error.context(format!(
+                    "Xray container cleanup also failed: {cleanup_error:#}"
+                ))),
+            };
+        }
+        Ok(runner)
+    }
+
+    #[cfg(feature = "xhttp-h3")]
+    async fn xhttp_h3_handshake_probe(server: &str) -> anyhow::Result<()> {
+        use quinn::{
+            ClientConfig, Endpoint, VarInt, crypto::rustls::QuicClientConfig,
+        };
+
+        let server_ip = server.parse()?;
+        let server_addr = std::net::SocketAddr::new(server_ip, XRAY_CONTAINER_PORT);
+        let tls_probe = TlsClient::new(
+            true,
+            "example.org".to_owned(),
+            Some(vec!["h3".to_owned()]),
+            Some("h3".to_owned()),
+        );
+        let mut tls_config = tls_probe.rustls_client_config()?;
+        tls_config.alpn_protocols = vec![b"h3".to_vec()];
+        let quic_crypto = QuicClientConfig::try_from(tls_config)?;
+        let mut endpoint = Endpoint::client("0.0.0.0:0".parse()?)?;
+        endpoint.set_default_client_config(ClientConfig::new(std::sync::Arc::new(
+            quic_crypto,
+        )));
+
+        let connection = endpoint.connect(server_addr, "example.org")?.await?;
+        connection.close(VarInt::from_u32(0), b"readiness probe complete");
+        endpoint.close(VarInt::from_u32(0), b"readiness probe complete");
+        Ok(())
+    }
+
+    #[cfg(feature = "xhttp-h3")]
+    async fn wait_xhttp_h3_ready(
+        server: &str,
+        timeout: std::time::Duration,
+    ) -> anyhow::Result<()> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut last_error = "no QUIC handshake attempt completed".to_owned();
+        loop {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                anyhow::bail!(
+                    "VLESS XHTTP server did not become QUIC/H3 ready in {timeout:?}: {last_error}"
+                );
+            }
+            let attempt_deadline =
+                (now + std::time::Duration::from_secs(3)).min(deadline);
+            match tokio::time::timeout_at(
+                attempt_deadline,
+                xhttp_h3_handshake_probe(server),
+            )
+            .await
+            {
+                Ok(Ok(())) => return Ok(()),
+                Ok(Err(err)) => last_error = format!("{err:#}"),
+                Err(_) => last_error = "QUIC handshake attempt timed out".to_owned(),
+            }
+
+            let now = tokio::time::Instant::now();
+            let Some(retry_at) = next_readiness_retry_at(
+                now,
+                deadline,
+                std::time::Duration::from_millis(250),
+            ) else {
+                anyhow::bail!(
+                    "VLESS XHTTP server did not become QUIC/H3 ready in {timeout:?}: {last_error}"
+                );
+            };
+            tokio::time::sleep_until(retry_at).await;
+        }
+    }
+
+    #[cfg(feature = "xhttp-h3")]
+    async fn get_xhttp_h3_runner() -> anyhow::Result<DockerTestRunner> {
+        let runner = build_xhttp_runner(VLESS_XHTTP_H3_SERVER_CONFIG).await?;
+        let readiness_timeout = std::time::Duration::from_secs(20);
+        let readiness = async {
+            let server = runner
+                .container_ip()
+                .ok_or_else(|| anyhow::anyhow!("xray container has no IP"))?;
+            wait_xhttp_h3_ready(&server, readiness_timeout).await
+        }
+        .await;
+        if let Err(readiness_error) = readiness {
+            return match runner.cleanup().await {
+                Ok(()) => Err(readiness_error),
+                Err(cleanup_error) => Err(readiness_error.context(format!(
+                    "Xray container cleanup also failed: {cleanup_error:#}"
+                ))),
+            };
+        }
+        Ok(runner)
+    }
+
+    fn next_readiness_retry_at(
+        now: tokio::time::Instant,
+        deadline: tokio::time::Instant,
+        retry_interval: std::time::Duration,
+    ) -> Option<tokio::time::Instant> {
+        (now < deadline).then(|| (now + retry_interval).min(deadline))
+    }
+
+    #[test]
+    fn xhttp_tls_readiness_retry_stops_at_hard_deadline() {
+        let now = tokio::time::Instant::now();
+        let deadline = now + std::time::Duration::from_secs(1);
+        let retry_interval = std::time::Duration::from_millis(250);
+
+        assert_eq!(
+            next_readiness_retry_at(
+                deadline - std::time::Duration::from_millis(100),
+                deadline,
+                retry_interval,
+            ),
+            Some(deadline),
+            "the final retry sleep must stop at the deadline"
+        );
+        assert_eq!(
+            next_readiness_retry_at(deadline, deadline, retry_interval),
+            None,
+            "an expired deadline must terminate retries instead of spinning"
+        );
+    }
+
     #[tokio::test]
     async fn e2e_throughput_vless_ws() -> anyhow::Result<()> {
         initialize();
+        let binary = find_clash_rs_binary();
         let socks_port = alloc_port();
         let echo_port = alloc_port();
 
@@ -1734,7 +2008,7 @@ mod e2e {
 socks-port: {socks_port}
 bind-address: 127.0.0.1
 mmdb: "{mmdb}"
-mode: global
+mode: rule
 log-level: error
 proxies:
   - name: proxy
@@ -1759,7 +2033,6 @@ rules:
             port = CONTAINER_PORT,
             uuid = UUID,
         );
-        let binary = find_clash_rs_binary();
 
         container
             .run_and_cleanup(async move {
@@ -1781,6 +2054,7 @@ rules:
     #[tokio::test]
     async fn e2e_throughput_vless_tcp() -> anyhow::Result<()> {
         initialize();
+        let binary = find_clash_rs_binary();
         let socks_port = alloc_port();
         let echo_port = alloc_port();
 
@@ -1800,7 +2074,7 @@ rules:
 socks-port: {socks_port}
 bind-address: 127.0.0.1
 mmdb: "{mmdb}"
-mode: global
+mode: rule
 log-level: error
 proxies:
   - name: proxy
@@ -1820,7 +2094,6 @@ rules:
             port = CONTAINER_PORT,
             uuid = UUID,
         );
-        let binary = find_clash_rs_binary();
 
         container
             .run_and_cleanup(async move {
@@ -1828,6 +2101,141 @@ rules:
                     &binary,
                     &config,
                     "vless-tcp",
+                    socks_port,
+                    echo_port,
+                    gateway_ip,
+                    E2E_PAYLOAD_BYTES,
+                )
+                .await
+                .map(|_| ())
+            })
+            .await
+    }
+
+    #[tokio::test]
+    async fn e2e_throughput_vless_xhttp_h2() -> anyhow::Result<()> {
+        initialize();
+        let binary = find_clash_rs_binary();
+        let socks_port = alloc_port();
+        let echo_port = alloc_port();
+
+        let container = get_xhttp_h2_runner().await?;
+        let server = container
+            .container_ip()
+            .ok_or_else(|| anyhow::anyhow!("xray container has no IP"))?;
+        let gateway_ip = container.docker_gateway_ip();
+
+        let mmdb = config_helper::test_config_base_dir()
+            .join("Country.mmdb")
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let config = format!(
+            r#"
+socks-port: {socks_port}
+bind-address: 127.0.0.1
+mmdb: "{mmdb}"
+mode: rule
+log-level: error
+proxies:
+  - name: proxy
+    type: vless
+    server: {server}
+    port: {port}
+    uuid: {uuid}
+    udp: false
+    tls: true
+    servername: example.org
+    skip-cert-verify: true
+    alpn: [h2]
+    network: xhttp
+    xhttp-opts:
+      path: /xhttp/
+      mode: stream-one
+rules:
+  - MATCH,proxy
+"#,
+            socks_port = socks_port,
+            mmdb = mmdb,
+            server = server,
+            port = XRAY_CONTAINER_PORT,
+            uuid = UUID,
+        );
+
+        container
+            .run_and_cleanup(async move {
+                clash_process_e2e_throughput(
+                    &binary,
+                    &config,
+                    "vless-xhttp-h2",
+                    socks_port,
+                    echo_port,
+                    gateway_ip,
+                    E2E_PAYLOAD_BYTES,
+                )
+                .await
+                .map(|_| ())
+            })
+            .await
+    }
+
+    #[cfg(feature = "xhttp-h3")]
+    #[tokio::test]
+    async fn e2e_throughput_vless_xhttp_h3() -> anyhow::Result<()> {
+        initialize();
+        let binary = find_clash_rs_binary();
+        let socks_port = alloc_port();
+        let echo_port = alloc_port();
+
+        let container = get_xhttp_h3_runner().await?;
+        let server = container
+            .container_ip()
+            .ok_or_else(|| anyhow::anyhow!("xray container has no IP"))?;
+        let gateway_ip = container.docker_gateway_ip();
+
+        let mmdb = config_helper::test_config_base_dir()
+            .join("Country.mmdb")
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let config = format!(
+            r#"
+socks-port: {socks_port}
+bind-address: 127.0.0.1
+mmdb: "{mmdb}"
+mode: rule
+log-level: error
+proxies:
+  - name: proxy
+    type: vless
+    server: {server}
+    port: {port}
+    uuid: {uuid}
+    udp: false
+    tls: true
+    servername: example.org
+    skip-cert-verify: true
+    alpn: [h3]
+    network: xhttp
+    xhttp-opts:
+      path: /xhttp/
+      mode: stream-one
+rules:
+  - MATCH,proxy
+"#,
+            socks_port = socks_port,
+            mmdb = mmdb,
+            server = server,
+            port = XRAY_CONTAINER_PORT,
+            uuid = UUID,
+        );
+
+        container
+            .run_and_cleanup(async move {
+                clash_process_e2e_throughput(
+                    &binary,
+                    &config,
+                    "vless-xhttp-h3",
                     socks_port,
                     echo_port,
                     gateway_ip,

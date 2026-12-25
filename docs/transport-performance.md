@@ -28,3 +28,32 @@ cargo fmt --all -- --check
 独立审查补测了 BBR 启动后窗口超过上限的情形。在转发窗口时也应用上限，
 模拟超限的断言从失败转为通过，以上定向测试和 Clippy 复查通过。
 下一步在具备对端的环境比较低带宽、丢包和双向负载下的吞吐及尾延迟。
+
+## 2. 测速路径和 XHTTP 基线
+
+移植 `e60a2219` 和 `69f38f13`。新增 XHTTP H2、H3 就绪探测与吞吐用例，
+复用本地已有的镜像，只有镜像缺失时才拉取。每轮校验双向负载，在通知对端发送前
+开始下载计时。记录三次原始样本、中位数、样本标准差、构建档位和目的地址类别。
+速率按每秒 1,000,000 位计算，负载用 MiB。相同字节数和时长下，单是单位修正
+就会让读数提高约 4.86%。旧 JSON 行仍可读取，历史读数与新数据不宜直接比较。
+
+本机用默认 CLI、空缓存和两个回环监听器复现了配置问题。SOCKS5 请求发往回环
+目标时，global 模式先连接目标，rule 模式配合 MATCH,proxy 先连接上游 SOCKS5。
+因此所有吞吐配置统一使用后者，启动前校验规则和代理名，每个子进程独享临时工作目录。
+不改变生产配置的默认路由。未据此推断每份旧报告都经过直连。
+
+以下命令通过。报告测试 2 项，辅助逻辑测试 7 项，列出含 H2/H3 的 19 个吞吐用例。
+独立审查发现旧用例找不到同档 CLI 时可能遗留容器。将 17 处检查前移后，
+在不含 CLI 的临时构建目录运行测试程序，19 项均在创建容器前按预期报缺少 CLI。
+本机无 Docker，尚需在 Linux 对端实际运行这些用例并建立新基线。
+
+```sh
+cargo build --offline --locked -p clash-rs
+python3 -B -m unittest discover -s bench -p test_format_throughput.py -v
+cargo fmt --all -- --check
+export RUSTFLAGS="--cfg tokio_unstable --cfg docker_test --cfg throughput_test"
+cargo test --offline --locked -p clash-lib --lib --all-features -- throughput_metrics_tests docker_runner::tests xhttp_tls_readiness_retry --test-threads=1
+cargo test --offline --locked -p clash-lib --lib --all-features -- e2e_throughput --list
+cargo clippy --offline --locked -p clash-lib --lib --tests --all-features -- -D warnings
+unset RUSTFLAGS
+```
