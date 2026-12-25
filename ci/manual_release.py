@@ -1,8 +1,7 @@
-"""Manual stable releases. Run the trusted master copy, never a candidate's scripts."""
+"""Bump master on request and publish only the verified version commit."""
 
 import argparse
-import contextlib
-import datetime
+import base64
 import hashlib
 import json
 import os
@@ -11,19 +10,11 @@ import re
 import shutil
 import subprocess
 import tarfile
-import tempfile
 import tomllib
 
 VERSION = r"(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)"
 SHA = r"[a-f0-9]{40}"
 PACKAGES = Path("packages")
-
-# Owner-accepted unsigned history on master. No other reason, candidate tip or
-# later stable baseline can use this exception.
-UNSIGNED_HISTORY = frozenset({
-    "15e9d6515ce53d8da7f7a32b40821b1bb68ade8b",  # v0.30.0 version bump
-    "19e301a3c551264389fb5330ed05c8c9989204e7",  # Actions updates, #161
-})
 
 
 def require(ok, message):
@@ -31,12 +22,12 @@ def require(ok, message):
         raise ValueError(message)
 
 
-def run(*args, data=None, env=None):
-    return subprocess.check_output(args, input=data, text=True, env=env)
+def run(*args, data=None):
+    return subprocess.check_output(args, input=data, text=True)
 
 
-def git(*args, **kw):
-    return run("git", *args, **kw).strip()
+def git(*args):
+    return run("git", *args).strip()
 
 
 def api(endpoint, payload=None, method="POST"):
@@ -110,100 +101,29 @@ def version_files(sha, tag):
     return {"Cargo.toml": manifest, "Cargo.lock": "[[package]]".join(parts)}
 
 
-@contextlib.contextmanager
-def signing():
-    """Never write signing material to the checkout, command line or job outputs."""
-    fingerprint = os.environ["RELEASE_GPG_FINGERPRINT"]
-    email = os.environ["RELEASE_EMAIL"]
-    require(re.fullmatch(r"[A-Fa-f0-9]{40}", fingerprint), "set RELEASE_GPG_FINGERPRINT")
-    require(re.fullmatch(r"[^<>\s]+@[^<>\s]+", email), "set RELEASE_EMAIL")
-    with tempfile.TemporaryDirectory() as tmp:
-        env = dict(os.environ, GNUPGHOME=tmp, TZ="UTC", GIT_AUTHOR_NAME="Chimera Release",
-                   GIT_COMMITTER_NAME="Chimera Release", GIT_AUTHOR_EMAIL=email,
-                   GIT_COMMITTER_EMAIL=email, GIT_INDEX_FILE=f"{tmp}/index")
-        key = env.pop("RELEASE_GPG_KEY")
-        password = env.pop("RELEASE_GPG_PASSPHRASE")
-        require(key, "missing release signing key")
-        wrapper = Path(tmp, "gpg-loopback")
-        wrapper.write_text('#!/bin/sh\nexec gpg --batch --pinentry-mode loopback '
-                           '--passphrase-file "$GNUPGHOME/password" "$@"\n')
-        wrapper.chmod(0o700)
-        Path(tmp, "password").write_text(password + "\n")
-        try:
-            run("gpg", "--batch", "--import", data=key, env=env)
-            yield ["-c", f"gpg.program={wrapper}", "-c", f"user.signingkey={fingerprint}",
-                   "-c", "gpg.format=openpgp"], env
-        finally:
-            subprocess.run(["gpgconf", "--kill", "gpg-agent"], env=env, check=False)
-
-
 def create_candidate(source, tag):
-    """Sign a detached commit. Upload objects without creating any branch or tag."""
+    """Append just the version bump, atomically rejecting a concurrent master change."""
     files = version_files(source, tag)
-    message = f"chore(release): prepare for {tag}\n"
-    with signing() as (config, env):
-        git("read-tree", source, env=env)
-        for name, contents in files.items():
-            blob = git("hash-object", "-w", "--stdin", data=contents, env=env)
-            git("update-index", "--cacheinfo", f"100644,{blob},{name}", env=env)
-        tree = git("write-tree", env=env)
-        sha = git(*config, "commit-tree", "-S", tree, "-p", source, data=message, env=env)
-        git(*config, "verify-commit", sha, env=env)
-        git(*config, "log", "-1", "--show-signature", sha, env=env)
-        require(git(*config, "show", "-s", "--format=%G?", sha, env=env) in ("U", "G"),
-                "invalid local signature")
-    raw = run("git", "cat-file", "commit", sha)
-    signature = raw.split("\ngpgsig ", 1)[1].split("\n\n", 1)[0].replace("\n ", "\n")
-    date = datetime.datetime.fromtimestamp(int(git("show", "-s", "--format=%ct", sha)),
-                                           datetime.timezone.utc)
-    identity = dict(name="Chimera Release", email=os.environ["RELEASE_EMAIL"],
-                    date=date.strftime("%Y-%m-%dT%H:%M:%SZ"))
-    remote = api("git/trees", {
-        "base_tree": git("rev-parse", source + "^{tree}"),
-        "tree": [dict(path=n, mode="100644", type="blob", content=c) for n, c in files.items()],
-    })
-    require(remote["sha"] == tree, "GitHub tree mismatch")
-    remote = api("git/commits", dict(tree=tree, parents=[source], message=message,
-                                    signature=signature, author=identity, committer=identity))
-    require(remote["sha"] == sha and remote["verification"]["verified"] is True,
-            "GitHub did not verify the exact signed candidate")
+    request = {
+        "query": """mutation($input: CreateCommitOnBranchInput!) {
+            createCommitOnBranch(input: $input) { commit { oid } }
+        }""",
+        "variables": {"input": {
+            "branch": {"repositoryNameWithOwner": os.environ["GITHUB_REPOSITORY"],
+                       "branchName": "master"},
+            "expectedHeadOid": source,
+            "message": {"headline": f"chore(release): bump version to {tag}"},
+            "fileChanges": {"additions": [
+                {"path": name, "contents": base64.b64encode(data.encode()).decode()}
+                for name, data in files.items()
+            ]},
+        }},
+    }
+    reply = json.loads(run("gh", "api", "graphql", "--input", "-", data=json.dumps(request)))
+    require(not reply.get("errors"), "failed to commit the version bump on master")
+    sha = reply["data"]["createCommitOnBranch"]["commit"]["oid"]
+    require(re.fullmatch(SHA, sha) and sha != source, "unexpected version commit")
     return sha
-
-
-def verified_range(previous, sha):
-    commits = git("rev-list", "--reverse", f"{previous}..{sha}").splitlines()
-    require(commits and sha in commits, "no new commits since last stable release")
-    accepted = []
-    for commit in commits:
-        record = api("git/commits/" + commit)
-        require(record["sha"] == commit, f"GitHub returned a different commit for {commit}")
-        verification = record["verification"]
-        if (previous == "v0.29.2" and commit != sha and commit in UNSIGNED_HISTORY
-                and verification.get("verified") is False
-                and verification.get("reason") == "unsigned"):
-            accepted.append(commit)
-            print(f"::notice::Accepted historical unsigned commit {commit}")
-            continue
-        require(verification["verified"] is True,
-                f"GitHub signature missing or unverified for {commit}")
-    print(f"Verified {len(commits) - len(accepted)} commits since {previous}, "
-          f"{len(accepted)} unsigned historical exceptions")
-
-
-def signed_object(obj_id, tag, sha):
-    """Validate a locally signed annotated tag before creating any public ref."""
-    require(re.fullmatch(SHA, obj_id), "expected full tag object SHA")
-    obj = api("git/tags/" + obj_id)
-    require(obj["sha"] == obj_id and obj["tag"] == tag and obj["object"]["type"] == "commit"
-            and obj["object"]["sha"] == sha and obj["verification"]["verified"] is True,
-            f"unverified or conflicting tag {tag}")
-    return obj_id
-
-
-def tag_object(tag, sha):
-    ref = api(f"git/ref/tags/{tag}")["object"]
-    require(ref["type"] == "tag", "expected an annotated tag")
-    return signed_object(ref["sha"], tag, sha)
 
 
 def releases():
@@ -227,53 +147,20 @@ def baseline(tag):
 
 
 def prepare():
-    mode, source = os.environ["RELEASE_MODE"], os.environ["RELEASE_SOURCE"]
-    tags = git("tag", "--list", "v*").splitlines()
-    if mode == "local":
-        obj_id, source = source, os.environ["GITHUB_SHA"]
-    if not source and mode != "existing":
-        source = os.environ["GITHUB_SHA"]
-    require(re.fullmatch(SHA, source) or re.fullmatch("v" + VERSION, source, re.ASCII),
-            "supply an exact signed tag or a full SHA")
-    ref = "refs/tags/" + source if source.startswith("v") else source
-    sha = git("rev-parse", "--verify", ref + "^{commit}")
-    require(sha == source or source.startswith("v"), "unexpected source SHA")
-    current = workspace(sha)["package"]["version"]
-    semver(current)
-    obj = ""
-    if mode == "local":
-        tag = "v" + current
-        obj = signed_object(obj_id, tag, sha)
-        if tag in tags:
-            require(tag_object(tag, sha) == obj, "signed tag object changed")
-    elif mode == "existing":
-        tag = "v" + current
-        require(tag in tags and source in (sha, tag), "signed tag and Cargo version must match")
-        obj = tag_object(tag, sha)
-    else:
-        require(os.environ["GITHUB_RUN_ATTEMPT"] == "1",
-                "do not recalculate a version on rerun; start a new dispatch")
-        if source.startswith("v"):
-            require(source == "v" + current, "base version mismatch")
-            tag_object(source, sha)
-        else:
-            git("merge-base", "--is-ancestor", sha, os.environ["GITHUB_SHA"])
-        tag = bump(mode, current, tags)
+    mode, source = os.environ["RELEASE_MODE"], os.environ["GITHUB_SHA"]
+    require(mode in ("patch", "minor", "major"), "select patch, minor or major")
+    require(re.fullmatch(SHA, source) and git("rev-parse", "HEAD") == source,
+            "expected the dispatched master commit")
+    current = workspace(source)["package"]["version"]
+    tag = bump(mode, current, git("tag", "--list", "v*").splitlines())
     previous, draft = baseline(tag)
-    require(not draft or mode == "existing", "resume the existing signed tag instead")
-    if mode in ("local", "existing") or sha != git("rev-parse", f"{previous}^{{commit}}"):
-        verified_range(previous, sha)
-    else:
-        base = api("git/commits/" + sha)
-        require(base["sha"] == sha and base["verification"]["verified"] is True, "unverified base")
-    if mode not in ("existing", "local"):
-        sha = create_candidate(sha, tag)
+    require(not draft, "release draft already exists; retry the original failed jobs")
     targets = json.loads(Path("ci/compile-targets.json").read_text())
     require(len({t["target"] for t in targets}) == len(targets) == 12, "invalid target set")
-    output(tag=tag, sha=sha, tag_object=obj, previous=previous,
-           matrix=json.dumps(targets, separators=(",", ":")))
-    summary(f"## {tag}\n\nCandidate [`{sha}`](https://github.com/"
-            f"{os.environ['GITHUB_REPOSITORY']}/commit/{sha}) from {source}.\n")
+    sha = create_candidate(source, tag)
+    output(tag=tag, sha=sha, previous=previous, matrix=json.dumps(targets, separators=(",", ":")))
+    summary(f"## {tag}\n\nVersion commit [`{sha}`](https://github.com/"
+            f"{os.environ['GITHUB_REPOSITORY']}/commit/{sha}) on master.\n")
 
 
 def digest(path):
@@ -331,40 +218,22 @@ def verify(tag, sha):
     shutil.copyfile("source/LICENSE", PACKAGES / "LICENSE")
     _, checksum = inventory()
     output(digest=checksum)
-    summary(f"## {tag} · 12 platforms verified\n\nReview the final commit and checks. "
-            f"To approve, enter the following deployment comment for environment "
-            f"`release` after independent review:\n\n`{tag} {sha} {checksum}`")
+    summary(f"## {tag} · 12 platforms verified\n\nCommit `{sha}`, inventory `{checksum}`.")
 
 
-def approved(reviews, tag, sha, checksum):
-    return any(r["state"].lower() == "approved" and r["user"]["type"] == "User"
-               and any(e["name"] == "release" for e in r["environments"])
-               and (r.get("comment") or "").strip() == f"{tag} {sha} {checksum}" for r in reviews)
+def check_ref(record, name, sha):
+    require(record["ref"] == "refs/" + name and record["object"]["type"] == "commit"
+            and record["object"]["sha"] == sha, f"missing or changed {name}")
 
 
-def ensure_tag(tag, sha, expected):
-    ref = f"refs/tags/{tag}"
-    local = os.environ.get("RELEASE_MODE") == "local"
-    if local:
-        require(sha == os.environ["GITHUB_SHA"], "local tag must target the workflow revision")
-        signed_object(expected, tag, sha)
-    if git("ls-remote", "--refs", "origin", ref):
-        actual = tag_object(tag, sha)
-        require(not expected or expected == actual, "signed tag object changed")
-        return actual
-    if local:
-        api("git/refs", dict(ref=ref, sha=expected))
-        require(tag_object(tag, sha) == expected, "remote tag object mismatch")
-        return expected
-    require(not expected, "existing tag disappeared")
-    with signing() as (config, env):
-        git(*config, "tag", "-s", tag, "-m", f"Chimera Client {tag}", sha, env=env)
-        git(*config, "verify-tag", tag, env=env)
-    require(git("rev-parse", ref + "^{commit}") == sha, "wrong tag target")
-    git("push", "--no-follow-tags", "--recurse-submodules=no", "origin", f"{ref}:{ref}")
-    obj = git("rev-parse", ref)
-    require(tag_object(tag, sha) == obj, "remote signature mismatch")
-    return obj
+def ensure_tag(tag, sha):
+    """Create a lightweight tag, or reuse the identical one on a failed-job retry."""
+    name = "tags/" + tag
+    refs = api("git/matching-refs/" + name)
+    record = next((r for r in refs if r["ref"] == "refs/" + name), None)
+    if not record:
+        record = api("git/refs", dict(ref="refs/" + name, sha=sha))
+    check_ref(record, name, sha)
 
 
 def missing_assets(release, files):
@@ -388,17 +257,12 @@ def publish(tag, sha):
     require(previous == os.environ["PREVIOUS_TAG"], "stable release changed during build")
     files, checksum = inventory()
     require(checksum == os.environ["PACKAGE_DIGEST"], "package inventory changed")
-    reviews = api(f"actions/runs/{os.environ['GITHUB_RUN_ID']}/approvals")
-    require(approved(reviews, tag, sha, checksum),
-            f"expected release environment approval: {tag} {sha} {checksum}")
-    # The workflow ref is master. The signed release commit may not be on any branch.
-    git("fetch", "--no-tags", "origin", sha)
+    check_ref(api("git/ref/heads/master"), "heads/master", sha)
     require(workspace(sha)["package"]["version"] == tag[1:], "Cargo version mismatch")
-    verified_range(previous, sha)
     marker = f"<!-- chimera-release {sha} {checksum} -->"
     if draft:
         check_draft(draft, tag, marker, files)
-    obj = ensure_tag(tag, sha, os.environ["TAG_OBJECT"])
+    ensure_tag(tag, sha)
     if not draft:
         changes = git("log", "--no-merges", "--format=- %s (%h)", f"{previous}..{sha}")
         draft = api("releases", dict(tag_name=tag, target_commitish=sha, draft=True,
@@ -409,10 +273,11 @@ def publish(tag, sha):
     if pending:
         run("gh", "release", "upload", tag, *(str(PACKAGES / n) for n in pending),
             "--repo", os.environ["GITHUB_REPOSITORY"])
-    require(tag_object(tag, sha) == obj, "tag changed before publication")
     latest, current = baseline(tag)
     require(latest == previous and current and current["id"] == draft["id"]
             and not check_draft(current, tag, marker, files), "draft changed or incomplete")
+    check_ref(api("git/ref/heads/master"), "heads/master", sha)
+    check_ref(api("git/ref/tags/" + tag), "tags/" + tag, sha)
     # Re-read the specific draft immediately before changing its visibility.
     require(not check_draft(api(endpoint), tag, marker, files), "draft incomplete")
     result = api(endpoint, {"draft": False}, method="PATCH")

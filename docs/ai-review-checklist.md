@@ -39,7 +39,7 @@
 - [ ] 没有为让 PR 绿而修改安全门禁、工作流权限、Secret 或签名配置；这类变更按 L3 取得独立审批。
 - [ ] 逐个检查本次 PR 待合入的提交 SHA，在 GitHub 显示 **Verified** 或 API `verification.verified=true`；Commit Email Check 不是签名验证。
 - [ ] 对每个 `Unverified`/`unsigned`/无法验证的 SHA，**停止默认合并**，记录 GitHub 验证原因；取得仓库所有者本人对具体 SHA 的 `Unverified commit exception` 审核批准，或重签名并重跑最终 SHA 必要检查。禁止由编码 Agent 代批准。
-- [ ] 在 squash/rebase/合并后核查新 SHA，避免继承旧提交的签名状态；生成未 Verified 最终提交时，先阻断后续发布并交所有者审核。
+- [ ] 在 squash/rebase/合并后核查新 SHA，避免继承旧提交的签名状态；未 Verified 的合并提交交所有者审核。自动升版和已合入历史按[正式发布规则](../.github/WORKFLOWS.md#手动发布正式版)处理。
 - [ ] L2 独立 Reviewer **或**仓库所有者对具体最终 SHA 的明确豁免，L3 独立 Reviewer、维护者批准、分支规则与真实 required checks 均按实际状态记录；无证据时不写“已批准”。
 
 ## 5. 审查输出

@@ -1,19 +1,15 @@
 name: Release
-run-name: Release ${{ inputs.version_type }} · ${{ inputs.source || github.sha }}
+run-name: Release ${{ inputs.version_type }}
 
 on:
   workflow_dispatch:
     inputs:
       version_type:
-        description: "Use an existing tag, a locally signed tag object, or bump the workspace version"
+        description: "Version bump"
         required: true
-        default: existing
+        default: patch
         type: choice
-        options: [existing, local, patch, minor, major]
-      source:
-        description: "local: signed tag object SHA for current master. existing: tag or commit SHA. Bump: blank for master."
-        type: string
-        required: false
+        options: [patch, minor, major]
 
 permissions:
   contents: read
@@ -25,35 +21,32 @@ concurrency:
 jobs:
   prepare:
     runs-on: ubuntu-latest
-    environment: release-signing
     permissions:
       contents: write
     outputs:
       sha: ${{ steps.prepare.outputs.sha }}
       tag: ${{ steps.prepare.outputs.tag }}
       previous: ${{ steps.prepare.outputs.previous }}
-      tag_object: ${{ steps.prepare.outputs.tag_object }}
       matrix: ${{ steps.prepare.outputs.matrix }}
     steps:
-      - name: Require the master workflow
-        if: github.ref != 'refs/heads/master'
-        run: exit 1
+      - name: Require the repository owner on master
+        if: >-
+          github.ref != 'refs/heads/master' || github.actor != github.repository_owner ||
+          github.triggering_actor != github.repository_owner
+        run: |
+          echo "::error::Only the repository owner can release from master."
+          exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
           persist-credentials: false
       - name: Test release safeguards
         run: python3 ci/test_release.py -v
-      - name: Pin release source and verify signatures
+      - name: Bump version on master
         id: prepare
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_MODE: ${{ inputs.version_type }}
-          RELEASE_SOURCE: ${{ inputs.source }}
-          RELEASE_GPG_KEY: ${{ inputs.version_type != 'existing' && inputs.version_type != 'local' && secrets.RELEASE_GPG_KEY || '' }}
-          RELEASE_GPG_PASSPHRASE: ${{ inputs.version_type != 'existing' && inputs.version_type != 'local' && secrets.RELEASE_GPG_PASSPHRASE || '' }}
-          RELEASE_GPG_FINGERPRINT: ${{ vars.RELEASE_GPG_FINGERPRINT }}
-          RELEASE_EMAIL: ${{ vars.RELEASE_EMAIL }}
         run: python3 ci/manual_release.py prepare
 
   build:
@@ -143,32 +136,29 @@ jobs:
           retention-days: 7
 
   publish:
-    name: Approve ${{ needs.prepare.outputs.tag }} at ${{ needs.prepare.outputs.sha }}
+    name: Publish ${{ needs.prepare.outputs.tag }}
     needs: [prepare, verify]
+    if: >-
+      success() && github.ref == 'refs/heads/master' &&
+      github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
     runs-on: ubuntu-latest
-    environment: release
     permissions:
-      actions: read
       contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ needs.prepare.outputs.sha }}
           fetch-depth: 0
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: verified-${{ needs.prepare.outputs.sha }}
           path: packages
-      - name: Verify approval, sign missing tag and publish the checked assets
+      - name: Tag the tested commit and publish verified assets
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
           RELEASE_SHA: ${{ needs.prepare.outputs.sha }}
           PREVIOUS_TAG: ${{ needs.prepare.outputs.previous }}
-          TAG_OBJECT: ${{ needs.prepare.outputs.tag_object }}
-          RELEASE_MODE: ${{ inputs.version_type }}
           PACKAGE_DIGEST: ${{ needs.verify.outputs.digest }}
-          RELEASE_GPG_KEY: ${{ !needs.prepare.outputs.tag_object && secrets.RELEASE_GPG_KEY || '' }}
-          RELEASE_GPG_PASSPHRASE: ${{ !needs.prepare.outputs.tag_object && secrets.RELEASE_GPG_PASSPHRASE || '' }}
-          RELEASE_GPG_FINGERPRINT: ${{ vars.RELEASE_GPG_FINGERPRINT }}
-          RELEASE_EMAIL: ${{ vars.RELEASE_EMAIL }}
         run: python3 ci/manual_release.py publish

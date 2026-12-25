@@ -311,7 +311,8 @@ cargo watch -x 'run -p clash-rs -- -c config.yaml'
 - **独立审查要求**：L2 默认需要、L3 必须由未参与编码并使用独立上下文的 Reviewer 按最终 SHA 检查实际 diff 和证据，至少核对验收标准、调用链与 `ref/` 基线/本地差异、受影响接口及 feature/cfg、失败与恢复路径、平台/网络/主机副作用、授权与敏感数据边界、测试覆盖和缺口、回滚方案。编码者自审或 CI 绿灯不能替代独立审查。
 - **L2 所有者豁免**：沿用 Chimera Client 的本地例外（参考项目未规定此豁免）：仓库所有者可对具体 PR 的最终 SHA 书面豁免独立审查，或接受非必需的互操作/非 required 检查缺口；须说明理由、剩余风险和回滚方案，且不免除维护者批准，也不绕过 required checks 或分支保护。该例外不适用于 L3。
 - **审查记录与最终 SHA**：通过 PR 审查时，将 Reviewer 结论、维护者批准和适用的豁免记录在 PR；按默认本地 `master` 流程且没有 PR 时，在任务最终交付中列出 Reviewer 结论与维护者批准。需要 L2 所有者豁免时必须走 PR。L3 不得豁免独立审查或维护者批准，AI 不得代替所有者或维护者授权。最终 SHA 改变后，重新运行适用检查并重新审查、批准。
-- **Verified 提交门禁**：在合入、发布前检查本次引入的每个 commit 的 GitHub `verification.verified`。必须优先使用 **Verified** 的签名提交；Commit Email Check 成功不等于 Verified。任何 `unverified`/`unsigned`/无法确认的 SHA 都必须先交由仓库所有者审核，并由其在 PR 对具体 SHA 留下明确签名例外批准；否则不得自动合并或发布。新 SHA 重新验证，合并后的最终提交也要检查；已有 GitHub 签名保护规则不可用文档豁免绕过。**AI 不得代替所有者批准例外。**
+- **Verified 提交门禁**：在合入前检查本次引入的每个 commit 的 GitHub `verification.verified`。必须优先使用 **Verified** 的签名提交；Commit Email Check 成功不等于 Verified。任何 `unverified`/`unsigned`/无法确认的 SHA 都必须先交由仓库所有者审核，并由其在 PR 对具体 SHA 留下明确签名例外批准；否则不得自动合并。新 SHA 重新验证，合并后的最终提交也要检查；已有 GitHub 签名保护规则不可用文档豁免绕过。**AI 不得代替所有者批准例外。**
+- **正式发布**使用 [Release](.github/WORKFLOWS.md#手动发布正式版)。所有者在 `master` 手动选择版本增量，或明确委托代理触发一次，即授权该次自动升版、验证、打标签和发布。仅工作流生成的版本提交与轻量标签免去本地签名、逐 SHA 人工审批和再次审查。已合入的历史不再逐条验签。工作流变更仍按 L3 审查批准，实际分支保护与必需检查照常生效。
 - **真实工作流边界**：`.github/workflows/ci.yml` 具有 Dashboard、跨平台 Rust quality、compile 和 `latest` 预发布路径；Windows 网络、吞吐、coverage 与 Dependabot auto-merge 有各自条件。普通 Codex 任务不继承 Dependabot/发行凭据，未配置的 AI 自动审查/Ruleset 不能宣称存在。
 - **复盘**：仅把已查明根因、有可复现证据的事故加入 `LESSONS.md`；不在复盘、日志、PR 或上传文件中暴露完整代理订阅、用户配置和 Secrets。
 

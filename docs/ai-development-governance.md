@@ -88,10 +88,12 @@
 
 ## 7. GitHub Verified 提交与所有者人工审核
 
+以下规则适用于新代码的合入。正式版使用[手动 Release 工作流](../.github/WORKFLOWS.md#手动发布正式版)。工作流本身按 L3 独立审查并经维护者批准。所有者选择版本增量运行，或明确委托代理代为运行一次，授权范围仅含基于该次 master 的版本提交、验证、轻量标签与正式发布。这些自动步骤无需另行逐 SHA 审批、本机密钥或历史签名复核。失败时应在原运行重试，禁止跳过验证。
+
 1. **默认要求每个待合入提交为 GitHub `Verified`**。检查本次 PR 引入的全部 commit，以及 squash/rebase 后的新 SHA；以 GitHub commit API 的 `verification.verified == true` / Commit 页面 **Verified** 徽标为准。提交邮箱匹配、Commit Email Check 通过、作者字段为 `MFSGA` 均**不能**代替密码学签名校验。本地 `git log --show-signature` 可辅助诊断，但本机信任链与 GitHub 徽标可能不同。
-2. 签名未验证（包括 `unsigned`、`unverified`、签名失败和 GitHub 暂不可查询）的提交**默认阻断合并和发布**；编码 Agent 应列出完整 SHA、GitHub 验证结果/原因和受影响 PR，先优先建议使用已配置的 GPG/SSH/S/MIME 签名修复，并确保修复后新 SHA 重跑必要检查。
+2. 签名未验证（包括 `unsigned`、`unverified`、签名失败和 GitHub 暂不可查询）的提交**默认阻断合并**；编码 Agent 应列出完整 SHA、GitHub 验证结果/原因和受影响 PR，先优先建议使用已配置的 GPG/SSH/S/MIME 签名修复，并确保修复后新 SHA 重跑必要检查。
 3. 若确需保留未 Verified 的提交，必须先交由**仓库所有者本人**审核。由其使用可核实的 GitHub 身份在对应 PR 留下 `Unverified commit exception: <SHA 列表>`、原因、审查范围、接受的风险和明确的 `approve` 决定；审查对象改动或 SHA 改变时批准失效。**AI 不得自行批准、代发所有者批准或以自评取代审核。**在无法确认所有者决定时一律保留待审核状态。此例外不能覆盖 GitHub 自身强制签名 Ruleset。
-4. 合并前对 PR 所有待进入目标分支的 SHA 重新核查签名；GitHub Squash and merge 生成的合并后最终 SHA 要再检查。若最终提交意外未 Verified，立刻标记阻断后续发布，交由所有者审查或重新签名处理，不得将其默认为通过。
+4. 合并前对 PR 所有待进入目标分支的 SHA 重新核查签名；GitHub Squash and merge 生成的合并后最终 SHA 要再检查。若合并提交意外未 Verified，交由所有者审查并记录原因，不得将其标记为签名有效。
 5. 本节是**仓库行为规范**；仅修改文字不会自动创建 GitHub Required Check / Ruleset 或自动执行签名审核。自动化执行需要另立 L3 任务并验证权限、异常审批与真实 GitHub 状态。
 
 ## 8. 同一问题多次修复：验证后再压缩提交
