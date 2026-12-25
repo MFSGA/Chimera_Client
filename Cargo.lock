@@ -601,7 +601,7 @@ dependencies = [
  "hickory-proto",
  "hickory-server",
  "mockall",
- "rustls 0.23.46 (registry+https://github.com/rust-lang/crates.io-index)",
+ "rustls 0.23.47",
  "rustls-pemfile",
  "serde",
  "thiserror",
@@ -741,8 +741,8 @@ dependencies = [
  "regex",
  "rtnetlink",
  "rust-embed",
- "rustls 0.23.46 (registry+https://github.com/rust-lang/crates.io-index)",
- "rustls 0.23.46 (git+https://github.com/oxi-proxy/rustls.git?rev=194ced9447541db91eccf7d87eb50825f1648196)",
+ "rustls 0.23.46",
+ "rustls 0.23.47",
  "rustls-pemfile",
  "serde",
  "serde_json",
@@ -1756,7 +1756,7 @@ dependencies = [
  "pin-project-lite",
  "quinn",
  "rand 0.10.3",
- "rustls 0.23.46 (registry+https://github.com/rust-lang/crates.io-index)",
+ "rustls 0.23.47",
  "thiserror",
  "tinyvec",
  "tokio",
@@ -1810,7 +1810,7 @@ dependencies = [
  "quinn",
  "rand 0.10.3",
  "resolv-conf",
- "rustls 0.23.46 (registry+https://github.com/rust-lang/crates.io-index)",
+ "rustls 0.23.47",
  "serde",
  "smallvec",
  "system-configuration",
@@ -1840,7 +1840,7 @@ dependencies = [
  "http",
  "ipnet",
  "prefix-trie",
- "rustls 0.23.46 (registry+https://github.com/rust-lang/crates.io-index)",
+ "rustls 0.23.47",
  "serde",
  "thiserror",
  "time",
@@ -3245,7 +3245,7 @@ dependencies = [
  "quinn-proto",
  "quinn-udp",
  "rustc-hash",
- "rustls 0.23.46 (registry+https://github.com/rust-lang/crates.io-index)",
+ "rustls 0.23.47",
  "socket2",
  "thiserror",
  "tokio",
@@ -3267,7 +3267,7 @@ dependencies = [
  "rand_pcg",
  "ring",
  "rustc-hash",
- "rustls 0.23.46 (registry+https://github.com/rust-lang/crates.io-index)",
+ "rustls 0.23.47",
  "rustls-pki-types",
  "slab",
  "thiserror",
@@ -3584,22 +3584,6 @@ dependencies = [
 [[package]]
 name = "rustls"
 version = "0.23.46"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf"
-dependencies = [
- "aws-lc-rs",
- "log",
- "once_cell",
- "ring",
- "rustls-pki-types",
- "rustls-webpki",
- "subtle",
- "zeroize",
-]
-
-[[package]]
-name = "rustls"
-version = "0.23.46"
 source = "git+https://github.com/oxi-proxy/rustls.git?rev=194ced9447541db91eccf7d87eb50825f1648196#194ced9447541db91eccf7d87eb50825f1648196"
 dependencies = [
  "aws-lc-rs",
@@ -3610,6 +3594,22 @@ dependencies = [
  "rustls-webpki",
  "subtle",
  "x25519-dalek 2.0.1",
+ "zeroize",
+]
+
+[[package]]
+name = "rustls"
+version = "0.23.47"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4ac0e747c10d93d873fd4c50b26ef47ad92d1bfb48f6922003bb514070f6e88c"
+dependencies = [
+ "aws-lc-rs",
+ "log",
+ "once_cell",
+ "ring",
+ "rustls-pki-types",
+ "rustls-webpki",
+ "subtle",
  "zeroize",
 ]
 
@@ -4185,7 +4185,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
@@ -4309,7 +4309,7 @@ version = "0.26.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c9cc2678c2cdd569ef8215e2afd7954ada2ae20b4fdd2c5fe6139a3b02d105db"
 dependencies = [
- "rustls 0.23.46 (registry+https://github.com/rust-lang/crates.io-index)",
+ "rustls 0.23.47",
  "tokio",
 ]
 

@@ -74,7 +74,9 @@ tracing-subscriber = { version = "0.3", features = [
 ] }
 time = { version = "=0.3", features = ["macros", "local-offset"] }
 
-rustls = { version = "0.23", default-features = false }
+# Nix vendors packages by name and version. Keep the registry version
+# distinct from the ShadowTLS fork (0.23.46).
+rustls = { version = "0.23.47", default-features = false }
 rustls-pemfile = "2"
 # ShadowTLS v3 needs a ClientHello session ID callback. Keep the fork local
 # to this plugin so other TLS consumers still use the crates.io implementation.
