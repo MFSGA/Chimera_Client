@@ -155,3 +155,32 @@ actionlint .github/workflows/{ci,release,windows-network-regression,candidate-va
 本机没有 Docker。上面的列表检查只确认发现 19 个吞吐用例和 1 个重连用例。
 下一步在 Linux 同一 SHA 实测，尤其关注带丢包的三项、ShadowTLS 外部 TLS 站点可用性及重连。
 按功能独立回滚，优先撤销工作流与配套测试；撤销 ShadowTLS 时同时还原依赖与锁文件。
+
+### 复核后的补充验证
+
+`21c349c6` 中 crates.io 与 ShadowTLS 的 rustls 都是 0.23.46。Nix 按包名加版本
+生成 vendor 路径，513 个外部依赖只得到 512 个目录名。将 crates.io 的最低版本和
+锁文件调整到 0.23.47，保留插件的固定 Git 提交。试用 0.23.48 和 0.23.49 时分别遇到
+ring provider 和默认 builder 的弃用检查，暂不扩大 TLS API 迁移范围。以下检查在旧锁
+文件上失败，调整后有 513 个不同目录名。未完整构建 Nix 包。
+
+```sh
+nix-instantiate --eval --strict --expr '
+  let
+    packages = (builtins.fromTOML (builtins.readFile ./Cargo.lock)).package;
+    sources = builtins.filter (pkg: pkg ? source) packages;
+    names = builtins.map (pkg: { name = pkg.name + "-" + pkg.version; value = pkg.source; }) sources;
+    count = builtins.length (builtins.attrNames (builtins.listToAttrs names));
+  in assert count == builtins.length sources; count'
+```
+
+仅启用 trojan 时，先复现了加密 DNS 专用字段和验证器未使用导致编译失败；
+将字段与调用方按后端统一编译后，又复现了没有 CryptoProvider 时组装 TLS 验证器导致的
+panic。现在这种情况下返回 Unsupported。保留外部已安装的 provider、证书错误及无 WS
+时的明确拒绝。无后端回归 12 项通过，扩展的全功能测试 187 项通过，含加密 DNS 信任、
+主机名和拒绝路径。以下命令用于复查。
+
+```sh
+cargo test --offline --locked -p clash-lib --lib --no-default-features --features trojan -- proxy::transport::tls::tests:: proxy::trojan:: proxy::converters::trojan:: --test-threads=1
+cargo test --offline --locked -p clash-lib --lib --all-features -- proxy::hysteria2:: proxy::converters::hysteria2:: proxy::utils::proxy_connector::direct_connector::tests:: proxy::transport::xhttp::tests:: proxy::transport::grpc::tests:: proxy::converters::trojan:: proxy::trojan:: proxy::transport::shadow_tls:: proxy::shadowsocks:: proxy::transport::simple_obfs:: proxy::converters::shadowsocks:: proxy::transport::tls::tests:: s03c_pinned_dot s03c_encrypted_dns_rejects s03c_doh_ip_host --test-threads=1
+```
