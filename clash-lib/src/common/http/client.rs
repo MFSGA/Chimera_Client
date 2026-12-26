@@ -26,7 +26,7 @@ pub struct ClashHTTPClientExt {
 pub struct HttpClient {
     dns_resolver: ThreadSafeDNSResolver,
     outbounds: Option<OutboundHandlerRegistry>,
-    tls_config: Arc<rustls::ClientConfig>,
+    tls_config: Option<Arc<rustls::ClientConfig>>,
     timeout: tokio::time::Duration,
 }
 
@@ -76,17 +76,32 @@ impl HttpClient {
         bootstrap_outbounds: Option<OutboundHandlerRegistry>,
         timeout: Option<tokio::time::Duration>,
     ) -> io::Result<HttpClient> {
-        let mut tls_config = rustls::ClientConfig::builder()
-            .with_root_certificates(GLOBAL_ROOT_STORE.clone())
-            .with_no_client_auth();
-        if std::env::var("SSLKEYLOGFILE").is_ok() {
-            tls_config.key_log = Arc::new(rustls::KeyLogFile::new());
+        // The runtime also builds this client for local-only configurations.
+        // Keep HTTP usable without a TLS backend and honor an embedding
+        // application's installed provider.
+        if rustls::crypto::CryptoProvider::get_default().is_none() {
+            crate::setup_default_crypto_provider();
         }
+        let tls_config =
+            if let Some(provider) = rustls::crypto::CryptoProvider::get_default() {
+                let mut config =
+                    rustls::ClientConfig::builder_with_provider(provider.clone())
+                        .with_safe_default_protocol_versions()
+                        .map_err(io::Error::other)?
+                        .with_root_certificates(GLOBAL_ROOT_STORE.clone())
+                        .with_no_client_auth();
+                if std::env::var("SSLKEYLOGFILE").is_ok() {
+                    config.key_log = Arc::new(rustls::KeyLogFile::new());
+                }
+                Some(Arc::new(config))
+            } else {
+                None
+            };
 
         Ok(HttpClient {
             dns_resolver,
             outbounds: bootstrap_outbounds,
-            tls_config: Arc::new(tls_config),
+            tls_config,
             timeout: timeout.unwrap_or(tokio::time::Duration::from_secs(10)),
         })
     }
@@ -109,19 +124,32 @@ impl HttpClient {
                 format!("uri must have a host: {uri}"),
             ))?
             .to_owned();
-        let port = uri.port_u16().unwrap_or(match uri.scheme_str() {
-            None => 80,
-            Some(s) => match s {
-                "http" => 80,
-                "https" => 443,
-                _ => {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        format!("unsupported scheme: {s}"),
-                    ));
-                }
-            },
-        });
+        // Check HTTPS before selecting an outbound, resolving a host or dialing.
+        let (default_port, tls_config) = match uri.scheme_str() {
+            Some("http") => (80, None),
+            Some("https") => {
+                let config = self.tls_config.clone().ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "HTTPS requires aws-lc-rs, ring or an installed rustls CryptoProvider",
+                    )
+                })?;
+                (443, Some(config))
+            }
+            Some(s) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("unsupported scheme: {s}"),
+                ));
+            }
+            None => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid url: {uri}: unsupported scheme"),
+                ));
+            }
+        };
+        let port = uri.port_u16().unwrap_or(default_port);
 
         if req.headers_mut().get(http::header::HOST).is_none() {
             let host_header = uri
@@ -170,8 +198,8 @@ impl HttpClient {
             warn!(outbound = outbound.name(), err = ?e, "download via proxy");
         })?;
 
-        let resp = match uri.scheme() {
-            Some(scheme) if scheme == &http::uri::Scheme::HTTP => {
+        let resp = match tls_config {
+            None => {
                 let io = TokioIo::new(stream);
                 let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
                     .await
@@ -185,9 +213,8 @@ impl HttpClient {
 
                 sender.send_request(req).boxed()
             }
-            Some(scheme) if scheme == &http::uri::Scheme::HTTPS => {
-                let connector =
-                    tokio_rustls::TlsConnector::from(self.tls_config.clone());
+            Some(config) => {
+                let connector = tokio_rustls::TlsConnector::from(config);
 
                 let server_name = tls_server_name(host.clone())?;
                 let stream = tokio::time::timeout(
@@ -210,12 +237,6 @@ impl HttpClient {
 
                 sender.send_request(req).boxed()
             }
-            _ => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("invalid url: {uri}: unsupported scheme"),
-                ));
-            }
         };
 
         resp.await
@@ -237,6 +258,51 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
+
+    #[test]
+    fn http_client_uses_the_installed_provider_when_available() {
+        let resolver = Arc::new(crate::app::dns::MockClashResolver::new());
+        let client = new_http_client(resolver, None).unwrap();
+        let provider = rustls::crypto::CryptoProvider::get_default();
+        #[cfg(any(feature = "aws-lc-rs", feature = "ring"))]
+        assert!(provider.is_some());
+        if let Some(provider) = provider {
+            let config = client.tls_config.unwrap();
+            assert!(Arc::ptr_eq(config.crypto_provider(), provider));
+        } else {
+            assert!(client.tls_config.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_tls_rejects_https_before_outbound_lookup_but_allows_http() {
+        let resolver = Arc::new(crate::app::dns::MockClashResolver::new());
+        let mut client = new_http_client(resolver, None).unwrap();
+        // Exercise the no-provider path even when the test binary has TLS.
+        client.tls_config = None;
+        let request = http::Request::get("https://example.test:8080/")
+            .extension(ClashHTTPClientExt {
+                outbound: Some("MISSING".to_owned()),
+            })
+            .body(http_body_util::Empty::<bytes::Bytes>::new())
+            .unwrap();
+        let error = client.request(request).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+
+        let server = httpmock::MockServer::start_async().await;
+        let endpoint = server
+            .mock_async(|when, then| {
+                when.path("/plain");
+                then.status(204);
+            })
+            .await;
+        let request = http::Request::get(server.url("/plain"))
+            .body(http_body_util::Empty::<bytes::Bytes>::new())
+            .unwrap();
+        let response = client.request(request).await.unwrap();
+        assert_eq!(response.status(), http::StatusCode::NO_CONTENT);
+        endpoint.assert_async().await;
+    }
 
     #[test]
     fn invalid_tls_server_name_returns_error() {

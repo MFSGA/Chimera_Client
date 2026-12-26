@@ -275,6 +275,48 @@ impl AsyncWrite for SplicableRustlsStream {
 }
 
 #[cfg(test)]
+mod boundary_tests {
+    use super::TlsRecordBoundaryIo;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn raw_bytes_after_tls_record_remain_available_for_splice() {
+        let (client, mut peer) = tokio::io::duplex(128);
+        let mut stream = TlsRecordBoundaryIo::new(Box::new(client) as _);
+        peer.write_all(b"\x17\x03\x03\x00\x03abcraw-tail")
+            .await
+            .unwrap();
+
+        let mut tls_record = [0u8; 8];
+        stream.read_exact(&mut tls_record).await.unwrap();
+        assert_eq!(&tls_record, b"\x17\x03\x03\x00\x03abc");
+
+        stream.activate_raw_read();
+        let mut raw = [0u8; 8];
+        stream.read_exact(&mut raw).await.unwrap();
+        assert_eq!(&raw, b"raw-tail");
+    }
+
+    #[cfg(not(any(feature = "aws-lc-rs", feature = "ring")))]
+    #[test]
+    fn tls_setup_without_a_provider_returns_unsupported() {
+        let client = crate::proxy::transport::tls::Client::new(
+            false,
+            "vision.example.com".to_owned(),
+            None,
+            None,
+        );
+        let config = client.rustls_client_config();
+        if rustls::crypto::CryptoProvider::get_default().is_some() {
+            config.expect("an installed provider should be usable");
+        } else {
+            assert_eq!(config.unwrap_err().kind(), std::io::ErrorKind::Unsupported);
+        }
+    }
+}
+
+// The in-memory TLS handshake requires an actual rustls backend.
+#[cfg(all(test, any(feature = "aws-lc-rs", feature = "ring")))]
 mod tests {
     use std::sync::Arc;
 
@@ -340,24 +382,6 @@ mod tests {
             server,
             options,
         )
-    }
-
-    #[tokio::test]
-    async fn raw_bytes_after_tls_record_remain_available_for_splice() {
-        let (client, mut peer) = tokio::io::duplex(128);
-        let mut stream = TlsRecordBoundaryIo::new(Box::new(client) as _);
-        peer.write_all(b"\x17\x03\x03\x00\x03abcraw-tail")
-            .await
-            .unwrap();
-
-        let mut tls_record = [0u8; 8];
-        stream.read_exact(&mut tls_record).await.unwrap();
-        assert_eq!(&tls_record, b"\x17\x03\x03\x00\x03abc");
-
-        stream.activate_raw_read();
-        let mut raw = [0u8; 8];
-        stream.read_exact(&mut raw).await.unwrap();
-        assert_eq!(&raw, b"raw-tail");
     }
 
     #[tokio::test]
