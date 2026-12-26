@@ -243,6 +243,9 @@ impl Config {
         if let Some(hosts) = &self.dns.hosts {
             dns::config::validate_dns_hosts_trie(hosts)?;
         }
+        // Internal reloads can change the gateway or DNS hijack targets after
+        // YAML conversion. Always derive reservations from the current TUN.
+        super::convert::configure_fake_ip_route(&mut self.dns, &mut self.tun)?;
         #[cfg(not(feature = "tun"))]
         if self.tun.enable {
             return Err(Error::InvalidConfig(

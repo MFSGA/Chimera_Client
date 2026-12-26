@@ -1,7 +1,11 @@
 [default]
 locale = "en"
-# This literal is the rejected near miss in config::def's DNS privacy test.
-extend-ignore-re = ['"use-sytem-hosts"']
+# Exact negative-test keys from the DNS/TUN configuration fixtures.
+extend-ignore-re = [
+    '\b(use-sytem-hosts|cache-algoritm|nameserver-polcy|namserver-policy)\b',
+    '\b(proxy-server-nameserver-policiy|edns-clinet-subnet)\b',
+    '\b(route-exclude-addres|include-interfac|exclude-interfac)\b',
+]
 
 [default.extend-words]
 # Explicit Congestion Notification codepoints and names from etherparse.
@@ -14,13 +18,6 @@ RTO = "RTO"
 controllen = "controllen"
 # Intentional partial-read fixtures in Reality buffer tests.
 worl = "worl"
-# Deliberately misspelled YAML fields used by fail-closed configuration tests.
-polcy = "polcy"
-namserver = "namserver"
-policiy = "policiy"
-clinet = "clinet"
-addres = "addres"
-interfac = "interfac"
 
 [files]
 extend-exclude = [

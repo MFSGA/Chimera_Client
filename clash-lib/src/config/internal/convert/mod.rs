@@ -63,11 +63,10 @@ pub(super) fn convert(mut c: def::Config) -> Result<config::Config, crate::Error
             _ => {}
         }
     }
-    let mut dns: crate::app::dns::Config = (&c).try_into()?;
+    let dns: crate::app::dns::Config = (&c).try_into()?;
     validate_global_ipv6(&c, &dns)?;
-    let mut tun = tun::convert(c.tun.take())?;
+    let tun = tun::convert(c.tun.take())?;
     validate_dns_tun_ipv6(c.ipv6, &dns, &tun)?;
-    configure_fake_ip_route(&mut dns, &mut tun)?;
 
     config::Config {
         proxies: c.proxy.take().unwrap_or_default().into_iter().try_fold(
@@ -309,11 +308,12 @@ fn validate_dns_tun_ipv6(
     Ok(())
 }
 
-fn configure_fake_ip_route(
+pub(super) fn configure_fake_ip_route(
     dns: &mut crate::app::dns::Config,
     tun: &mut config::TunConfig,
 ) -> Result<(), Error> {
     if !tun.enable || !dns.enable || dns.enhance_mode != def::DNSMode::FakeIp {
+        dns.tun_reserved_ips.clear();
         return Ok(());
     }
 
@@ -1313,6 +1313,47 @@ tun:
         }
     }
 
+    #[cfg(feature = "tun")]
+    #[test]
+    fn internal_fake_ip_revalidates_tun_reservations_after_changes() {
+        let mut cfg = parse_config("");
+        cfg.dns.enable = true;
+        cfg.dns.enhanced_mode = def::DNSMode::FakeIp;
+        cfg.dns.fake_ip_range = "198.18.0.0/30".to_string();
+        cfg.dns.nameserver = vec!["1.1.1.1".to_string()];
+        let mut config = convert(cfg).expect("valid standalone Fake-IP pool");
+        assert!(config.dns.tun_reserved_ips.is_empty());
+
+        config.tun.enable = true;
+        config.tun.gateway = "198.18.0.2/30".parse().unwrap();
+        assert!(matches!(
+            crate::Config::Internal(config).try_parse(),
+            Err(Error::InvalidConfig(message)) if message.contains("no allocatable addresses")
+        ));
+    }
+
+    #[cfg(feature = "tun")]
+    #[test]
+    fn internal_fake_ip_replaces_and_clears_stale_tun_addresses() {
+        let mut cfg = parse_config("tun: {enable: true, gateway: 198.18.0.1/30}");
+        cfg.dns.enable = true;
+        cfg.dns.enhanced_mode = def::DNSMode::FakeIp;
+        cfg.dns.fake_ip_range = "198.18.0.0/16".to_string();
+        cfg.dns.nameserver = vec!["1.1.1.1".to_string()];
+        let mut config = convert(cfg).expect("valid TUN pool");
+        config.tun.gateway = "198.18.0.6/30".parse().unwrap();
+        let config = config.validate().expect("recalculate reservations");
+        let mut config = config.validate().expect("repeat validation");
+        assert_eq!(
+            config.dns.tun_reserved_ips,
+            ["198.18.0.6", "198.18.0.7"]
+                .map(|ip| ip.parse::<std::net::IpAddr>().unwrap())
+        );
+        config.tun.enable = false;
+        let config = config.validate().expect("TUN disabled");
+        assert!(config.dns.tun_reserved_ips.is_empty());
+    }
+
     #[test]
     fn fake_ip_mode_allows_overlapping_tun_and_fake_ip_subnets() {
         let mut cfg = parse_config(
@@ -1328,8 +1369,15 @@ tun:
         cfg.dns.fake_ip_range = "198.18.0.0/16".to_string();
         cfg.dns.nameserver = vec!["1.1.1.1".to_string()];
 
-        let converted =
-            convert(cfg).expect("compatible overlapping ranges should work");
+        let result = super::config::Config::try_from(cfg);
+        if !cfg!(feature = "tun") {
+            assert!(matches!(
+                result,
+                Err(Error::InvalidConfig(message)) if message.contains("without the `tun` feature")
+            ));
+            return;
+        }
+        let converted = result.expect("compatible overlapping ranges should work");
         assert!(
             converted
                 .tun
