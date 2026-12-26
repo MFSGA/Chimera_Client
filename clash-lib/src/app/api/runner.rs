@@ -453,7 +453,11 @@ impl Runner for ApiRunner {
                 .route("/traffic", get(handlers::traffic::handle))
                 .route("/user-stats", get(handlers::user_stats::handle))
                 .route("/version", get(handlers::version::handle))
-                .route("/logs", get(handlers::logs::handle))
+                .route(
+                    "/logs",
+                    get(handlers::logs::handle)
+                        .layer(axum::Extension(cancellation_token.clone())),
+                )
                 .route("/memory", get(handlers::memory::handle))
                 .route("/restart", post(handlers::restart::handle))
                 .nest(

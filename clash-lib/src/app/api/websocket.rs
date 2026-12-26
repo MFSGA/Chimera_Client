@@ -27,14 +27,13 @@ pub fn routes(
     shutdown: CancellationToken,
 ) -> Router<Arc<AppState>> {
     Router::new()
-        .route(
-            "/connections",
-            get(connections).layer(axum::Extension(shutdown)),
-        )
+        .route("/connections", get(connections))
         .route("/traffic", get(traffic))
         .route("/memory", get(memory))
         .route("/logs", get(logs::handle))
         .route("/flows", get(flows_ws_handle))
+        // An upgraded socket can outlive its listener, even after a secret change.
+        .layer(axum::Extension(shutdown))
         .with_state(state)
 }
 
@@ -83,6 +82,7 @@ pub async fn connections(
 
 pub async fn traffic(
     ws: WebSocketUpgrade,
+    axum::Extension(shutdown): axum::Extension<CancellationToken>,
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
     let callback = async move |mut socket: WebSocket| {
@@ -110,11 +110,14 @@ pub async fn traffic(
     };
 
     ws.on_failed_upgrade(|err| warn!("ws upgrade error: {}", err))
-        .on_upgrade(async move |socket| callback(socket).await)
+        .on_upgrade(async move |socket| {
+            shutdown.run_until_cancelled(callback(socket)).await;
+        })
 }
 
 pub async fn memory(
     ws: WebSocketUpgrade,
+    axum::Extension(shutdown): axum::Extension<CancellationToken>,
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
     let callback = async move |mut socket: WebSocket| {
@@ -151,5 +154,7 @@ pub async fn memory(
     };
 
     ws.on_failed_upgrade(|err| warn!("ws upgrade error: {}", err))
-        .on_upgrade(async move |socket| callback(socket).await)
+        .on_upgrade(async move |socket| {
+            shutdown.run_until_cancelled(callback(socket)).await;
+        })
 }

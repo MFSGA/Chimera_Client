@@ -165,6 +165,69 @@ async fn dashboard_websocket_rejects_invalid_query_token() {
     }
 }
 
+async fn replace_controller_secret(api_port: u16) {
+    let url = format!("http://127.0.0.1:{api_port}/configs");
+    let payload = format!(
+        "external-controller: 127.0.0.1:{api_port}\nsecret: replacement\nmmdb: null\nrules: [\"MATCH,DIRECT\"]\n"
+    );
+    let request = hyper::Request::put(&url)
+        .header(http::header::AUTHORIZATION, "Bearer clash-rs")
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .body(http_body_util::Full::new(bytes::Bytes::from(
+            serde_json::json!({"payload": payload}).to_string(),
+        )))
+        .unwrap();
+    let response = common::send_http_request(url.parse().unwrap(), request)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), http::StatusCode::NO_CONTENT);
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[serial_test::serial]
+async fn logs_still_require_a_websocket_upgrade() {
+    let (_clash, api_port) = start_client();
+    let url = format!("http://127.0.0.1:{api_port}/logs");
+    let request = hyper::Request::get(&url)
+        .header(http::header::AUTHORIZATION, "Bearer clash-rs")
+        .body(http_body_util::Empty::<bytes::Bytes>::new())
+        .unwrap();
+    let response = common::send_http_request(url.parse().unwrap(), request)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), http::StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[serial_test::serial]
+async fn log_and_stats_streams_close_when_controller_secret_changes() {
+    let (_clash, api_port) = start_client();
+    let mut sockets = Vec::new();
+    for path in ["/logs", "/ws/logs", "/traffic", "/ws/memory"] {
+        let url = format!("ws://127.0.0.1:{api_port}{path}?token=clash-rs");
+        let (socket, _) = connect_async(url).await.unwrap();
+        sockets.push((path, socket));
+    }
+
+    replace_controller_secret(api_port).await;
+    for (path, mut socket) in sockets {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(Ok(frame)) = socket.next().await {
+                if matches!(frame, Message::Close(_)) {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("old controller kept {path} open"));
+    }
+
+    let url = format!("ws://127.0.0.1:{api_port}/logs?token=replacement");
+    connect_async(url)
+        .await
+        .expect("replacement logs should work");
+}
+
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial]
 async fn active_dashboard_websocket_closes_when_runtime_stops() {
@@ -269,9 +332,21 @@ rules:
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial]
 async fn connections_stream_is_retired_when_controller_reloads_at_same_address() {
+    let current = reload_with_stream("connections", 100).await;
+    assert!(current["connections"].is_array());
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[serial_test::serial]
+async fn flows_stream_is_retired_when_controller_reloads_at_same_address() {
+    let current = reload_with_stream("flows", 1).await;
+    assert!(current.is_array());
+}
+
+async fn reload_with_stream(stream: &str, interval: u64) -> serde_json::Value {
     let (_clash, api_port) = start_client();
     let (mut socket, _) = connect_async(format!(
-        "ws://127.0.0.1:{api_port}/ws/connections?token=clash-rs&interval=100"
+        "ws://127.0.0.1:{api_port}/ws/{stream}?token=clash-rs&interval={interval}"
     ))
     .await
     .unwrap();
@@ -280,21 +355,7 @@ async fn connections_stream_is_retired_when_controller_reloads_at_same_address()
         .unwrap();
     assert!(matches!(first, Some(Ok(Message::Text(_)))));
 
-    let url = format!("http://127.0.0.1:{api_port}/configs");
-    let payload = format!(
-        "external-controller: 127.0.0.1:{api_port}\nsecret: replacement\nmmdb: null\nrules: [\"MATCH,DIRECT\"]\n"
-    );
-    let request = hyper::Request::put(&url)
-        .header(http::header::AUTHORIZATION, "Bearer clash-rs")
-        .header(http::header::CONTENT_TYPE, "application/json")
-        .body(http_body_util::Full::new(bytes::Bytes::from(
-            serde_json::json!({"payload": payload}).to_string(),
-        )))
-        .unwrap();
-    let response = common::send_http_request(url.parse().unwrap(), request)
-        .await
-        .unwrap();
-    assert_eq!(response.status(), http::StatusCode::NO_CONTENT);
+    replace_controller_secret(api_port).await;
     tokio::time::timeout(Duration::from_secs(2), async {
         while let Some(Ok(frame)) = socket.next().await {
             if matches!(frame, Message::Close(_)) {
@@ -303,8 +364,6 @@ async fn connections_stream_is_retired_when_controller_reloads_at_same_address()
         }
     })
     .await
-    .expect("old controller kept streaming obsolete connections");
-    let current =
-        first_json_message(api_port, "/ws/connections?token=replacement").await;
-    assert!(current["connections"].is_array());
+    .expect("old controller kept streaming obsolete snapshots");
+    first_json_message(api_port, &format!("/ws/{stream}?token=replacement")).await
 }
