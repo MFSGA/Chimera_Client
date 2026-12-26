@@ -333,7 +333,8 @@ meow 对照要点：meow `RuleSet` 暴露 `should_resolve_ip()`，Classical set 
 | 进程与控制器 | `837b95f9` 和 `dd105c89` 保留 UDP 归属、IPC 升级和分组列表。控制器仅返回自己绑定的 TUN 运行状态，调试日志不打印完整控制器配置。 |
 | 传输与路由 | `673a72bb` 和 `75d74e93` 保留独立协议库、Vision/XUDP、按代理链隔离的多连接池、Quinn 端点校验和流控、按需进程识别、规则快照及重载恢复。沿用简化的手动发版和现有平台矩阵。仅在现有吞吐工作流增加协议库路径，验证脚本增加两个性能档位。 |
 | 旧 DNS 分支 | 复用截至 `975ee08d` 的监听器取消保护及 `44af3227`、`88ac0bec` 的地址族与 CNAME 校验。适配拆分后的解析器，保留专用解析的缓存隔离。监听器取消后不发送 SERVFAIL，实际解析失败仍返回 SERVFAIL。未生效的局部 AAAA 应答同样等待发布。YAML 和内部配置共同检查代理解析策略的每一个 IPv6 上游。 |
-| 未迁入 | 旧的签名发布流程、被替代的吞吐实现、独立依赖升级和实验草稿。完整配置、密钥与本机缓存不进入提交。现有 PR 仍由各自分支处理。 |
+| 依赖 | `673a72bb` 同时吸收了 `75665de5` 的四项升级，包括 rtnetlink 0.24、netstack-smoltcp 0.2.5、tun-rs 2.8.18 和 uuid 1.29.1。 |
+| 未迁入 | 旧的签名发布流程、被替代的吞吐实现和实验草稿。完整配置、密钥与本机缓存不进入提交。现有 PR 仍由各自分支处理。 |
 
 旧快照 `39d06a49`、`3bf59376`、`63bd52ec` 已经在 `31e3d459` 更新到下表三个提交。相对旧本地开发线，原参考提交依次为 `2f624526`、`78eda596`、`100ff73a`。三个仓库仅供源码比较，未作为依赖编译。
 
@@ -360,3 +361,20 @@ meow 对照要点：meow `RuleSet` 暴露 `should_resolve_ip()`，Classical set 
 | `python3 -B -m unittest discover -s tools/tests`、`python3 -B -m unittest discover -s ci -p test_release.py`、`actionlint .github/workflows/proxy-throughput.yml` | 150、22 项离线测试和工作流静态检查通过 |
 
 尚需在 Windows、Linux 和真实 TUN 路由环境验证，并复测多连接、网络切换与混合负载吞吐。下一步在独立 AI 分支复用现有控制器只读接口。按依赖倒序撤销对应批次即可回退，参考版本可单独回退。
+
+### 以远端 9de420fa 为基线的合入复核
+
+本次保留远端发布入口和原开发线。第一批从 `b193b13f` 继续修复，第二批接入 `10a2c449` 的只读诊断。参考版本沿用本节记录。WebSocket 重载沿用 clash-rs 的统一取消思路，保留本项目的 HTTP 鉴权和 IPC 入口。
+
+- 内部配置换网关后曾沿用旧的 Fake-IP 保留列表。YAML 和内部重载现在共同派生保留地址，地址耗尽时拒绝启动，停用 TUN 后清空。补测两个不支持的 DNS 选项的近似拼写，拼写检查例外仅匹配测试字段。
+- 更新密钥后旧日志流曾超过两秒仍未退出。Controller 替换时统一停止日志、流量、内存、连接和 Flows 推送。共享日志源在消费每条记录时检查取消状态。
+- 无 TLS 提供者的本地运行时曾在创建 HTTP 客户端时崩溃。沿用已安装的提供者，缺失时保留普通 HTTP，HTTPS 在选择出站前返回 Unsupported。Vision 在两种后端下验证真实回环握手，无后端时检查拒绝路径及记录边界。
+
+| macOS arm64 本地复核 | 结果 |
+| --- | --- |
+| `cargo test --offline --locked -p clash-lib --lib -- --test-threads=3` | 1,352 通过，11 忽略 |
+| `cargo test --offline --locked -p clash-lib --features ws --test dashboard_websocket_contract_tests --test dashboard_logs_websocket_contract_tests -- --test-threads=1` | 9 通过 |
+| `cargo test --offline --locked -p clash-lib --lib --no-default-features -- app::outbound::manager::tests:: proxy::group::selector::path_selection_tests:: app::dispatcher::dispatcher_impl::tests:: --test-threads=1` | 73 通过 |
+| `cargo test --offline --locked -p clash-lib --lib --no-default-features -- --test-threads=3` | 扩展检查 1,199 通过、20 失败、9 忽略。远端原版 782 通过、24 失败、9 忽略。剩余 20 项均在原版失败，涉及 DNS/TUN 配置、直连模拟和 XHTTP 夹具。该档位仅有编译支持，完整单测仍待修复。 |
+
+本轮未操作真实 TUN 或更改主机路由。后续按测试名逐个处理无默认功能的旧失败，不放宽正常 CI。回退时先撤销第二批合并，再按相反顺序撤销第一批，不改写共享历史。
