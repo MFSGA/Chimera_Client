@@ -55,6 +55,14 @@ A missing or expired decision leaves the connection visible without an
 explanation. The UI omits raw errors and makes no fallback request for the
 full history. The request times out after two seconds.
 
+## Flows on controller reload
+
+The controller closes its `/ws/flows` stream on shutdown or replacement, even
+when the next instance binds the same address. The Dashboard clears the
+last snapshot and its summary on disconnect. It waits for the first frame
+from the replacement before showing flows again. The HTTP response format,
+WebSocket payload and authentication requirements remain unchanged.
+
 ## TUN status in GET /configs
 
 The read-only `tun` object describes the current instance. Clients talking to

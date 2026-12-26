@@ -1,10 +1,13 @@
-import { useMemo, useState } from 'react';
+import { Fragment, useMemo, useState } from 'react';
 import { ResponsiveSankey } from '@nivo/sankey';
 import type { SankeyLinkDatum, SankeyNodeDatum } from '@nivo/sankey';
 import { Activity, ArrowUp, ArrowDown, GitBranch, ChevronUp, ChevronDown, Search } from 'lucide-react';
+import { SummaryPreview } from '@/features/connections/SummaryPreview';
+import { useApiSettingsRevision } from '@/hooks/useApiSettingsRevision';
 import { useFlows } from '@/hooks/useFlows';
 import type { FlowRecord } from '@/hooks/useFlows';
 import { buildSankeyData, countryFlag, formatBytes, formatRelative, protocolColor } from './flowModel';
+import { summarizeFlow } from './flowSummary';
 import type { FlowLink, FlowNode } from './flowModel';
 
 // ─── Sankey tooltip ─────────────────────────────────────────────────────────────
@@ -63,7 +66,18 @@ function SortIcon({ field, active, dir }: { field: SortField; active: SortField;
 
 // ─── Main page ──────────────────────────────────────────────────────────────────
 
+// Match the controller's aggregation key, independent of sort order.
+function groupKey(flow: FlowRecord) {
+  return JSON.stringify([flow.dstHost, flow.dstPort, flow.protocol]);
+}
+
 export function Flows() {
+  const revision = useApiSettingsRevision();
+  return <FlowView key={revision} />;
+}
+
+function FlowView() {
+  const [selected, setSelected] = useState<string | null>(null);
   const [includeClosed, setIncludeClosed] = useState(true);
   const [search, setSearch] = useState('');
   const [protocolFilter, setProtocolFilter] = useState<string | null>(null);
@@ -102,6 +116,10 @@ export function Flows() {
     });
     return sorted.slice(0, 50);
   }, [flows, sortField, sortDir, search, protocolFilter]);
+
+  const current = selected ? sortedFlows.find(flow => groupKey(flow) === selected) : undefined;
+  if (selected && !current) setSelected(null);
+  const summary = current ? summarizeFlow(current, includeClosed) : null;
 
   function toggleSort(field: SortField) {
     if (sortField === field) {
@@ -339,69 +357,88 @@ export function Flows() {
                 </td>
               </tr>
             ) : (
-              sortedFlows.map((flow: FlowRecord, idx: number) => (
-                <tr
-                  key={`${flow.dstHost}-${flow.dstPort}-${flow.protocol}-${idx}`}
-                  className="group transition-colors"
-                  style={{ borderBottom: '1px solid var(--color-separator-subtle)' }}
-                >
-                  <td className="px-4 py-3" title={flow.srcIps.length > 0 ? `Sources: ${flow.srcIps.join(', ')}` : undefined}>
-                    <div className="text-[14px] font-medium truncate" style={{ color: 'var(--color-text-primary)' }}>
-                      {flow.dstHost || '—'}
-                    </div>
-                    {flow.srcIps.length > 0 && (
-                      <div className="text-[11px] truncate" style={{ color: 'var(--color-text-tertiary)' }}>
-                        {flow.srcIps[0]}{flow.srcIps.length > 1 ? ` +${flow.srcIps.length - 1}` : ''}
+              sortedFlows.map(flow => (
+                <Fragment key={groupKey(flow)}>
+                  <tr
+                    className="group transition-colors"
+                    style={{ borderBottom: '1px solid var(--color-separator-subtle)' }}
+                  >
+                    <td className="px-4 py-3" title={flow.srcIps.length > 0 ? `Sources: ${flow.srcIps.join(', ')}` : undefined}>
+                      <div className="text-[14px] font-medium truncate" style={{ color: 'var(--color-text-primary)' }}>
+                        {flow.dstHost || '—'}
                       </div>
-                    )}
-                  </td>
-                  <td className="px-4 py-3 font-mono text-[13px]" style={{ color: 'var(--color-text-tertiary)' }}>
-                    {flow.dstPort}
-                  </td>
-                  <td className="px-4 py-3">
-                    <span
-                      className="text-[12px] font-medium px-2 py-0.5 rounded-full"
-                      style={{
-                        background: `${protocolColor(flow.protocol)}18`,
-                        color: protocolColor(flow.protocol),
-                      }}
-                    >
-                      {flow.protocol}
-                    </span>
-                  </td>
-                  <td className="px-4 py-3 text-right">
-                    <div className="flex items-center justify-end gap-1.5">
-                      <div
-                        className="w-1.5 h-1.5 rounded-full flex-shrink-0"
-                        style={{ background: flow.activeCount > 0 ? '#34c759' : '#8e8e93' }}
-                      />
-                      <span className="text-[13px] font-mono" style={{ color: 'var(--color-text-secondary)' }}>
-                        {flow.connCount}
+                      {flow.srcIps.length > 0 && (
+                        <div className="text-[11px] truncate" style={{ color: 'var(--color-text-tertiary)' }}>
+                          {flow.srcIps[0]}{flow.srcIps.length > 1 ? ` +${flow.srcIps.length - 1}` : ''}
+                        </div>
+                      )}
+                      <button
+                        type="button"
+                        className="mt-1 text-[12px] font-medium text-[#0071e3] hover:underline"
+                        aria-expanded={flow === current}
+                        onClick={() => setSelected(flow === current ? null : groupKey(flow))}
+                      >
+                        {flow === current ? 'Hide AI summary' : 'AI summary'}
+                      </button>
+                    </td>
+                    <td className="px-4 py-3 font-mono text-[13px]" style={{ color: 'var(--color-text-tertiary)' }}>
+                      {flow.dstPort}
+                    </td>
+                    <td className="px-4 py-3">
+                      <span
+                        className="text-[12px] font-medium px-2 py-0.5 rounded-full"
+                        style={{
+                          background: `${protocolColor(flow.protocol)}18`,
+                          color: protocolColor(flow.protocol),
+                        }}
+                      >
+                        {flow.protocol}
                       </span>
-                    </div>
-                  </td>
-                  <td className="px-4 py-3 text-right text-[13px] font-mono" style={{ color: '#0071e3' }}>
-                    {formatBytes(flow.uploadTotal)}
-                  </td>
-                  <td className="px-4 py-3 text-right text-[13px] font-mono" style={{ color: '#34c759' }}>
-                    {formatBytes(flow.downloadTotal)}
-                  </td>
-                  <td className="px-4 py-3 text-right text-[13px] font-mono font-semibold" style={{ color: '#ff9500' }}>
-                    {formatBytes(flow.bytesTotal)}
-                  </td>
-                  <td className="px-4 py-3 text-[12px]" style={{ color: 'var(--color-text-tertiary)' }}>
-                    {formatRelative(flow.lastSeen)}
-                  </td>
-                  <td className="px-4 py-3">
-                    <div className="text-[12px] truncate" style={{ color: 'var(--color-text-secondary)' }}>{flow.rule}</div>
-                    {flow.rulePayload && (
-                      <div className="text-[11px] truncate" style={{ color: 'var(--color-text-tertiary)' }}>{flow.rulePayload}</div>
-                    )}
-                  </td>
-                  <td className="px-4 py-3 text-[12px] truncate" style={{ color: 'var(--color-text-tertiary)' }}>
-                    {flow.chains?.join(' → ')}
-                  </td>
-                </tr>
+                    </td>
+                    <td className="px-4 py-3 text-right">
+                      <div className="flex items-center justify-end gap-1.5">
+                        <div
+                          className="w-1.5 h-1.5 rounded-full flex-shrink-0"
+                          style={{ background: flow.activeCount > 0 ? '#34c759' : '#8e8e93' }}
+                        />
+                        <span className="text-[13px] font-mono" style={{ color: 'var(--color-text-secondary)' }}>
+                          {flow.connCount}
+                        </span>
+                      </div>
+                    </td>
+                    <td className="px-4 py-3 text-right text-[13px] font-mono" style={{ color: '#0071e3' }}>
+                      {formatBytes(flow.uploadTotal)}
+                    </td>
+                    <td className="px-4 py-3 text-right text-[13px] font-mono" style={{ color: '#34c759' }}>
+                      {formatBytes(flow.downloadTotal)}
+                    </td>
+                    <td className="px-4 py-3 text-right text-[13px] font-mono font-semibold" style={{ color: '#ff9500' }}>
+                      {formatBytes(flow.bytesTotal)}
+                    </td>
+                    <td className="px-4 py-3 text-[12px]" style={{ color: 'var(--color-text-tertiary)' }}>
+                      {formatRelative(flow.lastSeen)}
+                    </td>
+                    <td className="px-4 py-3">
+                      <div className="text-[12px] truncate" style={{ color: 'var(--color-text-secondary)' }}>{flow.rule}</div>
+                      {flow.rulePayload && (
+                        <div className="text-[11px] truncate" style={{ color: 'var(--color-text-tertiary)' }}>{flow.rulePayload}</div>
+                      )}
+                    </td>
+                    <td className="px-4 py-3 text-[12px] truncate" style={{ color: 'var(--color-text-tertiary)' }}>
+                      {flow.chains?.join(' → ')}
+                    </td>
+                  </tr>
+                  {flow === current && summary && (
+                    <tr>
+                      <td colSpan={10} className="p-0 bg-(--color-fill-subtle)">
+                        <div className="sticky left-0 w-fit max-w-[85vw] border-l-2 border-[#0071e3] px-4 py-3 text-[13px] text-(--color-text-secondary)">
+                          <p>{summary.hint}</p>
+                          <SummaryPreview key={summary.prompt} prompt={summary.prompt} />
+                        </div>
+                      </td>
+                    </tr>
+                  )}
+                </Fragment>
               ))
             )}
           </tbody>
