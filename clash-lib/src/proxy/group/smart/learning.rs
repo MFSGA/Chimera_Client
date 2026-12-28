@@ -223,11 +223,11 @@ impl Feedback {
         self.first.as_ref().map(|_| Arc::new(self.clone()))
     }
 
-    pub(super) fn current_member(
+    // Check identity only. The caller must still validate live health.
+    pub(super) fn matching_member(
         &self,
         lane: &Arc<History>,
         proxies: &[AnyOutboundHandler],
-        candidates: &[Candidate<'_>],
     ) -> Option<usize> {
         let ticket = self
             .first
@@ -235,9 +235,8 @@ impl Feedback {
             .chain(&self.nested)
             .find(|t| Arc::ptr_eq(&t.history, lane))?;
         let proxy = proxies.get(ticket.index)?;
-        (candidates[ticket.index].alive
-            && std::ptr::addr_eq(ticket.member.as_ptr(), Arc::as_ptr(proxy)))
-        .then_some(ticket.index)
+        std::ptr::addr_eq(ticket.member.as_ptr(), Arc::as_ptr(proxy))
+            .then_some(ticket.index)
     }
 
     pub(crate) fn push(&mut self, ticket: Ticket) {

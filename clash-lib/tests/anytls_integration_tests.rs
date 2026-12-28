@@ -374,3 +374,33 @@ async fn integration_test_anytls_udp() {
     )
     .await;
 }
+
+#[tokio::test(flavor = "current_thread")]
+#[serial_test::serial]
+async fn integration_test_anytls_udp_isolates_destinations_for_one_client() {
+    let a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let (_server, _client, socks_port, api_port) = start_anytls_pair();
+    common::wait_for_initial_network_recovery(api_port).await;
+    let session = common::Socks5UdpSession::connect(socks_port).await;
+
+    // UoT fixes the target at dial time. The second request must reach B,
+    // then the same client must still be able to use A.
+    for (seq, target) in [(1, &a), (2, &b), (3, &a)] {
+        let addr = target.local_addr().unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            session.send_ipv4(&[seq], [127, 0, 0, 1], addr.port()).await;
+            let mut buf = [0; 8];
+            let (len, peer) = target.recv_from(&mut buf).await.unwrap();
+            assert_eq!(&buf[..len], &[seq]);
+            target.send_to(&buf[..len], peer).await.unwrap();
+            let (body, src) = session.recv().await;
+            assert_eq!(body, [seq]);
+            assert_eq!(src, addr.to_string());
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!("AnyTLS datagram {seq} did not round-trip via {addr}")
+        });
+    }
+}

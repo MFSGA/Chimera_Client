@@ -164,20 +164,23 @@ impl Handler {
     ) -> Option<(usize, AnyOutboundHandler)> {
         let for_connection = session.is_some();
         let proxies = self.get_proxies(for_connection).await;
-        let mut observations = self
-            .proxy_manager
-            .smart_candidates(&proxies, &self.opts.common_opts.url)
-            .await;
         let lane = self.lane(network);
-        // Learned latency and other dials' failures only rank new UDP
-        // associations. Still honour health, replacement and UDP opt-outs.
-        if let Some(index) = active.and_then(|choices| {
-            choices.current_member(&lane.history, &proxies, &observations)
-        }) && (proxies.len() == 1
-            || Self::udp_candidate(&proxies[index], session).await)
+        let target = &self.opts.common_opts.url;
+        // A live UDP association keeps its member while it remains eligible.
+        // Only build the full set of scores if we need to select again.
+        if let Some(index) = active
+            .and_then(|choices| choices.matching_member(&lane.history, &proxies))
+            && self
+                .proxy_manager
+                .smart_member_alive(proxies[index].name(), target)
+                .await
+            && (proxies.len() == 1
+                || Self::udp_candidate(&proxies[index], session).await)
         {
             return Some((index, proxies[index].clone()));
         }
+        let mut observations =
+            self.proxy_manager.smart_candidates(&proxies, target).await;
         lane.history
             .adjust(&proxies, &mut observations, self.tolerance);
         let mut selected_name = lane.selected_name.lock().await;

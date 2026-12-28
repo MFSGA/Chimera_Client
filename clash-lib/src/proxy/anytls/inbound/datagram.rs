@@ -11,7 +11,7 @@ use tracing::{debug, trace};
 
 use crate::{
     proxy::{AnyStream, datagram::UdpPacket},
-    session::SocksAddr,
+    session::{Session, SocksAddr},
 };
 
 pub(super) const MAX_PACKET_LENGTH: usize = u16::MAX as usize;
@@ -21,7 +21,9 @@ pub(super) const MAX_PACKET_LENGTH: usize = u16::MAX as usize;
 /// Packet format: `u16(len) | payload`  (big-endian length prefix).
 pub struct InboundDatagramAnytls {
     inner: AnyStream,
-    peer_addr: SocksAddr,
+    source: std::net::SocketAddr,
+    destination: SocksAddr,
+    user: Option<String>,
 
     // Write state
     write_buf: BytesMut,
@@ -38,16 +40,19 @@ pub struct InboundDatagramAnytls {
 impl fmt::Debug for InboundDatagramAnytls {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("InboundDatagramAnytls")
-            .field("peer_addr", &self.peer_addr)
+            .field("source", &self.source)
+            .field("destination", &self.destination)
             .finish()
     }
 }
 
 impl InboundDatagramAnytls {
-    pub fn new(inner: AnyStream, peer_addr: SocksAddr) -> Self {
+    pub fn new(inner: AnyStream, sess: &Session) -> Self {
         Self {
             inner,
-            peer_addr,
+            source: sess.source,
+            destination: sess.destination.clone(),
+            user: sess.inbound_user.clone(),
             write_buf: BytesMut::new(),
             pending_packet: None,
             flushed: true,
@@ -55,6 +60,17 @@ impl InboundDatagramAnytls {
             packet_len: None,
             packet_buf: BytesMut::new(),
             length_buf: [0; 2],
+        }
+    }
+
+    // As in clash-rs UotCodec, the source is the client of the UoT stream.
+    // Its fixed destination may be a domain and is never a client address.
+    fn packet(&self, data: Vec<u8>) -> UdpPacket {
+        UdpPacket {
+            data,
+            src_addr: self.source.into(),
+            dst_addr: self.destination.clone(),
+            inbound_user: self.user.clone(),
         }
     }
 
@@ -173,12 +189,7 @@ impl Stream for InboundDatagramAnytls {
                         if packet_len == 0 {
                             // Zero-length packet — valid empty datagram, return
                             // immediately.
-                            return Poll::Ready(Some(UdpPacket {
-                                data: Vec::new(),
-                                src_addr: this.peer_addr.clone(),
-                                dst_addr: this.peer_addr.clone(),
-                                inbound_user: None,
-                            }));
+                            return Poll::Ready(Some(this.packet(Vec::new())));
                         }
                         if packet_len > MAX_PACKET_LENGTH {
                             debug!(
@@ -227,12 +238,7 @@ impl Stream for InboundDatagramAnytls {
                 if this.packet_buf.len() == packet_len {
                     let data = this.packet_buf.split_to(packet_len).to_vec();
                     this.packet_len = None;
-                    return Poll::Ready(Some(UdpPacket {
-                        data,
-                        src_addr: this.peer_addr.clone(),
-                        dst_addr: this.peer_addr.clone(),
-                        inbound_user: None,
-                    }));
+                    return Poll::Ready(Some(this.packet(data)));
                 }
             }
         }
@@ -244,6 +250,17 @@ mod tests {
     use super::*;
     use futures::{SinkExt, StreamExt};
     use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+
+    fn test_datagram(inner: AnyStream) -> InboundDatagramAnytls {
+        InboundDatagramAnytls::new(
+            inner,
+            &Session {
+                source: ([127, 0, 0, 1], 41000).into(),
+                destination: make_peer_addr(),
+                ..Session::default()
+            },
+        )
+    }
 
     fn make_peer_addr() -> SocksAddr {
         SocksAddr::try_from(("127.0.0.1".to_owned(), 9999u16)).unwrap()
@@ -267,15 +284,33 @@ mod tests {
         v
     }
 
+    #[tokio::test]
+    async fn domain_target_uses_the_session_source_for_empty_and_nonempty_frames() {
+        let (mut client_side, server_side) = duplex(4096);
+        let sess = Session {
+            source: ([127, 0, 0, 1], 41000).into(),
+            destination: SocksAddr::Domain("udp.test".to_owned(), 443),
+            inbound_user: Some("test-user".into()),
+            ..Session::default()
+        };
+        let mut datagram = InboundDatagramAnytls::new(Box::new(server_side), &sess);
+        for payload in [b"".as_slice(), b"ok".as_slice()] {
+            client_side.write_all(&encode_wire(payload)).await.unwrap();
+            let pkt = datagram.next().await.expect("complete frame");
+            assert_eq!(pkt.src_addr, SocksAddr::Ip(sess.source));
+            assert_eq!(pkt.dst_addr, sess.destination);
+            assert_eq!(pkt.inbound_user, sess.inbound_user);
+            assert_eq!(pkt.data, payload);
+        }
+    }
+
     // ── Read path ────────────────────────────────────────────────────────────
 
     /// `\x00\x05hello` → `UdpPacket { data: b"hello" }`.
     #[tokio::test]
     async fn test_read_normal_packet() {
         let (mut client_side, server_side) = duplex(4096);
-        let peer_addr = make_peer_addr();
-        let mut datagram =
-            InboundDatagramAnytls::new(Box::new(server_side), peer_addr.clone());
+        let mut datagram = test_datagram(Box::new(server_side));
 
         client_side.write_all(&encode_wire(b"hello")).await.unwrap();
         // Close the client end so poll_next can return None after the packet.
@@ -283,8 +318,8 @@ mod tests {
 
         let pkt = datagram.next().await.expect("expected one packet");
         assert_eq!(pkt.data, b"hello");
-        assert_eq!(pkt.src_addr, peer_addr);
-        assert_eq!(pkt.dst_addr, peer_addr);
+        assert_eq!(pkt.src_addr, SocksAddr::Ip(([127, 0, 0, 1], 41000).into()));
+        assert_eq!(pkt.dst_addr, make_peer_addr());
         assert!(pkt.inbound_user.is_none());
 
         assert!(datagram.next().await.is_none(), "expected EOF");
@@ -295,9 +330,7 @@ mod tests {
     #[tokio::test]
     async fn test_read_zero_length_packet() {
         let (mut client_side, server_side) = duplex(4096);
-        let peer_addr = make_peer_addr();
-        let mut datagram =
-            InboundDatagramAnytls::new(Box::new(server_side), peer_addr);
+        let mut datagram = test_datagram(Box::new(server_side));
 
         client_side.write_all(&[0x00, 0x00]).await.unwrap();
         drop(client_side);
@@ -317,9 +350,7 @@ mod tests {
     #[tokio::test]
     async fn test_read_two_consecutive_packets() {
         let (mut client_side, server_side) = duplex(4096);
-        let peer_addr = make_peer_addr();
-        let mut datagram =
-            InboundDatagramAnytls::new(Box::new(server_side), peer_addr);
+        let mut datagram = test_datagram(Box::new(server_side));
 
         let mut wire = encode_wire(b"first");
         wire.extend(encode_wire(b"second"));
@@ -342,8 +373,7 @@ mod tests {
     #[tokio::test]
     async fn test_read_eof_returns_none() {
         let (client_side, server_side) = duplex(4096);
-        let mut datagram =
-            InboundDatagramAnytls::new(Box::new(server_side), make_peer_addr());
+        let mut datagram = test_datagram(Box::new(server_side));
 
         drop(client_side); // immediate EOF
 
@@ -360,9 +390,7 @@ mod tests {
     #[tokio::test]
     async fn test_write_normal_packet() {
         let (mut client_side, server_side) = duplex(4096);
-        let peer_addr = make_peer_addr();
-        let mut datagram =
-            InboundDatagramAnytls::new(Box::new(server_side), peer_addr.clone());
+        let mut datagram = test_datagram(Box::new(server_side));
 
         datagram.send(make_packet(b"hello".to_vec())).await.unwrap();
 
@@ -381,9 +409,7 @@ mod tests {
     #[tokio::test]
     async fn test_write_empty_packet() {
         let (mut client_side, server_side) = duplex(4096);
-        let peer_addr = make_peer_addr();
-        let mut datagram =
-            InboundDatagramAnytls::new(Box::new(server_side), peer_addr.clone());
+        let mut datagram = test_datagram(Box::new(server_side));
 
         datagram.send(make_packet(vec![])).await.unwrap();
 
@@ -401,9 +427,7 @@ mod tests {
     #[tokio::test]
     async fn test_write_oversized_packet_returns_error() {
         let (_client_side, server_side) = duplex(4096);
-        let peer_addr = make_peer_addr();
-        let mut datagram =
-            InboundDatagramAnytls::new(Box::new(server_side), peer_addr.clone());
+        let mut datagram = test_datagram(Box::new(server_side));
 
         let oversized = vec![0u8; MAX_PACKET_LENGTH + 1];
         let result = datagram.send(make_packet(oversized)).await;
@@ -421,9 +445,7 @@ mod tests {
     #[tokio::test]
     async fn test_write_then_read_wire_bytes() {
         let (mut client_side, server_side) = duplex(4096);
-        let peer_addr = make_peer_addr();
-        let mut datagram =
-            InboundDatagramAnytls::new(Box::new(server_side), peer_addr.clone());
+        let mut datagram = test_datagram(Box::new(server_side));
 
         let payload = b"round-trip";
         datagram.send(make_packet(payload.to_vec())).await.unwrap();

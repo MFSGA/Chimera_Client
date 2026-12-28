@@ -616,3 +616,55 @@ cargo check --offline --locked --workspace
 - 在 `clash-dashboard/` 使用 Node 22.23.3 和 pnpm 11.27.0。运行 `node --experimental-strip-types --test tests/flowSummary.test.mjs`，基线 5 项通过，加入回归场景后 7 项中 6 项失败，修复后 7 项通过。运行 `node --experimental-strip-types --test tests/*.test.mjs` 全部 59 项通过。`pnpm run lint` 和 `pnpm run build --outDir "$out/dist"` 通过，构建前用 `mkdir -p ../target && out=$(mktemp -d "$PWD/../target/flow-check.XXXXXX")` 隔离产物。
 - 离线 Chromium 使用模拟控制器与剪贴板。覆盖同目标不同端口、顺序变化、关闭历史、断线重连、复制脱敏和按 ID 打开已过期记录。展开与等待一个推送间隔期间未新增 HTTP 请求或订阅。点击特定 ID 后只读取一次概览与一次相应详情，模拟 404 后显示无可用记录。
 - 未使用真实流量、模型或主机网络，未跑 Rust 回归、跨平台测试或 GitHub CI。下一步核对 [流向图](../clash-dashboard/src/features/flows/flowModel.ts) 的多来源分组。内核只报告来源列表和整组累计量，现有均分方式可能给出小数连接数和缺乏依据的每来源流量。
+
+### v0.33.0 · UDP 会话复用和并发建联
+
+- 独立工作树 `codex/ai-evolution` 起点为 `85c9bd7d`，开工时干净。本地 `master` 与 `origin/master` 同为 `91bd4909`。按 L2 核验。先更新参考快照，再优化 Smart 与 UDP 分发，不修改桌面端、CI、公开接口、配置及协议格式。
+- 两个参考工作树均干净，核对各自远端分支头后只做快进。clash-rs master 从 `b6f4f7bd` 到 `624b4265`（15 个提交），meow-rs main 从 `1e6664b1` 到 `058db74f`（10 个提交）。ref-mihomo 保持 `95492550`。更新子模块指针本身不改变运行时。
+- 验收覆盖已有 UDP 关联减少重复评分、成员失效后重新选择、慢建联不阻塞其他流、同一流保序、在途工作有界及关闭时取消。沿用现有全锥 NAT 键、网络代次和诊断记录，验证默认与精简组合。
+- 在 macOS arm64、Rust 1.100.1 下执行 `cargo test --offline --locked -p clash-lib --lib -- app::dispatcher:: proxy::group::smart:: proxy::group::selector:: app::remote_content_manager::tests:: --test-threads=3`，基线通过 113 项。使用临时 CARGO_TARGET_DIR，测试与开发配置关闭调试信息。
+
+#### 已有 Smart 关联
+
+借鉴 meow-rs 的 `meow-tunnel/src/udp.rs` 命中会话优先机制。保留本地路由、提供者触达与去重、Smart 组实例、成员位置、弱引用及嵌套 UDP 能力检查。仅对已固定的成员按本组探测 URL、时效和显式健康状态查活，共用全组候选的取值逻辑。健康且可用时省去该组候选向量和其余成员的评分。失效或首次选择仍使用全组逻辑。提供者收集与去重仍随成员数增长。
+
+- 新增回归在原版观察到未选中成员的名字读取两次，优化后仅保留一次去重读取。覆盖探测目标冲突、过期、显式覆盖、同名替换、位置变化和空组。上节默认命令 115 项通过，`cargo test --offline --locked -p clash-lib --lib --no-default-features -- app::dispatcher:: proxy::group::smart:: proxy::group::selector:: --test-threads=3` 109 项通过。`cargo fmt --all -- --check` 通过。
+- 隔离副本在 selector 的 path_selection_tests 中插入同一临时测量函数。使用 `cargo test --offline --locked -p clash-lib --lib --config 'profile.test.package.clash-lib.opt-level=1' -- proxy::group::selector::path_selection_tests::smart_reused_udp_workload --exact --nocapture`。每个成员 4 个探测 URL，固定最后一个成员，循环调用 PinnedOutbound::capture_for_udp_packet。每轮 36 批，每批 16384 / 成员数次，略过前 5 批预热。新旧二进制交错各 8 轮，取各轮批平均耗时中位数的中位数。8、64、512 个成员分别从 1.779、9.267、69.739 微秒降到 1.222、4.451、30.276 微秒。只测复用选择，不含协议转发或公网。
+
+#### 并发建联与 Socket 复用
+
+在 `478aa4bf` 上先运行 `cargo test --offline --locked -p clash-lib --lib -- udp_concurrency_tests:: --test-threads=4`，慢拨号和慢 DNS 两个反例均使另一条流等待超过 3 秒。改动后两项通过。
+
+- 沿用 clash-rs `624b4265` 的 RouteKey、FuturesUnordered、单流 FIFO 和 `single_udp_destination` 接口。每个入站最多等待 256 条流，每条最多额外排 32 包，另限制等待载荷的分配容量合计 4 MiB，单次挂起的处理限时 30 秒。满载时丢弃多余等待包，超时或失败后清除该流积压，新包可重新建联。关闭入站取消在途工作。保留本地强制路径等拒绝逻辑。
+- 现成会话直接轮询发送流程，复用 future 存储，不为每包生成任务、UUID 或诊断路由字符串。跨目标共用的同一 Socket 只允许一笔拨号，等待者重新读取已发布的发送端和实测路径。保留每包规则、fake-IP、Smart、路径检查，未搬入上游 10 秒路由缓存。未交付的包在切网或已观察到 GLOBAL 切换后最多重试 3 次。
+- 复用键包含客户端、节点实例、出口路径和网卡。AnyTLS 和普通 VLESS 按目标隔离，XUDP 逐包选址。Relay 的末跳可以动态变化，为避免复用时唤醒嵌套提供者，保守地按目标隔离，可能多用 Socket。按客户端与出站限制固定目标会话数量为 256，超限时淘汰最久未用的会话。未引入依赖或配置项，出站 trait 增加了带默认实现的方法。
+- 通过 `cargo test --offline --locked -p clash-lib --lib -- proxy::group:: app::dispatcher:: app::remote_content_manager:: proxy::socks:: app::outbound::manager::tests::temporary_udp_relays static_groups_probe_the_configured_target protected_candidate_file_provider_health_check_has_no_precommit_egress smart_group_parses app::api::handlers::probes:: app::api::handlers::diagnostics:: --test-threads=3` 共 263 项，含 15 项新增调度、并发、恢复及容量测试。通过 `cargo fmt --all -- --check` 和 `cargo clippy --offline --locked -p clash-lib --all-targets --all-features -- -D warnings`。验证时修正了冗余 return 和新增测试闭包的生命周期，未降低 lint。
+
+#### 复用后的回包和空闲清理
+
+在未修正的隔离副本运行 `cargo test --offline --locked -p clash-lib --lib --features trojan -- setup_limits_count shared_trojan_socket_preserves unmatched_reply_falls_back reply_traffic_keeps --test-threads=2`。容量限制通过，另三例复现了回包来源固定为首个目标、未匹配 IP 被归为最后的目标、只收包时会话过期。复用 clash-rs `relay_udp_session` 的精确匹配与单目标回退规则、`TrojanUdpCodec` 的帧来源及 IPv4 映射地址归一化。保留现有帧解析器和线格式。混合 fake-IP 与普通 IP 时不猜测未命中的 IP 来源。参考上游双向活动语义，直接在原有每秒清理时检查 TrackedDatagram 下载计数，避免逐包增加时钟读取和原子写入。仅有零字节回包不会刷新计数，过期判断有约一轮扫描的粒度。
+
+本机完成以下定向检查，各组合存在重叠。隔离副本全功能构建初次缺少 Dashboard 资源，改在有现成资源的实际工作树核验全功能组合。去掉 XUDP 测试的一次多余克隆后格式和 Clippy 均通过。依赖清单仍有已有的 Cargo 警告。
+
+- 默认 265 项，`cargo test --offline --locked -p clash-lib --lib -- proxy::group:: app::dispatcher:: app::remote_content_manager:: proxy::socks:: app::outbound::manager::tests::temporary_udp_relays static_groups_probe_the_configured_target protected_candidate_file_provider_health_check_has_no_precommit_egress smart_group_parses app::api::handlers::probes:: app::api::handlers::diagnostics:: --test-threads=3`。
+- 精简 126 项，`cargo test --offline --locked -p clash-lib --lib --no-default-features -- app::dispatcher:: proxy::group::smart:: proxy::group::selector:: --test-threads=3`。
+- 单独 Trojan 3 项，`cargo test --offline --locked -p clash-lib --no-default-features --features trojan --lib -- proxy::trojan::datagram:: --test-threads=2`。
+- 全功能 146 项，`cargo test --offline --locked -p clash-lib --lib --all-features -- app::dispatcher:: proxy::group::smart:: proxy::group::selector:: proxy::group::relay:: proxy::vless::xudp:: proxy::anytls::inbound::datagram:: proxy::trojan::datagram:: --test-threads=3`。
+- Controller、连接链和 Direct UDP 集成 30 项，`cargo test --offline --locked -p clash-lib --test direct_udp_integration_tests --test api_delay_tests --test api_selector_tests --test api_provider_tests --test api_probe_tests --test connection_chain_tests -- --test-threads=1`。
+- Shadowsocks 多目标和会话隔离 2 项，`cargo test --offline --locked -p clash-lib --features shadowsocks --test shadowsocks_integration_tests -- integration_test_shadowsocks_udp_multi_target integration_test_shadowsocks_udp_session_isolation --test-threads=1`。
+- AnyTLS、Trojan、VLESS 本机回环 4 项，含同一客户端按 A、B、A 收发，`cargo test --offline --locked -p clash-lib --features anytls,trojan --test anytls_integration_tests --test trojan_integration_tests --test vless_explain_integration_tests -- integration_test_anytls_udp integration_test_trojan_udp integration_test_vless_tls_udp --test-threads=1`。
+- `cargo fmt --all -- --check`、`cargo clippy --offline --locked -p clash-lib --all-targets --all-features -- -D warnings`、`cargo check --offline --locked --workspace`、`git diff --check` 通过。
+
+隔离副本对比 `478aa4bf` 和本轮 UDP 修改。统一使用内存 Wire 和单线程 Tokio，插入相同的临时测量函数运行 `cargo test --offline --locked -p clash-lib --lib --config 'profile.test.package.clash-lib.opt-level=1' -- udp_dispatch_ab_bench --nocapture --test-threads=1`。使用同一源与目标每批 32 个单字节包，预热 32 批后测量 511 批，校验每包顺序和内容。新旧二进制交错各 12 轮，取各轮分位数的中位数。批次均摊每包 P50 从 6.155 降到 5.747 微秒，P95 从 10.299 降到 9.290 微秒。短轮次 P95 曾有波动。每轮另做 7 次慢建联，延迟一个源 100 毫秒，另一源首包等待中位数从 102.247 降到 0.084 毫秒，两条流均收到且没有重复。这些数据只衡量本机内存分发。
+
+下一步在 Linux 上实测真实 UDP 并发、丢包和长时间内存占用，复核 Windows 及特权 TUN 切网。本轮没有运行这些检查、Docker 吞吐、外部服务互操作或完整工作区测试。若回退，按回包与清理、并发分发、Smart 复用的逆开发顺序撤回相应提交，参考快照可独立保留。
+
+#### 复核修正与最终回归
+
+独立复核在 `fc2c3c8b` 指出两项遗漏。在隔离副本中，`cargo test --offline --locked -p clash-lib --lib --features trojan -- supersedes_old_fake_ip_for_same_peer --test-threads=2` 两项失败，先访问 fake-IP 再直接访问同一 IP 或域名时，仍沿用旧映射。直发现在清除同一对端的旧别名。测试覆盖两种解析模式下从别名到直接地址再回到别名。多个别名若同时指向完全相同的线端地址，UDP 本身无法区分延迟回包对应哪次请求，仍按该对端最近的请求还原。
+
+`cargo test --offline --locked -p clash-lib --lib --features anytls -- domain_target_uses_the_session_source invalid_source_does_not_end --test-threads=2` 两项失败，复现了 AnyTLS 将目标当来源及域名来源导致转发任务退出。现对齐 clash-rs `UotCodec` 的元数据，空包和普通包都带真实客户端、目的地址和已认证的入站用户，保持原有固定目标帧格式。调度器仅在入站校验一次来源，异常的非 IP 来源单包丢弃。隔离验证 `cargo test --offline --locked -p clash-lib --lib --features anytls -- proxy::anytls::inbound::datagram:: app::dispatcher::dispatcher_impl::udp_ --test-threads=4` 共 29 项通过。
+
+按上节同一组命令完整重跑，默认 268、精简 129、全功能 150、单独 Trojan 3、集成 30、Shadowsocks 2、AnyTLS / Trojan / VLESS 4 项均通过。格式、全功能 Clippy、工作区编译及 diff 检查通过。全功能测试二进制以 `app::dispatcher::dispatcher_impl::udp_concurrency_tests:: app::dispatcher::dispatcher_impl::udp_dispatch:: --test-threads=8` 连跑 25 轮，每轮 20 项通过。
+
+使用上节相同的旧版基线、夹具与 12 轮流程重新测量修正后的代码。批次均摊每包 P50 为 6.000 → 5.663 微秒，P95 为 10.289 → 9.503 微秒，慢流存在时另一源的首包等待中位数为 102.981 → 0.116 毫秒。修正的回退顺序在上节各步之前，未覆盖的平台、外部互操作和压力场景保持不变。

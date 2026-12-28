@@ -127,6 +127,11 @@ pub trait OutboundHandler: Sync + Send + Unpin + DialWithConnector + Debug {
         false
     }
 
+    /// Whether each datagram must use the destination selected at dial time.
+    fn single_udp_destination(&self) -> bool {
+        false
+    }
+
     /// whether the outbound handler supports UDP
     async fn support_udp(&self) -> bool {
         false

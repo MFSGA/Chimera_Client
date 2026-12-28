@@ -1370,6 +1370,129 @@ mod path_selection_tests {
     }
 
     #[tokio::test]
+    async fn smart_live_udp_reuse_skips_other_member_scores() {
+        #[derive(Debug, Default)]
+        struct Other(AtomicUsize);
+        impl DialWithConnector for Other {}
+        #[async_trait]
+        impl OutboundHandler for Other {
+            fn name(&self) -> &str {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                "other"
+            }
+            fn proto(&self) -> OutboundType {
+                OutboundType::Vless
+            }
+            async fn connect_stream(
+                &self,
+                _: &Session,
+                _: ThreadSafeDNSResolver,
+            ) -> io::Result<BoxedChainedStream> {
+                unreachable!()
+            }
+            async fn connect_datagram(
+                &self,
+                _: &Session,
+                _: ThreadSafeDNSResolver,
+            ) -> io::Result<BoxedChainedDatagram> {
+                unreachable!()
+            }
+        }
+
+        let manager = ProxyManager::new(Arc::new(NoopResolver), None);
+        let other = Arc::new(Other::default());
+        let group = learning_group(
+            "smart",
+            vec![smart_node("A", true), other.clone()],
+            &manager,
+        );
+        let udp = Session {
+            network: crate::session::Network::Udp,
+            ..Session::default()
+        };
+        let first =
+            PinnedOutbound::capture_for_udp_packet(group.clone(), &udp, None)
+                .await
+                .unwrap();
+        let active = first.feedback.udp_choices().unwrap();
+        other.0.store(0, Ordering::Relaxed);
+        let next =
+            PinnedOutbound::capture_for_udp_packet(group, &udp, Some(&active))
+                .await
+                .unwrap();
+        assert!(Arc::ptr_eq(&first.handler, &next.handler));
+        // Provider deduplication reads every name once. A second read
+        // would look up the unrelated member in the health registry.
+        assert_eq!(other.0.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn smart_live_udp_reuse_respects_probe_target_and_member_identity() {
+        use crate::proxy::group::smart;
+        let manager = ProxyManager::new(Arc::new(NoopResolver), None);
+        let a = smart_node("A", true);
+        let b = smart_node("B", true);
+        let provider = provider_for(vec![a.clone(), b.clone()]);
+        let target = "https://one.example/";
+        let other = "https://two.example/";
+        let mut opts = smart::HandlerOptions {
+            name: "smart".into(),
+            udp: true,
+            ..Default::default()
+        };
+        opts.common_opts.url = Some(target.into());
+        let group: AnyOutboundHandler = Arc::new(smart::Handler::new(
+            opts,
+            0,
+            vec![provider.clone()],
+            manager.clone(),
+        ));
+        let udp = Session {
+            network: crate::session::Network::Udp,
+            ..Session::default()
+        };
+        let first =
+            PinnedOutbound::capture_for_udp_packet(group.clone(), &udp, None)
+                .await
+                .unwrap();
+        assert!(Arc::ptr_eq(&first.handler, &a));
+        let active = first.feedback.udp_choices().unwrap();
+        let reuse = || {
+            PinnedOutbound::capture_for_udp_packet(
+                group.clone(),
+                &udp,
+                Some(&active),
+            )
+        };
+        let report =
+            |url, alive| manager.report_delay_for_url("A", url, alive, None);
+
+        // The latest URL and the group's own target disagree in both directions.
+        report(target, false).await;
+        report(other, true).await;
+        assert_eq!(reuse().await.unwrap().handler.name(), "B");
+        report(target, true).await;
+        report(other, false).await;
+        assert_eq!(reuse().await.unwrap().handler.name(), "A");
+        tokio::time::advance(Duration::from_secs(901)).await;
+        assert_eq!(reuse().await.unwrap().handler.name(), "B");
+
+        // B now wins a fresh selection. Only the original slot and instance
+        // together can retain A across this change.
+        manager.report_alive("A", true).await;
+        manager
+            .report_delay_for_url("B", target, true, Some(Duration::from_millis(1)))
+            .await;
+        assert!(Arc::ptr_eq(&reuse().await.unwrap().handler, &a));
+        provider.write().await.nodes = vec![smart_node("A", true), b.clone()];
+        assert_eq!(reuse().await.unwrap().handler.name(), "B");
+        provider.write().await.nodes = vec![b, a];
+        assert_eq!(reuse().await.unwrap().handler.name(), "B");
+        provider.write().await.nodes.clear();
+        assert!(reuse().await.is_err());
+    }
+
+    #[tokio::test]
     async fn smart_live_udp_rechecks_nested_health_on_reuse() {
         let manager = ProxyManager::new(Arc::new(NoopResolver), None);
         let child = learning_group(

@@ -543,13 +543,13 @@ mod tests {
         );
         let mut first = BytesMut::new();
         datagram
-            .write_packet(&packet(b"dns", destination.clone()))
+            .write_packet(&packet(b"dns", destination))
             .expect("first frame");
         first.extend_from_slice(&datagram.write_buf);
 
         let mut followup = BytesMut::new();
         datagram
-            .write_packet(&packet(b"next", destination))
+            .write_packet(&packet(b"next", "203.0.113.8:53".parse().unwrap()))
             .expect("follow-up frame");
         followup.extend_from_slice(&datagram.write_buf);
 
@@ -580,7 +580,7 @@ mod tests {
                 203,
                 0,
                 113,
-                7,
+                8,
                 0,
                 4,
                 b'n',
@@ -603,7 +603,9 @@ mod tests {
                 .expect("frame length should parse")
                 .expect("complete frame");
             assert_eq!(length, frame.len());
-            match decode_frame(&frame, &destination).expect("response frame") {
+            match decode_frame(&frame, &SocksAddr::any_ipv4())
+                .expect("response frame")
+            {
                 super::DecodedFrame::Packet(decoded) => {
                     assert_eq!(decoded.src_addr, destination);
                     assert_eq!(decoded.data, b"reply");

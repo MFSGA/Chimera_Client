@@ -12,13 +12,12 @@ use tracing::{debug, trace};
 use tokio::io::{AsyncReadExt, AsyncWrite};
 
 use crate::{
-    proxy::{AnyStream, datagram::UdpPacket},
+    proxy::{AnyStream, datagram::UdpPacket, utils::ToCanonical},
     session::{SocksAddr, SocksAddrType},
 };
 
 pub struct OutboundDatagramTrojan {
     inner: AnyStream,
-    remote_addr: SocksAddr,
 
     state: ReadState,
     read_buf: BytesMut,
@@ -29,10 +28,9 @@ pub struct OutboundDatagramTrojan {
 }
 
 impl OutboundDatagramTrojan {
-    pub fn new(inner: AnyStream, remote_addr: SocksAddr) -> Self {
+    pub fn new(inner: AnyStream) -> Self {
         Self {
             inner,
-            remote_addr,
 
             read_buf: BytesMut::new(),
             state: ReadState::Atyp,
@@ -177,7 +175,6 @@ impl Stream for OutboundDatagramTrojan {
         let Self {
             ref mut read_buf,
             ref mut inner,
-            ref remote_addr,
             ref mut state,
             ..
         } = *self;
@@ -382,8 +379,15 @@ impl Stream for OutboundDatagramTrojan {
 
                             return Poll::Ready(Some(UdpPacket {
                                 data: data.to_vec(),
-                                src_addr: remote_addr.clone(),
-                                dst_addr: addr,
+                                // As in clash-rs TrojanUdpCodec, the frame
+                                // identifies the peer, even on a shared socket.
+                                src_addr: match addr {
+                                    SocksAddr::Ip(addr) => {
+                                        addr.to_canonical().into()
+                                    }
+                                    domain => domain,
+                                },
+                                dst_addr: SocksAddr::any_ipv4(),
                                 inbound_user: None,
                             }));
                         }
@@ -461,7 +465,7 @@ mod tests {
             chunk_size: 3,
         });
         let remote_addr: SocksAddr = "1.1.1.1:443".parse().unwrap();
-        let mut sink = OutboundDatagramTrojan::new(stream, remote_addr.clone());
+        let mut sink = OutboundDatagramTrojan::new(stream);
 
         let dst_addr: SocksAddr = "8.8.8.8:53".parse().unwrap();
         let payload = b"hello trojan udp payload with enough length";
@@ -479,10 +483,8 @@ mod tests {
     async fn test_trojan_datagram_roundtrip() {
         let (client_io, server_io) = tokio::io::duplex(4096);
         let remote_addr: SocksAddr = "1.1.1.1:443".parse().unwrap();
-        let mut client =
-            OutboundDatagramTrojan::new(Box::new(client_io), remote_addr.clone());
-        let mut server =
-            OutboundDatagramTrojan::new(Box::new(server_io), remote_addr.clone());
+        let mut client = OutboundDatagramTrojan::new(Box::new(client_io));
+        let mut server = OutboundDatagramTrojan::new(Box::new(server_io));
 
         let dst_addr: SocksAddr = "8.8.8.8:53".parse().unwrap();
         let test_payload = b"roundtrip trojan udp packet data";
@@ -497,7 +499,33 @@ mod tests {
 
         let received = server.next().await.expect("should receive packet");
         assert_eq!(received.data, test_payload);
-        assert_eq!(received.dst_addr, dst_addr);
-        assert_eq!(received.src_addr, remote_addr);
+        assert_eq!(received.src_addr, dst_addr);
+        assert_eq!(received.dst_addr, SocksAddr::any_ipv4());
+    }
+
+    #[tokio::test]
+    async fn shared_trojan_socket_preserves_each_reply_source() {
+        let (client, server) = tokio::io::duplex(4096);
+        let first: SocksAddr = "192.0.2.1:53".parse().unwrap();
+        let mut sender = OutboundDatagramTrojan::new(Box::new(client));
+        let mut receiver = OutboundDatagramTrojan::new(Box::new(server));
+        for address in [
+            "192.0.2.1:53",
+            "[::ffff:192.0.2.2]:443",
+            "dns.test:853",
+            "[2001:db8::1]:8443",
+        ] {
+            let addr: SocksAddr = address.parse().unwrap();
+            sender
+                .send(UdpPacket::new(vec![1], first.clone(), addr))
+                .await
+                .unwrap();
+            let packet = receiver.next().await.unwrap();
+            let expected = match address {
+                "[::ffff:192.0.2.2]:443" => "192.0.2.2:443",
+                other => other,
+            };
+            assert_eq!(packet.src_addr, expected.parse::<SocksAddr>().unwrap());
+        }
     }
 }

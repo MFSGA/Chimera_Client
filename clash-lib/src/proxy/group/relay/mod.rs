@@ -137,6 +137,12 @@ impl OutboundHandler for Handler {
         OutboundType::Relay
     }
 
+    // A dynamic final hop may bind the destination. Do not select or wake
+    // nested members just to classify an existing association.
+    fn single_udp_destination(&self) -> bool {
+        true
+    }
+
     async fn support_udp(&self) -> bool {
         for proxy in self.get_proxies(false).await {
             match proxy.support_connector().await {

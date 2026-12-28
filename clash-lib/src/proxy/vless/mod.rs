@@ -338,6 +338,10 @@ impl OutboundHandler for Handler {
         OutboundType::Vless
     }
 
+    fn single_udp_destination(&self) -> bool {
+        !self.xudp
+    }
+
     async fn support_udp(&self) -> bool {
         self.opts.udp
             && (self.opts.encryption.is_none() || cfg!(feature = "vless-encryption"))

@@ -182,6 +182,47 @@ impl ProxyManager {
             })
     }
 
+    fn smart_candidate<'a>(
+        name: &'a str,
+        state: Option<&ProxyState>,
+        target: &Option<String>,
+        now: tokio::time::Instant,
+    ) -> Candidate<'a> {
+        let (observed, adjusted_delay, penalty) = state
+            .and_then(|s| match target {
+                Some(_) => s.delay_history.get(target).map(|h| &h.quality),
+                None => Some(&s.latest_quality),
+            })
+            .map_or((None, None, 0), |quality| quality.score(now));
+        Candidate {
+            name,
+            alive: state.is_none_or(|s| {
+                s.explicit_alive
+                    .or(observed)
+                    .unwrap_or_else(|| s.alive.load(Ordering::Relaxed))
+            }),
+            adjusted_delay,
+            penalty: u32::from(penalty),
+        }
+    }
+
+    // A live UDP association needs just its member's health, with the
+    // same target, expiry and explicit overrides as a fresh selection.
+    pub(crate) async fn smart_member_alive(
+        &self,
+        name: &str,
+        target: &Option<String>,
+    ) -> bool {
+        let states = self.proxy_state.read().await;
+        Self::smart_candidate(
+            name,
+            states.get(name),
+            target,
+            tokio::time::Instant::now(),
+        )
+        .alive
+    }
+
     // One read lock for the group. Configured targets never borrow latency
     // from a different URL. Without a target use the last probe's own score.
     pub(crate) async fn smart_candidates<'a>(
@@ -194,23 +235,12 @@ impl ProxyManager {
         let now = tokio::time::Instant::now();
         for proxy in proxies {
             let name = proxy.name();
-            let state = states.get(name);
-            let (observed, adjusted_delay, penalty) = state
-                .and_then(|s| match target {
-                    Some(_) => s.delay_history.get(target).map(|h| &h.quality),
-                    None => Some(&s.latest_quality),
-                })
-                .map_or((None, None, 0), |quality| quality.score(now));
-            candidates.push(Candidate {
+            candidates.push(Self::smart_candidate(
                 name,
-                alive: state.is_none_or(|s| {
-                    s.explicit_alive
-                        .or(observed)
-                        .unwrap_or_else(|| s.alive.load(Ordering::Relaxed))
-                }),
-                adjusted_delay,
-                penalty: u32::from(penalty),
-            });
+                states.get(name),
+                target,
+                now,
+            ));
         }
         candidates
     }

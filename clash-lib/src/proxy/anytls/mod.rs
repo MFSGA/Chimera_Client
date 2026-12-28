@@ -392,6 +392,10 @@ impl OutboundHandler for Handler {
         OutboundType::Anytls
     }
 
+    fn single_udp_destination(&self) -> bool {
+        true
+    }
+
     async fn support_udp(&self) -> bool {
         self.opts.udp
     }

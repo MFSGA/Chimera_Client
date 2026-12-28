@@ -244,7 +244,7 @@ impl OutboundHandler for Handler {
             crate::app::runtime_state::TrafficKind::ProxyUdp,
         );
 
-        let d = OutboundDatagramTrojan::new(stream, sess.destination.clone());
+        let d = OutboundDatagramTrojan::new(stream);
 
         let chained = ChainedDatagramWrapper::new_with_network_path_id(
             d,

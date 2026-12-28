@@ -1,3 +1,7 @@
+#[cfg(test)]
+mod udp_concurrency_tests;
+mod udp_dispatch;
+
 use futures::{SinkExt, StreamExt};
 use std::{
     collections::HashMap,
@@ -1508,31 +1512,19 @@ impl Dispatcher {
         // for one source must not end the listener for all other clients.
         let shared_tunnel = sess.typ == crate::session::Type::Tunnel;
         let mut t1 = tokio::spawn(async move {
-            let mut smart_in_use = false;
-            let mut pending_retry = None;
-            let mut stale_retries = 0;
-            loop {
-                let mut packet = match pending_retry.take() {
-                    Some(packet) => packet,
-                    None => {
-                        stale_retries = 0;
-                        let Some(packet) = local_r.next().await else {
-                            break;
-                        };
-                        packet
-                    }
-                };
+            use udp_dispatch::{Association, Outcome};
+            let smart_in_use = std::sync::atomic::AtomicBool::new(false);
+            let dispatch = async |packet: UdpPacket,
+                                  source: SocketAddr,
+                                  has_capacity: bool| {
                 let packet_generation =
                     outbound_handle_guard.generation.load(Ordering::Acquire);
                 let mut sess = sess.clone();
 
-                // SS2022 and dual-stack UDP inbounds can surface IPv4 targets as
-                // IPv4-mapped IPv6. Keep the canonical IP before fake-IP reverse
-                // lookup may replace the destination with a domain.
+                // The scheduler canonicalizes IPv4-mapped destinations before
+                // choosing a queue. Keep the real IP for fake-IP restoration.
                 if let SocksAddr::Ip(addr) = &packet.dst_addr {
-                    let canonical = addr.to_canonical();
-                    packet.dst_addr = SocksAddr::Ip(canonical);
-                    sess.resolved_ip = Some(canonical.ip());
+                    sess.resolved_ip = Some(addr.ip());
                 }
                 if !resolver.ipv6()
                     && packet.dst_addr.ip().is_some_and(|ip| ip.is_ipv6())
@@ -1542,14 +1534,11 @@ impl Dispatcher {
                         "dropping UDP packet because IPv6 is disabled"
                     );
                     if shared_tunnel {
-                        continue;
+                        return Outcome::Failed;
                     }
-                    break;
+                    return Outcome::Stop;
                 }
 
-                // Keep an Explain identity for failures that happen before
-                // destination restoration and route selection.
-                let explain_flow_id = uuid::Uuid::new_v4();
                 let explain_versions_at_start = explain_versions_from_status(
                     network_status.as_ref(),
                     packet_generation,
@@ -1572,7 +1561,7 @@ impl Dispatcher {
                         store_path_decision(
                             network_status.as_ref(),
                             dispatch_failure_record(
-                                explain_flow_id,
+                                uuid::Uuid::new_v4(),
                                 explain_versions_at_start,
                                 versions_at_failure,
                                 not_evaluated_route(),
@@ -1587,14 +1576,14 @@ impl Dispatcher {
                             "dropping flow with fake-IP destination because its domain mapping is missing: {}",
                             sess
                         );
-                        continue;
+                        return Outcome::Failed;
                     }
                 };
 
                 // for TUN or Tproxy, we need the original destination address
                 let orig_dest = packet.dst_addr.clone();
-                sess.source = packet.src_addr.clone().must_into_socket_addr();
-                sess.destination = dest.clone();
+                sess.source = source;
+                sess.destination = dest;
                 sess.inbound_user = packet.inbound_user.clone();
                 let mode = mode.read().await.effective;
                 let process_destination = orig_dest.clone().try_into_socket_addr();
@@ -1629,12 +1618,12 @@ impl Dispatcher {
                     (None, RunMode::Direct) => (PROXY_DIRECT, None),
                 };
 
-                let rule_summary = rule_summary(rule.map(Box::as_ref));
-                // A rejected UDP association also needs an Explain record;
-                // successful associations reuse this ID in TrackedDatagram.
-                let requested_route = crate::app::flow::RouteDecision {
+                // Reused sockets already have a flow ID. Only allocate an
+                // Explain record for setup or a failed routing decision.
+                let summarize_rule = || rule_summary(rule.map(Box::as_ref));
+                let requested_route = || crate::app::flow::RouteDecision {
                     outbound: outbound_name.to_owned(),
-                    rule: Some(rule_summary.clone()),
+                    rule: Some(summarize_rule()),
                 };
 
                 if let Err(err) = crate::app::router::apply_rule_interface(
@@ -1651,10 +1640,10 @@ impl Dispatcher {
                     store_path_decision(
                         network_status.as_ref(),
                         dispatch_failure_record(
-                            explain_flow_id,
+                            uuid::Uuid::new_v4(),
                             explain_versions_at_start,
                             versions_at_failure,
-                            requested_route,
+                            requested_route(),
                             &sess.destination,
                             "ruleInterfaceResolutionFailed",
                             err.to_string(),
@@ -1663,22 +1652,16 @@ impl Dispatcher {
                     .await;
                     warn!(error = %err, "dropping UDP packet because the rule-selected interface is unavailable");
                     if shared_tunnel {
-                        continue;
+                        return Outcome::Failed;
                     }
-                    break;
+                    return Outcome::Stop;
                 }
 
-                let requested_outbound_name = outbound_name.to_string();
-
-                let remote_receiver_w = remote_receiver_w.clone();
-
-                let mgr = outbound_manager.clone();
+                let requested_outbound_name = outbound_name;
+                let mgr = &outbound_manager;
                 let selected = match select_outbound_for_flow(
-                    &requested_outbound_name,
-                    |name| {
-                        let mgr = mgr.clone();
-                        async move { mgr.get_outbound_for_new_flow(&name).await }
-                    },
+                    requested_outbound_name,
+                    |name| async move { mgr.get_outbound_for_new_flow(&name).await },
                 )
                 .await
                 {
@@ -1692,10 +1675,10 @@ impl Dispatcher {
                         store_path_decision(
                             network_status.as_ref(),
                             dispatch_failure_record(
-                                explain_flow_id,
+                                uuid::Uuid::new_v4(),
                                 explain_versions_at_start,
                                 versions_at_failure,
-                                requested_route.clone(),
+                                requested_route(),
                                 &sess.destination,
                                 "outboundNotFound",
                                 format!(
@@ -1705,7 +1688,7 @@ impl Dispatcher {
                         )
                         .await;
                         warn!(requested_outbound = %requested_outbound_name, "configured outbound is missing; dropping UDP packet without DIRECT fallback");
-                        continue;
+                        return Outcome::Failed;
                     }
                     Err(error) => {
                         let versions_at_failure = explain_versions_from_status(
@@ -1716,10 +1699,10 @@ impl Dispatcher {
                         store_path_decision(
                             network_status.as_ref(),
                             dispatch_failure_record(
-                                explain_flow_id,
+                                uuid::Uuid::new_v4(),
                                 explain_versions_at_start,
                                 versions_at_failure,
-                                requested_route.clone(),
+                                requested_route(),
                                 &sess.destination,
                                 "outboundPoolNotReady",
                                 error.to_string(),
@@ -1727,7 +1710,7 @@ impl Dispatcher {
                         )
                         .await;
                         warn!(requested_outbound = %requested_outbound_name, error = %error, "could not select outbound for UDP flow");
-                        continue;
+                        return Outcome::Failed;
                     }
                 };
                 let track_global_selector = (fixed_outbound.is_none()
@@ -1751,10 +1734,10 @@ impl Dispatcher {
                         store_path_decision(
                             network_status.as_ref(),
                             dispatch_failure_record(
-                                explain_flow_id,
+                                uuid::Uuid::new_v4(),
                                 explain_versions_at_start,
                                 versions_at_failure,
-                                requested_route.clone(),
+                                requested_route(),
                                 &sess.destination,
                                 kind,
                                 error.to_string(),
@@ -1765,13 +1748,15 @@ impl Dispatcher {
                 // The root pointer is only a lookup hint. The Smart lane
                 // and member identities are checked against live candidates.
                 let root = Arc::as_ptr(&selected.handler).addr();
-                let active = if smart_in_use && is_dynamic_group {
-                    outbound_handle_guard
-                        .smart_choices(sess.source, root, packet_generation)
-                        .await
-                } else {
-                    None
-                };
+                let mut selector_epoch = outbound_handle_guard.selector_epoch();
+                let active =
+                    if is_dynamic_group && smart_in_use.load(Ordering::Relaxed) {
+                        outbound_handle_guard
+                            .smart_choices(sess.source, root, packet_generation)
+                            .await
+                    } else {
+                        None
+                    };
                 let mut pinned =
                     match crate::proxy::group::selector::PinnedOutbound::capture_for_udp_packet(
                         selected.handler,
@@ -1784,15 +1769,25 @@ impl Dispatcher {
                         Err(error) => {
                             record_selection_failure("outboundGroupSelectionFailed", &error).await;
                             warn!(requested_outbound = %requested_outbound_name, error = %error, "could not capture selector's outbound for UDP flow");
-                            continue;
+                            return Outcome::Failed;
                         }
                     };
+                if selector_epoch != outbound_handle_guard.selector_epoch() {
+                    return Outcome::Retry(packet);
+                }
                 if track_global_selector {
                     let selection_identity = pinned.selection_identity();
-                    if outbound_handle_guard
-                        .observe_global_selector_selection(selection_identity)
+                    let Some(changed) = outbound_handle_guard
+                        .observe_global_selector_selection(
+                            selection_identity,
+                            selector_epoch,
+                        )
                         .await
-                    {
+                    else {
+                        return Outcome::Retry(packet);
+                    };
+                    if changed {
+                        selector_epoch = outbound_handle_guard.selector_epoch();
                         debug!(
                             outbound_name = %pinned.handler.name(),
                             "retired UDP associations after GLOBAL selector change"
@@ -1806,7 +1801,7 @@ impl Dispatcher {
                 {
                     record_selection_failure("outboundPoolNotReady", &error).await;
                     warn!(requested_outbound = %requested_outbound_name, actual_outbound = pinned.handler.name(), error = %error, "outbound pool is not safe for new UDP flow");
-                    continue;
+                    return Outcome::Failed;
                 }
                 let handler = &pinned.handler;
                 let outbound_name = if is_dynamic_group {
@@ -1821,9 +1816,9 @@ impl Dispatcher {
                     selected.effective_name
                 };
 
-                let explain_route = crate::app::flow::RouteDecision {
+                let explain_route = || crate::app::flow::RouteDecision {
                     outbound: outbound_name.clone(),
-                    rule: Some(rule_summary.clone()),
+                    rule: Some(summarize_rule()),
                 };
                 let mut connect_sess = sess.clone();
                 Self::maybe_resolve_proxy_destination_locally(
@@ -1913,7 +1908,6 @@ impl Dispatcher {
                     packet_generation,
                 )
                 .await;
-                let source = packet.src_addr.clone().must_into_socket_addr();
                 let mut path_selection = None;
                 let mut path_failure = None;
                 let mut path_decision_cache_hit = false;
@@ -1963,7 +1957,7 @@ impl Dispatcher {
                                 store_path_decision(
                                     network_status.as_ref(),
                                     crate::app::flow::PathDecisionRecord {
-                                        flow_id: explain_flow_id,
+                                        flow_id: uuid::Uuid::new_v4(),
                                         config_version: explain_versions_at_start.0,
                                         config_version_at_completion:
                                             (current_versions.0
@@ -1973,7 +1967,7 @@ impl Dispatcher {
                                         network_version: current_versions.2,
                                         operation_id: explain_versions_at_start.3,
                                         outcome: crate::app::flow::PathExecutionOutcome::StaleNetworkDiscarded,
-                                        route: explain_route.clone(),
+                                        route: explain_route(),
                                         destination: Some(sess.destination.to_string()),
                                         candidate_paths: Vec::new(),
                                         selected_path: None,
@@ -1998,7 +1992,7 @@ impl Dispatcher {
                                     observed_policy_generation = selection.policy_generation,
                                     "dropping UDP packet because path decision became stale"
                                 );
-                                continue;
+                                return Outcome::Failed;
                             }
                             Ok(None) => {}
                             Err(error) => {
@@ -2037,7 +2031,7 @@ impl Dispatcher {
                     store_path_decision(
                         network_status.as_ref(),
                         crate::app::flow::PathDecisionRecord {
-                            flow_id: explain_flow_id,
+                            flow_id: uuid::Uuid::new_v4(),
                             config_version: explain_versions_at_start.0,
                             config_version_at_completion: (current_versions.0
                                 != explain_versions_at_start.0)
@@ -2046,7 +2040,7 @@ impl Dispatcher {
                             network_version: current_versions.2,
                             operation_id: explain_versions_at_start.3,
                             outcome,
-                            route: explain_route.clone(),
+                            route: explain_route(),
                             destination: Some(sess.destination.to_string()),
                             candidate_paths: planning_error.candidate_paths.clone(),
                             selected_path: None,
@@ -2066,13 +2060,13 @@ impl Dispatcher {
                         "dropping UDP packet because required network path is unavailable"
                     );
                     if shared_tunnel {
-                        continue;
+                        return Outcome::Failed;
                     }
                     // A hard interface requirement is a property of the UDP
                     // association, not just this datagram. End that
                     // association so later packets cannot look like a live
                     // flow that is silently black-holed.
-                    break;
+                    return Outcome::Stop;
                 }
                 let path_id = target_family
                     .and_then(|family| {
@@ -2083,18 +2077,15 @@ impl Dispatcher {
                     .map(|path| path.id.clone());
                 // `path_id` is the planned association/cache key, not proof
                 // that the socket actually opened on that interface.
-                if !outbound_handle_guard.generation_is_current(packet_generation) {
+                if !outbound_handle_guard.generation_is_current(packet_generation)
+                    || selector_epoch != outbound_handle_guard.selector_epoch()
+                {
                     debug!(
                         source = %source,
                         destination = %sess.destination,
                         "replanning UDP packet after stale network generation"
                     );
-                    queue_udp_packet_retry(
-                        packet,
-                        &mut pending_retry,
-                        &mut stale_retries,
-                    );
-                    continue;
+                    return Outcome::Retry(packet);
                 }
                 if let Some(selection) = path_selection.as_ref()
                     && !udp_path_selection_is_current(
@@ -2110,17 +2101,12 @@ impl Dispatcher {
                         selected_policy_generation = selection.policy_generation,
                         "replanning UDP packet after stale network or policy version"
                     );
-                    queue_udp_packet_retry(
-                        packet,
-                        &mut pending_retry,
-                        &mut stale_retries,
-                    );
-                    continue;
+                    return Outcome::Retry(packet);
                 }
 
                 debug!(
                     outbound_name = %outbound_name,
-                    rule = %rule_summary,
+                    rule = %summarize_rule(),
                     mode = %mode,
                     source = %sess.source,
                     orig_dest = %orig_dest,
@@ -2142,22 +2128,39 @@ impl Dispatcher {
                     "dispatching udp packet"
                 );
 
-                match outbound_handle_guard
-                    .get_outbound_sender_mut(
-                        &outbound_name,
-                        source, /* this is only
-                                 * expected to be
-                                 * socket addr as it's
-                                 * from local
-                                 * udp */
-                        path_id.clone(),
+                // Use the original Relay instance, not its per-dial pinned view.
+                let key = OutboundHandleKey {
+                    outbound_name: outbound_name.clone(),
+                    src_addr: source,
+                    path_id: path_id.clone(),
+                    iface: connect_sess.iface.as_ref().map(|iface| iface.index),
+                    destination: pinned
+                        .handler
+                        .single_udp_destination()
+                        .then(|| outbound_dest.clone()),
+                    handler: Some(udp_dispatch::HandlerId::new(&pinned.handler)),
+                };
+                let association = outbound_handle_guard
+                    .association(
+                        &key,
+                        packet_generation,
+                        selector_epoch,
+                        has_capacity,
                     )
-                    .await
+                    .await;
+                if !outbound_handle_guard.generation_is_current(packet_generation)
+                    || selector_epoch != outbound_handle_guard.selector_epoch()
                 {
-                    None => {
+                    return Outcome::Retry(packet);
+                }
+                match association {
+                    Association::Failed => Outcome::Failed,
+                    // Keep the larger, cold setup future off the per-packet stack.
+                    Association::Dial(_reservation) => Box::pin(async {
+                        let explain_flow_id = uuid::Uuid::new_v4();
                         debug!(
                             outbound_name = %outbound_name,
-                            rule = %rule_summary,
+                            rule = %summarize_rule(),
                             source = %sess.source,
                             orig_dest = %orig_dest,
                             resolved_dest = %sess.destination,
@@ -2175,7 +2178,7 @@ impl Dispatcher {
                                 )
                                 .await;
                                 warn!(requested_outbound = %requested_outbound_name, error = %error, "could not select UDP relay hops");
-                                continue;
+                                return Outcome::Failed;
                             }
                             if let Err(error) = mgr
                                 .ensure_outbound_ready_for_new_flow(&pinned.handler)
@@ -2187,17 +2190,12 @@ impl Dispatcher {
                                 )
                                 .await;
                                 warn!(requested_outbound = %requested_outbound_name, error = %error, "UDP relay pool is not ready");
-                                continue;
+                                return Outcome::Failed;
                             }
                             if !outbound_handle_guard
                                 .generation_is_current(packet_generation)
                             {
-                                queue_udp_packet_retry(
-                                    packet,
-                                    &mut pending_retry,
-                                    &mut stale_retries,
-                                );
-                                continue;
+                                return Outcome::Retry(packet);
                             }
                         }
                         let handler = &pinned.handler;
@@ -2240,6 +2238,13 @@ impl Dispatcher {
                                     .await
                             }
                         };
+                        // A GLOBAL switch can retire an in-flight dial even if
+                        // the same name is selected again before it completes.
+                        if selector_epoch != outbound_handle_guard.selector_epoch()
+                            || (connect_result.is_err() && !outbound_handle_guard.generation_is_current(packet_generation))
+                        {
+                            return Outcome::Retry(packet);
+                        }
                         let outbound_datagram = match connect_result {
                             Ok(v) => v,
                             Err(err) => {
@@ -2318,7 +2323,7 @@ impl Dispatcher {
                                         } else {
                                             crate::app::flow::PathExecutionOutcome::DialFailed
                                         },
-                                        route: explain_route.clone(),
+                                        route: explain_route(),
                                         destination: Some(sess.destination.to_string()),
                                         candidate_paths,
                                         selected_path: None,
@@ -2336,7 +2341,7 @@ impl Dispatcher {
                                 .await;
                                 error!(
                                     outbound_name = %outbound_name,
-                                    rule = %rule_summary,
+                                    rule = %summarize_rule(),
                                     source = %sess.source,
                                     orig_dest = %orig_dest,
                                     resolved_dest = %sess.destination,
@@ -2348,9 +2353,9 @@ impl Dispatcher {
                                         .as_ref()
                                         .is_some_and(|selection| selection.required)
                                 {
-                                    break;
+                                    return Outcome::Stop;
                                 }
-                                continue;
+                                return Outcome::Failed;
                             }
                         };
 
@@ -2407,7 +2412,7 @@ impl Dispatcher {
                                     network_version: current_versions.2,
                                     operation_id: explain_versions_at_start.3,
                                     outcome: crate::app::flow::PathExecutionOutcome::StaleNetworkDiscarded,
-                                    route: explain_route.clone(),
+                                    route: explain_route(),
                                     destination: Some(sess.destination.to_string()),
                                     candidate_paths: Vec::new(),
                                     selected_path: observed_path_id.clone(),
@@ -2428,17 +2433,12 @@ impl Dispatcher {
                                 destination = %sess.destination,
                                 "discarding UDP socket created for a stale network path; replanning packet"
                             );
-                            queue_udp_packet_retry(
-                                packet,
-                                &mut pending_retry,
-                                &mut stale_retries,
-                            );
-                            continue;
+                            return Outcome::Retry(packet);
                         }
 
                         debug!(
                             outbound_name = %outbound_name,
-                            rule = %rule_summary,
+                            rule = %summarize_rule(),
                             source = %sess.source,
                             orig_dest = %orig_dest,
                             resolved_dest = %sess.destination,
@@ -2464,13 +2464,18 @@ impl Dispatcher {
                         let sess_for_rw = sess.clone();
                         let outbound_name_for_rw = outbound_name.clone();
 
+                        let remote_receiver_w = remote_receiver_w.clone();
                         let rw_handle = tokio::spawn(async move {
                             const ORIG_MAP_MAX: usize = 256;
                             let mut orig_map: HashMap<SocksAddr, SocksAddr> =
                                 HashMap::new();
                             let mut health_proofs =
                                 PendingUdpHealthProofs::default();
+                            // Adopt clash-rs relay_udp_session's reply attribution.
+                            // An unmatched IP is ambiguous after a second target.
                             let mut last_orig_addr: Option<SocksAddr> = None;
+                            let mut many_origs = false;
+                            let mut plain_domains = std::collections::HashSet::new();
 
                             loop {
                                 tokio::select! {
@@ -2480,18 +2485,23 @@ impl Dispatcher {
                                             destination: dest,
                                             health_proof,
                                         }) = packet else { break };
-                                        let orig = packet.dst_addr.clone();
-                                        packet.dst_addr = dest;
+                                        let orig = std::mem::replace(&mut packet.dst_addr, dest);
                                         if orig != packet.dst_addr {
                                             if orig_map.len() >= ORIG_MAP_MAX
-                                                && let Some(key) =
-                                                    orig_map.keys().next().cloned()
+                                                && !orig_map.contains_key(&packet.dst_addr)
+                                                && let Some(key) = orig_map.keys().next().cloned()
                                             {
                                                 orig_map.remove(&key);
                                             }
                                             orig_map.insert(packet.dst_addr.clone(), orig.clone());
+                                        } else {
+                                            // A direct request supersedes any earlier alias
+                                            // of this exact peer, including a fake IP.
+                                            orig_map.remove(&orig);
+                                            if orig.is_domain() && plain_domains.len() < ORIG_MAP_MAX {
+                                                plain_domains.insert(orig.clone());
+                                            }
                                         }
-                                        last_orig_addr = Some(orig.clone());
 
                                         if let Some(proof) = health_proof.as_ref() {
                                             health_proofs.insert(
@@ -2520,6 +2530,10 @@ impl Dispatcher {
                                             );
                                             break;
                                         }
+                                        if !many_origs && last_orig_addr.as_ref().is_some_and(|prev| prev != &orig) {
+                                            many_origs = true;
+                                        }
+                                        last_orig_addr = Some(orig);
                                     }
 
                                     packet = remote_r.next() => {
@@ -2536,14 +2550,17 @@ impl Dispatcher {
                                             packet.data.len(),
                                             Instant::now(),
                                         );
-                                        if let Some(orig) =
-                                            orig_map.get(&packet.src_addr).cloned()
-                                        {
-                                            packet.src_addr = orig;
-                                        } else if !orig_map.is_empty()
-                                            && let Some(ref fallback) = last_orig_addr
-                                        {
-                                            packet.src_addr = fallback.clone();
+                                        let orig = orig_map.get(&packet.src_addr).or_else(|| {
+                                            match &packet.src_addr {
+                                                SocksAddr::Domain(..) if plain_domains.contains(&packet.src_addr) => None,
+                                                // A domain cannot reach IP-only inbounds such as TUN.
+                                                SocksAddr::Domain(..) => last_orig_addr.as_ref(),
+                                                SocksAddr::Ip(_) if orig_map.is_empty() || many_origs => None,
+                                                SocksAddr::Ip(_) => last_orig_addr.as_ref().filter(|addr| !addr.is_domain()),
+                                            }
+                                        });
+                                        if let Some(orig) = orig {
+                                            packet.src_addr = orig.clone();
                                         }
                                         packet.dst_addr = sess.source.into();
 
@@ -2567,22 +2584,25 @@ impl Dispatcher {
                             }
                         });
 
-                        smart_in_use |= smart.is_some();
+                        if smart.is_some() {
+                            smart_in_use.store(true, Ordering::Relaxed);
+                        }
                         if !outbound_handle_guard
                             .insert(
-                                &outbound_name,
-                                source,
+                                key,
                                 rw_handle,
                                 remote_sender.clone(),
                                 OutboundUdpSessionState {
+                                    selector_epoch,
                                     smart,
-                                    path_id: path_id.clone(),
                                     tracker: tracker_info.clone(),
                                     generation: packet_generation,
                                 },
                             )
                             .await
                         {
+                            let changed = selector_epoch
+                                != outbound_handle_guard.selector_epoch();
                             let current_versions = explain_versions_from_status(
                                 network_status.as_ref(),
                                 packet_generation,
@@ -2604,8 +2624,8 @@ impl Dispatcher {
                                         }),
                                     network_version: current_versions.2,
                                     operation_id: explain_versions_at_start.3,
-                                    outcome: crate::app::flow::PathExecutionOutcome::StaleNetworkDiscarded,
-                                    route: explain_route.clone(),
+                                    outcome: if changed { crate::app::flow::PathExecutionOutcome::StaleDecisionDiscarded } else { crate::app::flow::PathExecutionOutcome::StaleNetworkDiscarded },
+                                    route: explain_route(),
                                     destination: Some(sess.destination.to_string()),
                                     candidate_paths: Vec::new(),
                                     selected_path: udp_health_path(
@@ -2618,18 +2638,13 @@ impl Dispatcher {
                                         .map(|selection| selection.rejected.clone())
                                         .unwrap_or_default(),
                                     failure_kind: None,
-                                    reason: "networkChangedBeforeUdpAssociationRegistration".to_owned(),
+                                    reason: if changed { "selectorChangedBeforeUdpAssociationRegistration" } else { "networkChangedBeforeUdpAssociationRegistration" }.to_owned(),
                                     recorded_at_ms: chrono::Utc::now()
                                         .timestamp_millis(),
                                 },
                             )
                             .await;
-                            queue_udp_packet_retry(
-                                packet,
-                                &mut pending_retry,
-                                &mut stale_retries,
-                            );
-                            continue;
+                            return Outcome::Retry(packet);
                         }
 
                         let current_versions = explain_versions_from_status(
@@ -2668,7 +2683,7 @@ impl Dispatcher {
                                 network_version: current_versions.2,
                                 operation_id: explain_versions_at_start.3,
                                 outcome: crate::app::flow::PathExecutionOutcome::Connected,
-                                route: explain_route.clone(),
+                                route: explain_route(),
                                 destination: Some(sess.destination.to_string()),
                                 candidate_paths,
                                 selected_path: selected_explain_path.clone(),
@@ -2688,6 +2703,11 @@ impl Dispatcher {
                         )
                         .await;
 
+                        if !outbound_handle_guard.generation_is_current(packet_generation)
+                            || selector_epoch != outbound_handle_guard.selector_epoch()
+                        {
+                            return Outcome::Retry(packet);
+                        }
                         try_queue_outbound_packet(
                             &remote_sender,
                             packet,
@@ -2697,25 +2717,20 @@ impl Dispatcher {
                             &outbound_name,
                             &orig_dest,
                         );
-                    }
-                    Some(handle) => {
-                        if !outbound_handle_guard
-                            .generation_is_current(packet_generation)
-                        {
-                            queue_udp_packet_retry(
-                                packet,
-                                &mut pending_retry,
-                                &mut stale_retries,
-                            );
-                            continue;
-                        }
-                        let observed_path = outbound_handle_guard
-                            .get_observed_path_id(
-                                &outbound_name,
-                                source,
-                                path_id.clone(),
+                        Outcome::Sent
+                    }).await,
+                    Association::Live(handle, waited) => {
+                        if waited
+                            && let Some(selection) = path_selection.as_ref()
+                            && !udp_path_selection_is_current(
+                                network_status.as_ref(),
+                                selection,
                             )
-                            .await;
+                            .await
+                        {
+                            return Outcome::Retry(packet);
+                        }
+                        let observed_path = handle.observed_path;
                         let flow_health_proof =
                             observed_path.as_ref().and_then(|path| {
                                 traffic_reporter.as_ref().and_then(|reporter| {
@@ -2728,8 +2743,13 @@ impl Dispatcher {
                                     )
                                 })
                             });
+                        if !outbound_handle_guard.generation_is_current(packet_generation)
+                            || selector_epoch != outbound_handle_guard.selector_epoch()
+                        {
+                            return Outcome::Retry(packet);
+                        }
                         try_queue_outbound_packet(
-                            &handle,
+                            &handle.sender,
                             packet,
                             outbound_dest,
                             flow_health_proof,
@@ -2739,16 +2759,20 @@ impl Dispatcher {
                         );
                         debug!(
                             outbound_name = %outbound_name,
-                            rule = %rule_summary,
+                            rule = %summarize_rule(),
                             source = %sess.source,
                             orig_dest = %orig_dest,
                             resolved_dest = %sess.destination,
                             "reusing outbound datagram"
                         );
+                        Outcome::Sent
                     }
-                };
-            }
-
+                }
+            };
+            udp_dispatch::forward(&mut local_r, |packet, source, capacity| {
+                dispatch(packet, source, capacity)
+            })
+            .await;
             trace!("UDP session local -> remote finished for {}", ss);
         });
 
@@ -2947,6 +2971,8 @@ fn try_queue_outbound_packet(
 }
 
 struct TimeoutUdpSessionManager {
+    dials: udp_dispatch::Dials,
+    selector_epoch: AtomicU64,
     map: Arc<RwLock<OutboundHandleMap>>,
     generation: Arc<AtomicU64>,
 
@@ -2961,8 +2987,8 @@ struct SmartUdpChoice {
 }
 
 struct OutboundUdpSessionState {
+    selector_epoch: u64,
     smart: Option<(usize, Arc<SmartFeedback>)>,
-    path_id: Option<crate::app::flow::NetworkPathId>,
     tracker: Arc<TrackerInfo>,
     generation: u64,
 }
@@ -3004,6 +3030,8 @@ impl TimeoutUdpSessionManager {
         });
 
         Self {
+            dials: udp_dispatch::Dials::default(),
+            selector_epoch: AtomicU64::new(0),
             map,
             generation,
 
@@ -3013,39 +3041,38 @@ impl TimeoutUdpSessionManager {
 
     async fn insert(
         &self,
-        outbound_name: &str,
-        src_addr: SocketAddr,
+        key: OutboundHandleKey,
         rw_handle: JoinHandle<()>,
         sender: OutboundPacketSender,
         session: OutboundUdpSessionState,
     ) -> bool {
+        // Cancellation while waiting for the map must also stop the relay.
+        let rw_handle = tokio_util::task::AbortOnDropHandle::new(rw_handle);
         let mut map = self.map.write().await;
+        if session.selector_epoch != self.selector_epoch() {
+            session
+                .tracker
+                .set_end_reason(FlowEndReason::OutboundChanged);
+            return false;
+        }
         let current = self.generation.load(Ordering::Acquire);
         map.refresh_generation(current);
         if session.generation != current {
             session
                 .tracker
                 .set_end_reason(FlowEndReason::NetworkChanged);
-            rw_handle.abort();
             return false;
         }
         if let Some((root, choices)) = session.smart {
             map.4.insert(
-                (src_addr, root),
+                (key.src_addr, root),
                 SmartUdpChoice {
                     sender: sender.downgrade(),
                     choices,
                 },
             );
         }
-        map.insert(
-            outbound_name,
-            src_addr,
-            session.path_id,
-            rw_handle,
-            sender,
-            session.tracker,
-        );
+        map.insert(key, rw_handle.detach(), sender, session.tracker);
         true
     }
 
@@ -3063,15 +3090,16 @@ impl TimeoutUdpSessionManager {
         (!choice.sender.upgrade()?.is_closed()).then(|| choice.choices.clone())
     }
 
+    #[cfg(test)]
     async fn get_outbound_sender_mut(
         &self,
         outbound_name: &str,
         src_addr: SocketAddr,
         path_id: Option<crate::app::flow::NetworkPathId>,
-    ) -> Option<OutboundPacketSender> {
+    ) -> Option<LiveSession> {
         let mut map = self.map.write().await;
         map.refresh_generation(self.generation.load(Ordering::Acquire));
-        map.get_outbound_sender_mut(outbound_name, src_addr, path_id)
+        map.lookup(&OutboundHandleKey::test(outbound_name, src_addr, path_id))
     }
 
     async fn get_flow_decision(
@@ -3094,23 +3122,25 @@ impl TimeoutUdpSessionManager {
         map.insert_flow_decision(key, selection, failure);
     }
 
-    async fn get_observed_path_id(
-        &self,
-        outbound_name: &str,
-        src_addr: SocketAddr,
-        path_id: Option<crate::app::flow::NetworkPathId>,
-    ) -> Option<crate::app::flow::NetworkPathId> {
-        let map = self.map.read().await;
-        map.get_observed_path_id(outbound_name, src_addr, path_id)
-    }
-
     async fn observe_global_selector_selection(
         &self,
         selection_identity: Vec<(String, String)>,
-    ) -> bool {
+        expected_epoch: u64,
+    ) -> Option<bool> {
         let mut map = self.map.write().await;
+        if expected_epoch != self.selector_epoch() {
+            return None;
+        }
         map.refresh_generation(self.generation.load(Ordering::Acquire));
-        map.observe_global_selector_selection(selection_identity)
+        let changed = map.observe_global_selector_selection(selection_identity);
+        if changed {
+            self.selector_epoch.fetch_add(1, Ordering::Relaxed);
+        }
+        Some(changed)
+    }
+
+    fn selector_epoch(&self) -> u64 {
+        self.selector_epoch.load(Ordering::Relaxed)
     }
 
     fn generation_is_current(&self, generation: u64) -> bool {
@@ -3120,11 +3150,36 @@ impl TimeoutUdpSessionManager {
 
 /// Key identifying a unique UDP NAT session.
 /// Scoped to outbound plus client source, one socket per client for full-cone NAT.
-#[derive(Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct OutboundHandleKey {
     outbound_name: String,
     src_addr: SocketAddr,
     path_id: Option<crate::app::flow::NetworkPathId>,
+    iface: Option<u32>,
+    destination: Option<SocksAddr>,
+    handler: Option<udp_dispatch::HandlerId>,
+}
+
+impl OutboundHandleKey {
+    fn same_client(&self, other: &Self) -> bool {
+        self.src_addr == other.src_addr && self.outbound_name == other.outbound_name
+    }
+
+    #[cfg(test)]
+    fn test(
+        name: &str,
+        src_addr: SocketAddr,
+        path_id: Option<crate::app::flow::NetworkPathId>,
+    ) -> Self {
+        Self {
+            outbound_name: name.into(),
+            src_addr,
+            path_id,
+            iface: None,
+            destination: None,
+            handler: None,
+        }
+    }
 }
 
 /// One UDP destination Flow's path decision, independent of the NAT socket
@@ -3151,12 +3206,18 @@ struct CachedUdpPathDecision {
     last_active: Instant,
 }
 
+struct LiveSession {
+    sender: OutboundPacketSender,
+    observed_path: Option<crate::app::flow::NetworkPathId>,
+}
+
 struct OutboundHandleVal {
     /// Handles both local-to-remote and remote-to-local packet forwarding.
     rw_handle: JoinHandle<()>,
     sender: OutboundPacketSender,
     /// Lets session retirement report why the forwarding task was stopped.
     tracker: Arc<TrackerInfo>,
+    last_download: u64,
     last_active: Instant,
 }
 
@@ -3211,6 +3272,14 @@ impl OutboundHandleMap {
         let mut alived = 0;
         let mut expired = 0;
         self.0.retain(|key, value| {
+            // Like clash-rs, keep reply-only traffic alive. TrackedDatagram
+            // already counts payload bytes, so sample the counter at sweep
+            // time without extra per-packet synchronization or timestamps.
+            let downloaded = value.tracker.download_total.load(Ordering::Relaxed);
+            if downloaded != value.last_download {
+                value.last_download = downloaded;
+                value.last_active = now;
+            }
             let alive = now.duration_since(value.last_active) < idle;
             if alive {
                 alived += 1;
@@ -3228,66 +3297,58 @@ impl OutboundHandleMap {
 
     fn insert(
         &mut self,
-        outbound_name: &str,
-        src_addr: SocketAddr,
-        path_id: Option<crate::app::flow::NetworkPathId>,
+        key: OutboundHandleKey,
         rw_handle: JoinHandle<()>,
         sender: OutboundPacketSender,
         tracker: Arc<TrackerInfo>,
     ) {
-        self.0.insert(
-            OutboundHandleKey {
-                outbound_name: outbound_name.to_string(),
-                src_addr,
-                path_id,
-            },
+        // As in clash-rs, bound destination-specific sockets per client and
+        // outbound. A full-cone association does not need this scan.
+        const UDP_SESSION_MAX_DESTINATIONS: usize = 256;
+        if key.destination.is_some() && self.0.len() >= UDP_SESSION_MAX_DESTINATIONS
+        {
+            let own = self.0.iter().filter(|(k, _)| k.same_client(&key));
+            if own.clone().take(UDP_SESSION_MAX_DESTINATIONS).count()
+                == UDP_SESSION_MAX_DESTINATIONS
+                && let Some(oldest) = own
+                    .min_by_key(|(_, v)| v.last_active)
+                    .map(|(k, _)| k.clone())
+                && let Some(old) = self.0.remove(&oldest)
+            {
+                old.rw_handle.abort();
+            }
+        }
+        if let Some(old) = self.0.insert(
+            key,
             OutboundHandleVal {
                 rw_handle,
                 sender,
+                last_download: tracker.download_total.load(Ordering::Relaxed),
                 tracker,
                 last_active: Instant::now(),
             },
-        );
+        ) {
+            old.rw_handle.abort();
+        }
     }
 
-    fn get_outbound_sender_mut(
-        &mut self,
-        outbound_name: &str,
-        src_addr: SocketAddr,
-        path_id: Option<crate::app::flow::NetworkPathId>,
-    ) -> Option<OutboundPacketSender> {
-        let key = OutboundHandleKey {
-            outbound_name: outbound_name.to_owned(),
-            src_addr,
-            path_id,
-        };
-        self.0.get_mut(&key).map(|val| {
-            trace!(
-                "updating last access time for outbound {:?}",
-                (outbound_name, src_addr)
-            );
-            val.last_active = Instant::now();
-            val.sender.clone()
-        })
-    }
-
-    fn get_observed_path_id(
-        &self,
-        outbound_name: &str,
-        src_addr: SocketAddr,
-        path_id: Option<crate::app::flow::NetworkPathId>,
-    ) -> Option<crate::app::flow::NetworkPathId> {
-        let key = OutboundHandleKey {
-            outbound_name: outbound_name.to_owned(),
-            src_addr,
-            path_id,
-        };
-        self.0.get(&key).and_then(|entry| {
-            udp_health_path(
-                outbound_name,
+    // Read the actual socket path and sender from the same entry. A finished
+    // relay must not be kept alive by more packets hitting its stale key.
+    fn lookup(&mut self, key: &OutboundHandleKey) -> Option<LiveSession> {
+        let val = self.0.get_mut(key)?;
+        if val.sender.is_closed() || val.rw_handle.is_finished() {
+            val.rw_handle.abort();
+            self.0.remove(key);
+            return None;
+        }
+        val.last_active = Instant::now();
+        Some(LiveSession {
+            sender: val.sender.clone(),
+            observed_path: udp_health_path(
+                &key.outbound_name,
                 key.path_id.as_ref(),
-                entry.tracker.network_paths.first(),
-            )
+                val.tracker.network_paths.first(),
+            ),
         })
     }
 
@@ -3642,13 +3703,12 @@ mod tests {
         assert!(
             sessions
                 .insert(
-                    "A",
-                    source,
+                    super::OutboundHandleKey::test("A", source, None),
                     tokio::spawn(pending()),
                     sender,
                     super::OutboundUdpSessionState {
+                        selector_epoch: 0,
                         smart: Some((1, choices.clone())),
-                        path_id: None,
                         tracker: Arc::new(super::TrackerInfo::default()),
                         generation: 0,
                     }
@@ -3682,13 +3742,12 @@ mod tests {
         assert!(
             sessions
                 .insert(
-                    "DIRECT",
-                    source,
+                    super::OutboundHandleKey::test("DIRECT", source, None),
                     tokio::spawn(pending()),
                     sender,
                     super::OutboundUdpSessionState {
+                        selector_epoch: 0,
                         smart: None,
-                        path_id: None,
                         tracker: tracker.clone(),
                         generation: 0,
                     },
@@ -3719,13 +3778,12 @@ mod tests {
         assert!(
             !sessions
                 .insert(
-                    "DIRECT",
-                    source,
+                    super::OutboundHandleKey::test("DIRECT", source, None),
                     tokio::spawn(pending()),
                     sender,
                     super::OutboundUdpSessionState {
+                        selector_epoch: 0,
                         smart: None,
-                        path_id: None,
                         tracker: stale_tracker.clone(),
                         generation: 0,
                     },
@@ -3741,13 +3799,12 @@ mod tests {
         assert!(
             sessions
                 .insert(
-                    "DIRECT",
-                    source,
+                    super::OutboundHandleKey::test("DIRECT", source, None),
                     tokio::spawn(pending()),
                     sender,
                     super::OutboundUdpSessionState {
+                        selector_epoch: 0,
                         smart: None,
-                        path_id: None,
                         tracker: Arc::new(super::TrackerInfo::default()),
                         generation: 1,
                     },
@@ -3784,11 +3841,12 @@ mod tests {
 
         assert!(
             !sessions
-                .observe_global_selector_selection(vec![(
-                    "GLOBAL".to_owned(),
-                    "PROXY-A".to_owned()
-                ),])
-                .await,
+                .observe_global_selector_selection(
+                    vec![("GLOBAL".to_owned(), "PROXY-A".to_owned()),],
+                    sessions.selector_epoch()
+                )
+                .await
+                .unwrap(),
             "the initial selection must not retire sessions"
         );
         sessions
@@ -3800,13 +3858,12 @@ mod tests {
         assert!(
             sessions
                 .insert(
-                    "PROXY-A",
-                    source,
+                    super::OutboundHandleKey::test("PROXY-A", source, None),
                     tokio::spawn(pending()),
                     sender,
                     super::OutboundUdpSessionState {
+                        selector_epoch: 0,
                         smart: None,
-                        path_id: None,
                         tracker: tracker.clone(),
                         generation: 0,
                     },
@@ -3823,11 +3880,12 @@ mod tests {
 
         assert!(
             !sessions
-                .observe_global_selector_selection(vec![(
-                    "GLOBAL".to_owned(),
-                    "PROXY-A".to_owned()
-                ),])
-                .await,
+                .observe_global_selector_selection(
+                    vec![("GLOBAL".to_owned(), "PROXY-A".to_owned()),],
+                    sessions.selector_epoch()
+                )
+                .await
+                .unwrap(),
             "an unchanged selector must keep its active association"
         );
         assert!(
@@ -3839,11 +3897,12 @@ mod tests {
 
         assert!(
             sessions
-                .observe_global_selector_selection(vec![(
-                    "GLOBAL".to_owned(),
-                    "PROXY-B".to_owned()
-                ),])
+                .observe_global_selector_selection(
+                    vec![("GLOBAL".to_owned(), "PROXY-B".to_owned()),],
+                    sessions.selector_epoch()
+                )
                 .await
+                .unwrap()
         );
         assert_eq!(tracker.end_reason(), super::FlowEndReason::OutboundChanged);
         assert!(receiver.recv().await.is_none());
@@ -3893,9 +3952,7 @@ mod tests {
         let tracker = Arc::new(super::TrackerInfo::default());
         let (sender, _receiver) = mpsc::channel(1);
         map.insert(
-            "DIRECT",
-            source,
-            None,
+            super::OutboundHandleKey::test("DIRECT", source, None),
             tokio::spawn(pending()),
             sender,
             tracker.clone(),
@@ -4695,32 +4752,29 @@ mod tests {
         let (sender_b, mut receiver_b) = mpsc::channel(1);
 
         map.insert(
-            "DIRECT",
-            src_addr,
-            None,
+            super::OutboundHandleKey::test("DIRECT", src_addr, None),
             tokio::spawn(pending()),
             sender_a,
             Arc::new(super::TrackerInfo::default()),
         );
         map.insert(
-            "DIRECT",
-            src_addr,
-            None,
+            super::OutboundHandleKey::test("DIRECT", src_addr, None),
             tokio::spawn(pending()),
             sender_b,
             Arc::new(super::TrackerInfo::default()),
         );
 
         let handle_a = map
-            .get_outbound_sender_mut("DIRECT", src_addr, None)
+            .lookup(&super::OutboundHandleKey::test("DIRECT", src_addr, None))
             .expect("session should exist");
         let handle_b = map
-            .get_outbound_sender_mut("DIRECT", src_addr, None)
+            .lookup(&super::OutboundHandleKey::test("DIRECT", src_addr, None))
             .expect("session should still exist");
 
         assert!(receiver_a.try_recv().is_err());
 
         handle_a
+            .sender
             .send(OutboundDatagramPacket {
                 packet: Default::default(),
                 destination: dest_a,
@@ -4731,6 +4785,7 @@ mod tests {
         assert!(receiver_b.recv().await.is_some());
 
         handle_b
+            .sender
             .send(OutboundDatagramPacket {
                 packet: Default::default(),
                 destination: dest_b,
@@ -4766,9 +4821,7 @@ mod tests {
         let (sender_a, mut receiver_a) = mpsc::channel(1);
         let (sender_b, mut receiver_b) = mpsc::channel(1);
         map.insert(
-            "DIRECT",
-            src_addr,
-            Some(path_a.clone()),
+            super::OutboundHandleKey::test("DIRECT", src_addr, Some(path_a.clone())),
             tokio::spawn(pending()),
             sender_a,
             Arc::new(super::TrackerInfo {
@@ -4777,9 +4830,7 @@ mod tests {
             }),
         );
         map.insert(
-            "DIRECT",
-            src_addr,
-            Some(path_b.clone()),
+            super::OutboundHandleKey::test("DIRECT", src_addr, Some(path_b.clone())),
             tokio::spawn(pending()),
             sender_b,
             Arc::new(super::TrackerInfo {
@@ -4789,31 +4840,53 @@ mod tests {
         );
 
         assert_eq!(
-            map.get_observed_path_id("DIRECT", src_addr, Some(path_a.clone())),
+            map.lookup(&super::OutboundHandleKey::test(
+                "DIRECT",
+                src_addr,
+                Some(path_a.clone())
+            ))
+            .unwrap()
+            .observed_path,
             Some(path_a.clone()),
         );
         assert_eq!(
-            map.get_observed_path_id("DIRECT", src_addr, Some(path_b.clone())),
+            map.lookup(&super::OutboundHandleKey::test(
+                "DIRECT",
+                src_addr,
+                Some(path_b.clone())
+            ))
+            .unwrap()
+            .observed_path,
             Some(path_b.clone()),
         );
-        map.get_outbound_sender_mut("DIRECT", src_addr, Some(path_a))
-            .unwrap()
-            .send(super::OutboundDatagramPacket {
-                packet: Default::default(),
-                destination: SocksAddr::from_str("8.8.8.8:53").unwrap(),
-                health_proof: None,
-            })
-            .await
-            .unwrap();
-        map.get_outbound_sender_mut("DIRECT", src_addr, Some(path_b))
-            .unwrap()
-            .send(super::OutboundDatagramPacket {
-                packet: Default::default(),
-                destination: SocksAddr::from_str("1.1.1.1:53").unwrap(),
-                health_proof: None,
-            })
-            .await
-            .unwrap();
+        map.lookup(&super::OutboundHandleKey::test(
+            "DIRECT",
+            src_addr,
+            Some(path_a),
+        ))
+        .unwrap()
+        .sender
+        .send(super::OutboundDatagramPacket {
+            packet: Default::default(),
+            destination: SocksAddr::from_str("8.8.8.8:53").unwrap(),
+            health_proof: None,
+        })
+        .await
+        .unwrap();
+        map.lookup(&super::OutboundHandleKey::test(
+            "DIRECT",
+            src_addr,
+            Some(path_b),
+        ))
+        .unwrap()
+        .sender
+        .send(super::OutboundDatagramPacket {
+            packet: Default::default(),
+            destination: SocksAddr::from_str("1.1.1.1:53").unwrap(),
+            health_proof: None,
+        })
+        .await
+        .unwrap();
 
         assert!(receiver_a.recv().await.is_some());
         assert!(receiver_b.recv().await.is_some());
@@ -4852,28 +4925,35 @@ mod tests {
         let source: SocketAddr = "127.0.0.1:50000".parse().unwrap();
         let (sender, _receiver) = mpsc::channel(1);
         cache.insert(
-            "DIRECT",
-            source,
-            Some(planned.clone()),
+            super::OutboundHandleKey::test("DIRECT", source, Some(planned.clone())),
             tokio::spawn(pending()),
             sender,
             Arc::new(super::TrackerInfo::default()),
         );
         assert!(
             cache
-                .get_outbound_sender_mut("DIRECT", source, Some(planned.clone()))
+                .lookup(&super::OutboundHandleKey::test(
+                    "DIRECT",
+                    source,
+                    Some(planned.clone())
+                ))
                 .is_some()
         );
         assert_eq!(
-            cache.get_observed_path_id("DIRECT", source, Some(planned)),
+            cache
+                .lookup(&super::OutboundHandleKey::test(
+                    "DIRECT",
+                    source,
+                    Some(planned)
+                ))
+                .unwrap()
+                .observed_path,
             None
         );
 
         let (proxy_sender, _proxy_receiver) = mpsc::channel(1);
         cache.insert(
-            "proxy-outbound",
-            source,
-            None,
+            super::OutboundHandleKey::test("proxy-outbound", source, None),
             tokio::spawn(pending()),
             proxy_sender,
             Arc::new(super::TrackerInfo {
@@ -4882,7 +4962,14 @@ mod tests {
             }),
         );
         assert_eq!(
-            cache.get_observed_path_id("proxy-outbound", source, None),
+            cache
+                .lookup(&super::OutboundHandleKey::test(
+                    "proxy-outbound",
+                    source,
+                    None
+                ))
+                .unwrap()
+                .observed_path,
             Some(observed),
             "proxy associations may scope health to the connector-observed socket path"
         );

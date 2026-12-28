@@ -481,7 +481,6 @@ async fn handle_udp_session(
     );
 
     let inner: AnyStream = Box::new(app_stream);
-    let datagram = InboundDatagramAnytls::new(inner, real_dest.clone());
 
     let sess = Session {
         network: Network::Udp,
@@ -493,6 +492,7 @@ async fn handle_udp_session(
         ..Default::default()
     };
 
+    let datagram = InboundDatagramAnytls::new(inner, &sess);
     let close_sender = dispatcher.dispatch_datagram(sess, Box::new(datagram)).await;
     cancel_c.cancelled().await;
     let _ = close_sender.send(0);
