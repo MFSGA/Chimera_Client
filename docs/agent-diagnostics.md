@@ -22,7 +22,7 @@
 
 在 **DNS → Resolver health → Check health** 手动读取本次被动观测。域名输入框只供原来的 Query 使用。主组、回退组分开显示，策略组和引导组不计入摘要。状态来自内核，客户端时钟只用于解释未知状态下的旧观测。上游返回 NXDOMAIN 也可以说明它正常应答，不能据此保证某个域名能解析。快照不自动刷新。
 
-在 **Flows → AI summary** 选择一组流量。每组按目标、端口和协议区分，只说明累计量级、传输方向和已知结束类别。不能据此推断当前速率，或判定其中一条连接的断开原因。关闭 Include closed 时不分析历史结束类别。
+在 **Flows → AI summary** 选择一组流量。按目标、端口和协议查看活跃数、已关闭数和结束类别分布。精确计数只在本机显示，复制的预览只含累计量级、传输方向和结束类别。关闭 Include closed 时不分析历史结束类别。核对某条连接时，展开 **Diagnose an individual flow**，按完整 ID 选择。组内连接可能使用不同的规则或出口。
 
 在 **Overview → TUN AI summary** 读取本次内核报告的就绪状态和路由范围。未提供可用状态时显示未知。内核任务就绪仍需主机侧核对路由和实际流量，复制内容不含设备名和地址。
 
@@ -606,3 +606,13 @@ cargo check --offline --locked --workspace
 - Release 回环 HTTP 首轮每版 1,000 次，P95 从 229.4 变为 239.1 微秒。扩大到每版 40 轮共 10,000 次，P50 从 206.5 变为 206.1 微秒，P95 从 228.0 变为 223.7 微秒。UDP 单层及双层各每版 16 轮共 16,000 包，P50 分别从 30.7 变为 32.2、从 31.0 变为 30.5 微秒。轮换两版的测量先后顺序，按整对轮次重采样 5,000 次，三种负载的 P50 和 P95 配对差值中位数的 95% 区间均包含零。没有观察到方向一致的端到端变化。
 
 回退时仅需回退第六批提交，无落盘状态迁移。尚未验证公网、多小时负载、跨平台、特权网络、完整工作区测试或 GitHub CI。下一步按站点与目标 IP 划分学习范围，先固定内存上限，覆盖直连 IP 与站点键相同的单次计数场景。
+
+### Dashboard · 流量组与单条连接的结束证据
+
+- L1 基线为干净的 `codex/ai-evolution` 上的 `edc9315d`，本地 `master` 和 `origin/master` 同为 `91bd4909`。只读参考 `ref` 的 `b6f4f7bd`、`ref-meow` 的 `1e6664b1` 和 `ref-mihomo` 的 `95492550`。
+- clash-rs 的 `FlowRecord` 按目标、端口和协议聚合活跃及关闭数量，没有本地的结束原因分布。meow-rs 的 `meow-cli/src/connections.rs` 按连接 ID 查询详情。本地 [Acc::apply](../clash-lib/src/app/api/handlers/flows.rs) 分别累计结束类别和收集去重 ID，两者无逐条对应关系。
+- 只调整 `useFlows → FlowView → summarizeFlow` 中已展开的一组。验收覆盖多种结局、缺失或矛盾的计数、关闭历史范围和脱敏复制。保留按 ID 查询单条记录的原入口，不改 Controller、Rust feature、转发路径和订阅频率。
+- 原先 99 条正常结束、1 条网络变化也会优先提示检查网络。现在仅当一种已知原因覆盖全部已关闭连接时才给出对应的具体检查建议。混合或部分未知时提示按 ID 核实。未识别的类别与未计入的部分合并为未知，缺少整份分布或分布无效时保留可独立核对的活跃数和关闭数。关闭历史范围时隐藏整段历史统计。
+- 在 `clash-dashboard/` 使用 Node 22.23.3 和 pnpm 11.27.0。运行 `node --experimental-strip-types --test tests/flowSummary.test.mjs`，基线 5 项通过，加入回归场景后 7 项中 6 项失败，修复后 7 项通过。运行 `node --experimental-strip-types --test tests/*.test.mjs` 全部 59 项通过。`pnpm run lint` 和 `pnpm run build --outDir "$out/dist"` 通过，构建前用 `mkdir -p ../target && out=$(mktemp -d "$PWD/../target/flow-check.XXXXXX")` 隔离产物。
+- 离线 Chromium 使用模拟控制器与剪贴板。覆盖同目标不同端口、顺序变化、关闭历史、断线重连、复制脱敏和按 ID 打开已过期记录。展开与等待一个推送间隔期间未新增 HTTP 请求或订阅。点击特定 ID 后只读取一次概览与一次相应详情，模拟 404 后显示无可用记录。
+- 未使用真实流量、模型或主机网络，未跑 Rust 回归、跨平台测试或 GitHub CI。下一步核对 [流向图](../clash-dashboard/src/features/flows/flowModel.ts) 的多来源分组。内核只报告来源列表和整组累计量，现有均分方式可能给出小数连接数和缺乏依据的每来源流量。

@@ -475,6 +475,26 @@ function FlowView() {
                     <tr>
                       <td colSpan={10} className="p-0 bg-(--color-fill-subtle)">
                         <div className="sticky left-0 w-fit max-w-[85vw] border-l-2 border-[#0071e3] px-4 py-3 text-[13px] text-(--color-text-secondary)">
+                          {summary.group && (
+                            <div className="mb-2">
+                              <p className="font-medium tabular-nums text-(--color-text-primary)">
+                                Group totals · {summary.group.activeCount} active · {summary.group.closedCount} closed
+                              </p>
+                              {summary.group.endings === null ? (
+                                <p>End reasons are unavailable.</p>
+                              ) : summary.group.endings.length > 0 && (
+                                <dl aria-label="End reasons for closed connections" className="mt-1 flex flex-wrap gap-x-4 gap-y-1">
+                                  {summary.group.endings.map(({ label, count }) => (
+                                    <div key={label} className="flex gap-1.5">
+                                      <dt className="first-letter:uppercase">{label}</dt>
+                                      <dd className="font-medium tabular-nums text-(--color-text-primary)">{count}</dd>
+                                    </div>
+                                  ))}
+                                </dl>
+                              )}
+                            </div>
+                          )}
+                          <p>Rules and proxy chains can vary within this group.</p>
                           <p>{summary.hint}</p>
                           <SummaryPreview key={summary.prompt} prompt={summary.prompt} />
                           <FlowDiagnostics key={String(includeClosed)} ids={flow.flowIds} />
