@@ -12,6 +12,7 @@ license = { workspace = true }
 # Error handing & logging
 thiserror = "2"
 anyhow = "1"
+arc-swap = "1"
 libc = "0.2"
 
 # Async
@@ -167,6 +168,7 @@ default = [
     "zero_copy",
     "tls",
     "aws-lc-rs",
+    "dns-doh3-aws-lc-rs",
     "tun",
     "port",
     "reality",
@@ -203,6 +205,8 @@ ring = [
     "chimera-dns/ring",
     "boringtun?/ring",
 ]
+dns-doh3-aws-lc-rs = ["aws-lc-rs", "chimera-dns/doh3-aws-lc-rs"]
+dns-doh3-ring = ["ring", "chimera-dns/doh3-ring"]
 
 ws = ["tokio-tungstenite"]
 

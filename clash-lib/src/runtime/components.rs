@@ -24,8 +24,29 @@ use crate::{
 #[cfg(feature = "tun")]
 use crate::{app::net::clear_net_config, proxy::tun};
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct FakeIpRuntimeSettings {
+    pub(super) range: ipnet::IpNet,
+    pub(super) range6: Option<ipnet::IpNet>,
+    pub(super) reserved_ips: Vec<std::net::IpAddr>,
+}
+
+impl FakeIpRuntimeSettings {
+    pub(super) fn from_dns(dns: &dns::Config) -> Option<Self> {
+        (dns.enable && dns.enhance_mode == config::def::DNSMode::FakeIp).then(|| {
+            Self {
+                range: dns.fake_ip_range,
+                range6: dns.fake_ip_range6,
+                reserved_ips: dns.tun_reserved_ips.clone(),
+            }
+        })
+    }
+}
+
 pub(super) struct RuntimeComponents {
     pub(super) cache_store: profile::ThreadSafeCacheFile,
+    pub(super) store_fake_ip: bool,
+    pub(super) fake_ip_settings: Option<FakeIpRuntimeSettings>,
     pub(super) dns_resolver: ThreadSafeDNSResolver,
     pub(super) control_plane_dns_resolver: ThreadSafeDNSResolver,
     pub(super) outbound_manager: Arc<OutboundManager>,
@@ -415,6 +436,8 @@ impl RuntimeComponents {
         let cancellation_token = tokio_util::sync::CancellationToken::new();
         Ok(Self {
             cache_store: self.cache_store.clone(),
+            store_fake_ip: self.store_fake_ip,
+            fake_ip_settings: self.fake_ip_settings.clone(),
             dns_resolver: self.dns_resolver.clone(),
             control_plane_dns_resolver: self.control_plane_dns_resolver.clone(),
             outbound_manager: self.outbound_manager.clone(),

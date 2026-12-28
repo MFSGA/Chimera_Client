@@ -22,7 +22,7 @@ pub mod config;
 mod dhcp;
 mod dns_client;
 pub mod execution;
-mod fakeip;
+pub(crate) mod fakeip;
 mod filters;
 pub mod health;
 mod helper;

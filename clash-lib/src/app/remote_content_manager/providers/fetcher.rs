@@ -381,7 +381,6 @@ where
         let pending_acceptance = self.prepared_cache_pending_acceptance.clone();
         let initial_immediate_refresh = self.initial_immediate_refresh.clone();
         let initialized = self.initialized.clone();
-        let interval = self.interval;
 
         finish_published_transaction(async move {
             let published = if let Some(on_update) = on_update {
@@ -393,10 +392,10 @@ where
 
             inner.updated_at = modified;
             inner.hash = hash;
-            initial_immediate_refresh.store(
-                cache_needs_immediate_update(SystemTime::now(), modified, interval),
-                Ordering::Release,
-            );
+            // Preparation was deliberately offline. Once the candidate is
+            // active, a configured poller must refresh the accepted cache
+            // exactly once, even when its timestamp is recent.
+            initial_immediate_refresh.store(true, Ordering::Release);
             initialized.store(true, Ordering::Release);
             *pending_acceptance.lock().await = published && has_acceptance_hook;
 
@@ -432,7 +431,8 @@ where
             return;
         }
         self.pull_loop(
-            self.initial_immediate_refresh.load(Ordering::Acquire),
+            !self.initialized.load(Ordering::Acquire)
+                || self.initial_immediate_refresh.load(Ordering::Acquire),
             tokio::time::interval(self.ticker_interval),
         )
         .await;
@@ -662,7 +662,6 @@ where
         let on_cache_commit_accepted = self.on_cache_commit_accepted.clone();
         let name = self.name.clone();
         let cancel_token = self.cancel_token.clone();
-        let fire_immediately = immediately_update;
 
         tokio::spawn(async move {
             let run = |()| {
@@ -677,8 +676,10 @@ where
                 )
             };
 
-            if fire_immediately {
-                run(()).await;
+            // Tokio's first tick is immediate. Keep it for stale caches and
+            // failed startup retries, but skip it after a successful fresh load.
+            if !immediately_update {
+                ticker.tick().await;
             }
             loop {
                 tokio::select! {
@@ -1444,6 +1445,64 @@ mod tests {
             b"invalid cached content",
             "failed validation must not overwrite existing cache"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn polling_skips_initial_tick_after_fresh_load() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        for (state, age, initial_reads) in [
+            ("cold", None, 1),
+            ("fresh", Some(0), 0),
+            ("stale", Some(120), 1),
+            ("deferred", Some(0), 1),
+            ("retry", None, 2),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("provider.yaml");
+            if let Some(seconds) = age {
+                std::fs::write(&path, b"nodes").unwrap();
+                let modified = SystemTime::now() - Duration::from_secs(seconds);
+                filetime::set_file_mtime(&path, modified.into()).unwrap();
+            }
+            let reads = Arc::new(AtomicUsize::new(0));
+            let hits = reads.clone();
+            let mut vehicle = MockProviderVehicle::new();
+            vehicle
+                .expect_path()
+                .return_const(path.to_string_lossy().into_owned());
+            vehicle.expect_typ().return_const(ProviderVehicleType::Http);
+            vehicle.expect_read().returning(move || {
+                if hits.fetch_add(1, Ordering::SeqCst) == 0 && state == "retry" {
+                    return Err(std::io::Error::other("transient startup failure"));
+                }
+                Ok(b"nodes".to_vec())
+            });
+            let updater = |_: ()| -> BoxFuture<'static, anyhow::Result<()>> {
+                Box::pin(async { Ok(()) })
+            };
+            let mut fetcher = Fetcher::new(
+                state.to_owned(),
+                Duration::from_secs(60),
+                Arc::new(vehicle),
+                |_| Ok(()),
+                Some(updater),
+            );
+            if state == "deferred" {
+                assert!(fetcher.prepare_candidate_from_cache().await.unwrap());
+                assert_eq!(reads.load(Ordering::SeqCst), 0);
+                fetcher.accept_prepared_candidate_after_commit().await;
+            }
+            assert_eq!(fetcher.initial().await.is_err(), state == "retry");
+            assert_eq!(reads.load(Ordering::SeqCst), usize::from(age.is_none()));
+            fetcher.start_polling().await;
+            fetcher.start_polling().await;
+            sleep(Duration::from_secs(1)).await;
+            assert_eq!(reads.load(Ordering::SeqCst), initial_reads, "{state}");
+            sleep(Duration::from_secs(60)).await;
+            assert_eq!(reads.load(Ordering::SeqCst), initial_reads + 1, "{state}");
+            fetcher.destroy().await;
+        }
     }
 
     #[tokio::test]

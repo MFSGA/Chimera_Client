@@ -23,6 +23,7 @@ pub(super) fn convert(c: &def::Config) -> Result<General, crate::Error> {
             external_controller_ipc: c.external_controller_ipc.clone(),
         },
         mode: c.mode,
+        find_process_mode: c.find_process_mode,
         log_level: c.log_level,
         ipv6: c.ipv6,
         interface: c.interface.as_ref().map(|iface| {

@@ -65,9 +65,8 @@ pub(super) fn convert(mut c: def::Config) -> Result<config::Config, crate::Error
     }
     let dns: crate::app::dns::Config = (&c).try_into()?;
     validate_global_ipv6(&c, &dns)?;
-    let mut tun = tun::convert(c.tun.take())?;
+    let tun = tun::convert(c.tun.take())?;
     validate_dns_tun_ipv6(c.ipv6, &dns, &tun)?;
-    configure_fake_ip_route(&dns, &mut tun)?;
 
     config::Config {
         proxies: c.proxy.take().unwrap_or_default().into_iter().try_fold(
@@ -205,18 +204,7 @@ fn validate_global_ipv6(
         }
     }
 
-    let name_servers = dns
-        .nameserver
-        .iter()
-        .chain(dns.fallback.iter())
-        .chain(dns.default_nameserver.iter())
-        .chain(dns.proxy_server_nameserver.iter().flatten())
-        .chain(dns.direct_nameserver.iter().flatten())
-        .chain(dns.nameserver_policy.values().flatten());
-    if name_servers
-        .into_iter()
-        .any(|nameserver| matches!(&nameserver.host, url::Host::Ipv6(_)))
-    {
+    if dns.has_ipv6_nameserver() {
         return Err(Error::InvalidConfig(
             "ipv6 is disabled but a DNS nameserver uses an IPv6 address".to_owned(),
         ));
@@ -320,11 +308,12 @@ fn validate_dns_tun_ipv6(
     Ok(())
 }
 
-fn configure_fake_ip_route(
-    dns: &crate::app::dns::Config,
+pub(super) fn configure_fake_ip_route(
+    dns: &mut crate::app::dns::Config,
     tun: &mut config::TunConfig,
 ) -> Result<(), Error> {
     if !tun.enable || !dns.enable || dns.enhance_mode != def::DNSMode::FakeIp {
+        dns.tun_reserved_ips.clear();
         return Ok(());
     }
 
@@ -337,15 +326,24 @@ fn configure_fake_ip_route(
         }
     };
 
-    let tun_network = tun.gateway.trunc();
-    if tun_network.contains(&fake_ip_range.network())
-        || fake_ip_range.contains(&tun_network.network())
-    {
-        return Err(Error::InvalidConfig(format!(
-            "tun gateway subnet `{tun_network}` overlaps fake-ip-range \
-             `{fake_ip_range}`; use separate subnets"
-        )));
+    let mut reserved_ips = vec![std::net::IpAddr::V4(tun.gateway.addr())];
+    if tun.gateway.prefix_len() < 31 {
+        reserved_ips.push(std::net::IpAddr::V4(tun.gateway.broadcast()));
     }
+    reserved_ips.extend(tun.dns_hijack_rules.iter().filter_map(|rule| {
+        match rule.address {
+            config::DnsHijackAddress::Any => None,
+            config::DnsHijackAddress::Ip(address) => Some(address),
+        }
+    }));
+    reserved_ips.sort_unstable();
+    reserved_ips.dedup();
+    crate::app::dns::fakeip::FakeDns::validate_reserved_ips(
+        ipnet::IpNet::V4(fake_ip_range),
+        crate::app::dns::fakeip::IpFamily::V4,
+        &reserved_ips,
+    )?;
+    dns.tun_reserved_ips = reserved_ips;
 
     let fake_ip_route = ipnet::IpNet::V4(fake_ip_range.trunc());
     if !tun.route_all && !tun.routes.contains(&fake_ip_route) {
@@ -821,6 +819,41 @@ proxies:
     }
 
     #[test]
+    fn proxy_dns_policy_ipv6_gate_checks_every_upstream() {
+        let yaml = r#"
+ipv6: false
+bind-address: 127.0.0.1
+dns:
+  enable: true
+  nameserver: [192.0.2.53]
+  proxy-server-nameserver: [192.0.2.54]
+  proxy-server-nameserver-policy:
+    node.example: [192.0.2.55, 'udp://[2001:db8::53]:53']
+"#;
+        let raw = yaml.parse::<def::Config>().unwrap();
+        let err = convert(raw).err().expect("second upstream must be checked");
+        assert!(
+            err.to_string()
+                .contains("DNS nameserver uses an IPv6 address"),
+            "{err}"
+        );
+
+        let mut raw = yaml.parse::<def::Config>().unwrap();
+        raw.ipv6 = true;
+        let mut internal = convert(raw).expect("IPv6 policy allowed when enabled");
+        internal.general.ipv6 = false;
+        let err = crate::Config::Internal(internal)
+            .try_parse()
+            .err()
+            .expect("internal config cannot bypass IPv6 policy");
+        assert!(
+            err.to_string()
+                .contains("DNS nameserver uses an IPv6 address"),
+            "{err}"
+        );
+    }
+
+    #[test]
     fn ipv6_disabled_rejects_literal_ipv6_proxy_server() {
         let error = match convert(parse_config(
             "proxies:\n  - name: ipv6-node\n    type: socks5\n    server: '2001:db8::1'\n    port: 1080\n",
@@ -1280,13 +1313,55 @@ tun:
         }
     }
 
+    #[cfg(feature = "tun")]
     #[test]
-    fn reject_overlapping_tun_and_fake_ip_subnets() {
+    fn internal_fake_ip_revalidates_tun_reservations_after_changes() {
+        let mut cfg = parse_config("");
+        cfg.dns.enable = true;
+        cfg.dns.enhanced_mode = def::DNSMode::FakeIp;
+        cfg.dns.fake_ip_range = "198.18.0.0/30".to_string();
+        cfg.dns.nameserver = vec!["1.1.1.1".to_string()];
+        let mut config = convert(cfg).expect("valid standalone Fake-IP pool");
+        assert!(config.dns.tun_reserved_ips.is_empty());
+
+        config.tun.enable = true;
+        config.tun.gateway = "198.18.0.2/30".parse().unwrap();
+        assert!(matches!(
+            crate::Config::Internal(config).try_parse(),
+            Err(Error::InvalidConfig(message)) if message.contains("no allocatable addresses")
+        ));
+    }
+
+    #[cfg(feature = "tun")]
+    #[test]
+    fn internal_fake_ip_replaces_and_clears_stale_tun_addresses() {
+        let mut cfg = parse_config("tun: {enable: true, gateway: 198.18.0.1/30}");
+        cfg.dns.enable = true;
+        cfg.dns.enhanced_mode = def::DNSMode::FakeIp;
+        cfg.dns.fake_ip_range = "198.18.0.0/16".to_string();
+        cfg.dns.nameserver = vec!["1.1.1.1".to_string()];
+        let mut config = convert(cfg).expect("valid TUN pool");
+        config.tun.gateway = "198.18.0.6/30".parse().unwrap();
+        let config = config.validate().expect("recalculate reservations");
+        let mut config = config.validate().expect("repeat validation");
+        assert_eq!(
+            config.dns.tun_reserved_ips,
+            ["198.18.0.6", "198.18.0.7"]
+                .map(|ip| ip.parse::<std::net::IpAddr>().unwrap())
+        );
+        config.tun.enable = false;
+        let config = config.validate().expect("TUN disabled");
+        assert!(config.dns.tun_reserved_ips.is_empty());
+    }
+
+    #[test]
+    fn fake_ip_mode_allows_overlapping_tun_and_fake_ip_subnets() {
         let mut cfg = parse_config(
             r#"
 tun:
   enable: true
-  gateway: 198.18.0.1/30
+  gateway: 198.18.0.2/30
+  dns-hijack: ["198.18.0.4:53"]
 "#,
         );
         cfg.dns.enable = true;
@@ -1294,13 +1369,51 @@ tun:
         cfg.dns.fake_ip_range = "198.18.0.0/16".to_string();
         cfg.dns.nameserver = vec!["1.1.1.1".to_string()];
 
-        match convert(cfg) {
-            Err(Error::InvalidConfig(message)) => {
-                assert!(message.contains("overlaps fake-ip-range"));
-            }
-            Err(other) => panic!("unexpected error: {other}"),
-            Ok(_) => panic!("overlapping subnets must be rejected"),
+        let result = super::config::Config::try_from(cfg);
+        if !cfg!(feature = "tun") {
+            assert!(matches!(
+                result,
+                Err(Error::InvalidConfig(message)) if message.contains("without the `tun` feature")
+            ));
+            return;
         }
+        let converted = result.expect("compatible overlapping ranges should work");
+        assert!(
+            converted
+                .tun
+                .routes
+                .contains(&"198.18.0.0/16".parse().unwrap())
+        );
+        assert_eq!(
+            converted.dns.tun_reserved_ips,
+            ["198.18.0.2", "198.18.0.3", "198.18.0.4"]
+                .map(|ip| ip.parse::<std::net::IpAddr>().unwrap())
+        );
+    }
+
+    #[test]
+    fn fake_ip_tun_rejects_reservations_that_consume_the_entire_pool() {
+        let mut cfg = parse_config(
+            r#"
+tun:
+  enable: true
+  gateway: 198.18.0.1/30
+  dns-hijack: ["198.18.0.2:53"]
+"#,
+        );
+        cfg.dns.enable = true;
+        cfg.dns.enhanced_mode = def::DNSMode::FakeIp;
+        cfg.dns.fake_ip_range = "198.18.0.0/30".to_string();
+        cfg.dns.nameserver = vec!["1.1.1.1".to_string()];
+
+        let error = match convert(cfg) {
+            Err(error) => error,
+            Ok(_) => panic!("no Fake-IP lease must remain"),
+        };
+        assert!(
+            matches!(error, Error::InvalidConfig(ref message) if message.contains("no allocatable addresses")),
+            "{error}"
+        );
     }
 
     #[test]

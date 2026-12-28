@@ -22,6 +22,26 @@ use std::{
 use tracing::warn;
 use url::Url;
 
+#[cfg(not(any(feature = "dns-doh3-aws-lc-rs", feature = "dns-doh3-ring")))]
+pub(crate) fn validate_doh3_listener_feature(
+    has_doh3_listener: bool,
+) -> Result<(), Error> {
+    if has_doh3_listener {
+        return Err(Error::InvalidConfig(
+            "dns.listen.doh3 requires the dns-doh3-aws-lc-rs or dns-doh3-ring feature"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(any(feature = "dns-doh3-aws-lc-rs", feature = "dns-doh3-ring"))]
+pub(crate) fn validate_doh3_listener_feature(
+    _has_doh3_listener: bool,
+) -> Result<(), Error> {
+    Ok(())
+}
+
 #[derive(Clone, Debug)]
 pub struct NameServer {
     pub net: DNSNetMode,
@@ -76,6 +96,8 @@ pub struct Config {
     pub direct_nameserver_follow_policy: bool,
     pub fake_ip_range: ipnet::IpNet,
     pub fake_ip_range6: Option<ipnet::IpNet>,
+    /// Addresses inside the Fake-IP pool that are owned by the active TUN.
+    pub tun_reserved_ips: Vec<IpAddr>,
     pub fake_ip_filter: Vec<String>,
     pub fake_ip_ttl: u32,
     pub fake_ip_filter_mode: FakeIpFilterMode,
@@ -222,6 +244,23 @@ pub(crate) fn normalize_fallback_domain_patterns(
 }
 
 impl Config {
+    /// Apply the global IPv6 policy to all configured resolver addresses.
+    pub(crate) fn has_ipv6_nameserver(&self) -> bool {
+        self.nameserver
+            .iter()
+            .chain(&self.fallback)
+            .chain(&self.default_nameserver)
+            .chain(self.proxy_server_nameserver.iter().flatten())
+            .chain(self.direct_nameserver.iter().flatten())
+            .chain(self.nameserver_policy.values().flatten())
+            .chain(
+                self.proxy_server_nameserver_policy
+                    .iter()
+                    .flat_map(|(_, servers)| servers),
+            )
+            .any(|server| matches!(&server.host, url::Host::Ipv6(_)))
+    }
+
     pub fn parse_nameserver(servers: &[String]) -> Result<Vec<NameServer>, Error> {
         let mut nameservers = vec![];
 
@@ -775,6 +814,9 @@ impl TryFrom<&crate::config::def::Config> for Config {
     fn try_from(c: &crate::config::def::Config) -> Result<Self, Self::Error> {
         let dc = &c.dns;
         validate_fake_ip_filter_patterns(&dc.fake_ip_filter)?;
+        validate_doh3_listener_feature(dc.listen.as_ref().is_some_and(|listen| {
+            matches!(listen, DNSListen::Multiple(config) if config.doh3.is_some())
+        }))?;
         let compiled_policy = super::policy::CompiledDnsPolicy::compile(c)?;
         if dc.enable && dc.nameserver.is_empty() {
             return Err(Error::InvalidConfig(String::from(
@@ -1004,6 +1046,7 @@ impl TryFrom<&crate::config::def::Config> for Config {
                     Ok(parsed)
                 })
                 .transpose()?,
+            tun_reserved_ips: Vec::new(),
             fake_ip_filter: dc.fake_ip_filter.clone(),
             fake_ip_ttl: u32::try_from(dc.fake_ip_ttl.max(1)).map_err(|_| {
                 Error::InvalidConfig(

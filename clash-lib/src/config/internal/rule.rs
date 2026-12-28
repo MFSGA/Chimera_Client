@@ -48,6 +48,7 @@ pub enum RuleType {
     RuleSet {
         rule_set: String,
         target: String,
+        no_resolve: bool,
     },
     SrcPort {
         port: u16,
@@ -153,6 +154,7 @@ impl RuleType {
             "RULE-SET" => Ok(RuleType::RuleSet {
                 rule_set: payload.to_string(),
                 target: target.to_string(),
+                no_resolve,
             }),
             "SRC-PORT" => Ok(RuleType::SrcPort {
                 port: payload.parse().map_err(|_| {
@@ -201,15 +203,16 @@ impl RuleType {
             ))),
         }?;
 
-        // Match ref/: no-resolve only makes sense for IP-address/GeoIP
-        // matching. For source CIDR it is accepted for compatibility; source
-        // addresses are already IPs and never require DNS resolution.
+        // Match ref/: no-resolve applies to IP/GeoIP and RULE-SET matching.
+        // For source CIDR it is accepted for compatibility; source addresses
+        // are already IPs and never require DNS resolution.
         if no_resolve
             && !matches!(
                 &rule,
                 RuleType::GeoIP { .. }
                     | RuleType::IpCidr { .. }
                     | RuleType::SrcCidr { .. }
+                    | RuleType::RuleSet { .. }
             )
         {
             return Err(Error::InvalidConfig(format!(
@@ -364,13 +367,12 @@ mod tests {
     }
 
     #[test]
-    fn no_resolve_is_only_valid_for_ip_and_geo_rules() {
+    fn no_resolve_is_valid_for_ip_geo_and_rule_set_rules() {
         for line in [
             "DOMAIN,example.com,PROXY,no-resolve",
             "DOMAIN-SUFFIX,example.com,PROXY,no-resolve",
             "DOMAIN-REGEX,^api\\.example\\.com$,PROXY,no-resolve",
             "GEOSITE,cn,PROXY,no-resolve",
-            "RULE-SET,provider,PROXY,no-resolve",
             "PROCESS-NAME,browser,PROXY,no-resolve",
             "NETWORK,TCP,PROXY,no-resolve",
             "MATCH,DIRECT,no-resolve",
@@ -397,6 +399,7 @@ mod tests {
             "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve",
             "IP-CIDR6,2001:db8::/32,DIRECT,no-resolve",
             "SRC-IP-CIDR,192.168.0.0/16,DIRECT,no-resolve",
+            "RULE-SET,provider,PROXY,no-resolve",
             "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve,interface=en0",
         ] {
             assert!(
@@ -404,6 +407,15 @@ mod tests {
                 "valid no-resolve rule should still parse: {line}"
             );
         }
+
+        assert!(matches!(
+            RuleType::try_from("RULE-SET,provider,PROXY,no-resolve".to_string())
+                .unwrap(),
+            RuleType::RuleSet {
+                no_resolve: true,
+                ..
+            }
+        ));
     }
 
     #[test]

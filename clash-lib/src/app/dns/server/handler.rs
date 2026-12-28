@@ -1032,22 +1032,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fake_ipv4_pool_exhaustion_is_propagated_as_dns_error() {
+    async fn fake_ip_allocation_error_is_propagated_as_dns_error() {
         let mut resolver = MockClashResolver::new();
         resolver.expect_ipv6().return_const(false);
         resolver.expect_fake_ip_enabled().return_const(true);
         resolver.expect_fake_ip_v6_enabled().return_const(false);
         resolver.expect_should_fake_ip().once().return_const(true);
-        resolver
-            .expect_resolve_v4()
-            .once()
-            .returning(|_, _| Err(anyhow::anyhow!("fake-ip pool exhausted")));
+        resolver.expect_resolve_v4().once().returning(|_, _| {
+            Err(anyhow::anyhow!("fake-ip pool has no reusable addresses"))
+        });
         resolver.expect_exchange().never();
         let resolver: ThreadSafeDNSResolver = Arc::new(resolver);
         let err = exchange_with_resolver(&resolver, &query(RecordType::A), true)
             .await
             .expect_err("pool exhaustion must become a DNS error");
-        assert!(err.to_string().contains("pool exhausted"), "{err}");
+        assert!(err.to_string().contains("no reusable addresses"), "{err}");
     }
 
     #[tokio::test]

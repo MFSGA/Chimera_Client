@@ -1,14 +1,27 @@
+use std::{net::IpAddr, time::Duration};
+
 use async_trait::async_trait;
 
 use crate::app::profile::ThreadSafeCacheFile;
 
-use super::{IpFamily, Store};
+use super::{AssignmentResult, IpFamily, Store};
 
-pub struct FileStore(ThreadSafeCacheFile);
+pub struct FileStore {
+    cache: ThreadSafeCacheFile,
+    persistent: bool,
+}
 
 impl FileStore {
+    #[cfg(test)]
     pub fn new(store: ThreadSafeCacheFile) -> Self {
-        Self(store)
+        Self::with_persistence(store, true)
+    }
+
+    pub(crate) fn with_persistence(
+        cache: ThreadSafeCacheFile,
+        persistent: bool,
+    ) -> Self {
+        Self { cache, persistent }
     }
 
     fn host_key(host: &str, family: IpFamily) -> String {
@@ -28,39 +41,129 @@ impl Store for FileStore {
         host: &str,
         family: IpFamily,
     ) -> Option<std::net::IpAddr> {
-        self.0
-            .get_fake_ip(&Self::host_key(host, family))
+        self.cache
+            .get_fake_ip_by_host_key(&Self::host_key(host, family), self.persistent)
+            .await
+            .and_then(|ip| ip.parse().ok())
+            .filter(|ip| IpFamily::of(*ip) == family)
+    }
+
+    async fn get_by_host_and_renew_lease(
+        &mut self,
+        host: &str,
+        family: IpFamily,
+        lease_duration: Duration,
+    ) -> Option<IpAddr> {
+        self.cache
+            .get_fake_ip_by_host_and_renew_lease(
+                &Self::host_key(host, family),
+                host,
+                family == IpFamily::V6,
+                self.persistent,
+                lease_duration,
+            )
             .await
             .and_then(|ip| ip.parse().ok())
     }
 
+    async fn unexpired_mappings(&mut self) -> Vec<IpAddr> {
+        if !self.persistent {
+            Vec::new()
+        } else {
+            let include_unloaded_persisted =
+                !self.cache.persisted_fake_ip_state_loaded();
+            self.cache
+                .unexpired_fake_ip_mappings(include_unloaded_persisted)
+                .await
+        }
+    }
+
+    #[cfg(test)]
     async fn pub_by_host(
         &mut self,
         host: &str,
         family: IpFamily,
         ip: std::net::IpAddr,
     ) {
-        self.0
+        self.cache
             .set_host_to_ip(&Self::host_key(host, family), &ip.to_string())
             .await;
     }
 
     async fn get_by_ip(&mut self, ip: std::net::IpAddr) -> Option<String> {
-        self.0.get_fake_ip(&ip.to_string()).await
+        let host = self
+            .cache
+            .get_fake_host_by_ip(&ip.to_string(), self.persistent)
+            .await?;
+        (self.get_by_host(&host, IpFamily::of(ip)).await == Some(ip)).then_some(host)
     }
 
+    #[cfg(test)]
     async fn put_by_ip(&mut self, ip: std::net::IpAddr, host: &str) {
-        self.0.set_ip_to_host(&ip.to_string(), host).await;
+        let family = IpFamily::of(ip);
+        self.cache
+            .set_fake_ip_mapping_with_persistence(
+                &ip.to_string(),
+                &Self::host_key(host, family),
+                host,
+                family == IpFamily::V6,
+                self.persistent,
+            )
+            .await;
+    }
+
+    async fn try_assign(
+        &mut self,
+        ip: std::net::IpAddr,
+        host: &str,
+        family: IpFamily,
+        lease_duration: Duration,
+    ) -> bool {
+        matches!(
+            self.try_assign_with_retry_at(ip, host, family, lease_duration)
+                .await,
+            AssignmentResult::Assigned
+        )
+    }
+
+    async fn try_assign_with_retry_at(
+        &mut self,
+        ip: std::net::IpAddr,
+        host: &str,
+        family: IpFamily,
+        lease_duration: Duration,
+    ) -> AssignmentResult {
+        if IpFamily::of(ip) != family {
+            return AssignmentResult::Occupied { retry_at: None };
+        }
+        self.cache
+            .try_assign_fake_ip_with_retry_at(
+                &ip.to_string(),
+                &Self::host_key(host, family),
+                host,
+                family == IpFamily::V6,
+                self.persistent,
+                lease_duration,
+            )
+            .await
+    }
+
+    async fn availability_generation(&mut self) -> Option<u64> {
+        Some(self.cache.fake_ip_availability_generation())
     }
 
     async fn del_by_host(&mut self, host: &str, family: IpFamily) {
-        self.0
-            .delete_fake_ip_by_host_family(host, family == IpFamily::V6)
+        self.cache
+            .delete_fake_ip_by_host_family(
+                host,
+                family == IpFamily::V6,
+                self.persistent,
+            )
             .await;
     }
 
     async fn exist(&mut self, ip: std::net::IpAddr) -> bool {
-        self.0.get_fake_ip(&ip.to_string()).await.is_some()
+        self.get_by_ip(ip).await.is_some()
     }
 
     async fn copy_to(&self, #[allow(unused)] store: &mut Box<dyn Store>) {

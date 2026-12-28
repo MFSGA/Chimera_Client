@@ -1,5 +1,11 @@
 [default]
 locale = "en"
+# Exact negative-test keys from the DNS/TUN configuration fixtures.
+extend-ignore-re = [
+    '\b(use-sytem-hosts|cache-algoritm|nameserver-polcy|namserver-policy)\b',
+    '\b(proxy-server-nameserver-policiy|edns-clinet-subnet)\b',
+    '\b(route-exclude-addres|include-interfac|exclude-interfac)\b',
+]
 
 [default.extend-words]
 # Explicit Congestion Notification codepoints and names from etherparse.

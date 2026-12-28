@@ -1,3 +1,4 @@
+mod execution;
 #[cfg(test)]
 mod rule_interface_tests;
 pub(crate) mod rules;
@@ -5,7 +6,7 @@ pub(crate) mod rules;
 use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
 
 pub use rules::RuleMatcher;
-use tracing::{error, info, trace};
+use tracing::{error, info};
 
 use crate::{
     Session,
@@ -13,7 +14,9 @@ use crate::{
         dns::ThreadSafeDNSResolver,
         remote_content_manager::providers::{
             ProviderVehicleType, file_vehicle, http_vehicle,
-            rule_provider::{RuleProviderImpl, ThreadSafeRuleProvider},
+            rule_provider::{
+                RuleProviderImpl, RuleSetBehavior, ThreadSafeRuleProvider,
+            },
         },
         router::rules::{
             composite::CompositeRule, domain::Domain, domain_keyword::DomainKeyword,
@@ -25,8 +28,6 @@ use crate::{
     common::{geodata::GeoDataLookup, mmdb::MmdbLookup},
     config::internal::{config::RuleProviderDef, rule::RuleType},
 };
-
-const MATCH: &str = "MATCH";
 
 /// Keep optional routing constraints attached to the matched rule without
 /// changing every concrete matcher or the composite rule implementation.
@@ -62,17 +63,38 @@ impl RuleMatcher for InterfaceRule {
         self.inner.should_resolve_ip()
     }
 
+    fn should_resolve_ip_for_session(&self, sess: &Session) -> bool {
+        self.inner.should_resolve_ip_for_session(sess)
+    }
+
+    fn evaluate_for_route(
+        &self,
+        sess: &Session,
+        allow_ip_resolution: bool,
+    ) -> Option<bool> {
+        self.inner.evaluate_for_route(sess, allow_ip_resolution)
+    }
+
+    fn evaluate_for_route_with_process(
+        &self,
+        sess: &mut Session,
+        allow_ip_resolution: bool,
+        find_process: &mut dyn FnMut(&mut Session),
+    ) -> Option<bool> {
+        self.inner.evaluate_for_route_with_process(
+            sess,
+            allow_ip_resolution,
+            find_process,
+        )
+    }
+
     fn interface(&self) -> Option<&str> {
         Some(&self.interface)
     }
 }
 
 pub struct Router {
-    rules: Vec<Box<dyn RuleMatcher>>,
-    dns_resolver: ThreadSafeDNSResolver,
-    // kept aligned with clash-rs matcher flow
-    country_mmdb: Option<MmdbLookup>,
-    asn_mmdb: Option<MmdbLookup>,
+    execution: execution::RuleExecution,
     rule_providers: HashMap<String, ThreadSafeRuleProvider>,
     deferred_rule_providers: Vec<ThreadSafeRuleProvider>,
 }
@@ -165,9 +187,66 @@ impl Router {
             rule_providers,
             dns_resolver,
             options,
-            &[],
+            HashMap::new(),
         )
         .await
+    }
+
+    /// Construct only the inline domain providers needed during DNS bootstrap.
+    /// Keep the configured spelling on the provider for routing, and index the
+    /// DNS registry by the normalized selector. Both use the same instance.
+    pub(crate) async fn prepare_dns_rule_sets(
+        rule_providers: &mut HashMap<String, RuleProviderDef>,
+        required_dns_rule_sets: &[String],
+    ) -> Result<HashMap<String, ThreadSafeRuleProvider>, crate::Error> {
+        let mut prepared = HashMap::new();
+        for requested in required_dns_rule_sets {
+            let mut matches = rule_providers
+                .keys()
+                .filter(|name| name.eq_ignore_ascii_case(requested));
+            let Some(name) = matches.next().cloned() else {
+                return Err(crate::Error::InvalidConfig(
+                    "DNS nameserver-policy references a missing RuleSet provider"
+                        .to_owned(),
+                ));
+            };
+            if matches.next().is_some() {
+                return Err(crate::Error::InvalidConfig(
+                    "DNS nameserver-policy RuleSet provider name is ambiguous"
+                        .to_owned(),
+                ));
+            }
+            let inline = match rule_providers.remove(&name) {
+                Some(RuleProviderDef::Inline(inline))
+                    if inline.behavior == RuleSetBehavior::Domain =>
+                {
+                    inline
+                }
+                _ => {
+                    return Err(crate::Error::InvalidConfig(
+                        "DNS nameserver-policy RuleSet requires an inline domain provider"
+                            .to_owned(),
+                    ));
+                }
+            };
+            let provider: ThreadSafeRuleProvider = Arc::new(RuleProviderImpl::new(
+                name.clone(),
+                inline.behavior,
+                Default::default(),
+                None,
+                None,
+                None,
+                None,
+                Some(inline.inline_rules),
+            ));
+            provider.initialize().await.map_err(|_| {
+                crate::Error::InvalidConfig(format!(
+                    "DNS nameserver-policy RuleSet provider {name} failed initialization"
+                ))
+            })?;
+            prepared.insert(requested.clone(), provider);
+        }
+        Ok(prepared)
     }
 
     pub(crate) async fn new_with_provider_initialization_and_dns_rule_sets(
@@ -175,7 +254,7 @@ impl Router {
         rule_providers: HashMap<String, RuleProviderDef>,
         dns_resolver: ThreadSafeDNSResolver,
         options: RouterProviderInitOptions,
-        required_dns_rule_sets: &[String],
+        prepared_dns_rule_sets: HashMap<String, ThreadSafeRuleProvider>,
     ) -> Result<Self, crate::Error> {
         let RouterProviderInitOptions {
             country_mmdb,
@@ -193,7 +272,7 @@ impl Router {
             geodata.clone(),
             cwd,
             defer_http_providers,
-            required_dns_rule_sets,
+            prepared_dns_rule_sets,
         )
         .await?;
 
@@ -210,10 +289,12 @@ impl Router {
             .collect::<Result<Vec<_>, _>>()?;
 
         Ok(Self {
-            rules,
-            dns_resolver,
-            country_mmdb,
-            asn_mmdb,
+            execution: execution::RuleExecution::new(
+                rules,
+                dns_resolver,
+                country_mmdb,
+                asn_mmdb,
+            ),
             rule_providers: rule_provider_registry,
             deferred_rule_providers,
         })
@@ -224,7 +305,7 @@ impl Router {
     #[allow(clippy::too_many_arguments)]
     pub async fn new_with_dns_rule_sets(
         rules: Vec<RuleType>,
-        rule_providers: HashMap<String, RuleProviderDef>,
+        mut rule_providers: HashMap<String, RuleProviderDef>,
         dns_resolver: ThreadSafeDNSResolver,
         country_mmdb: Option<MmdbLookup>,
         asn_mmdb: Option<MmdbLookup>,
@@ -232,6 +313,9 @@ impl Router {
         cwd: String,
         required_dns_rule_sets: &[String],
     ) -> Result<Self, crate::Error> {
+        let prepared =
+            Self::prepare_dns_rule_sets(&mut rule_providers, required_dns_rule_sets)
+                .await?;
         Self::new_with_provider_initialization_and_dns_rule_sets(
             rules,
             rule_providers,
@@ -243,7 +327,7 @@ impl Router {
                 cwd,
                 defer_http_providers: false,
             },
-            required_dns_rule_sets,
+            prepared,
         )
         .await
     }
@@ -312,126 +396,24 @@ impl Router {
     }
 
     pub fn get_all_rules(&self) -> Vec<RuleSnapshot> {
-        self.rules
-            .iter()
-            .map(|rule| RuleSnapshot {
-                type_name: rule.type_name().to_string(),
-                proxy: rule.target().to_string(),
-                payload: rule.payload(),
-                interface: rule.interface().map(str::to_owned),
-            })
-            .collect()
+        self.execution.snapshots()
     }
 
     pub async fn match_route(
         &self,
         sess: &mut Session,
     ) -> (&str, Option<&Box<dyn RuleMatcher>>) {
-        let mut sess_resolved = false;
-
-        for r in self.rules.iter() {
-            if sess.destination.is_domain()
-                && r.should_resolve_ip()
-                && !sess_resolved
-                && let Ok(Some(ip)) = self
-                    .dns_resolver
-                    .resolve(sess.destination.domain().unwrap(), false)
-                    .await
-            {
-                sess.resolved_ip = Some(ip);
-                sess_resolved = true;
-            }
-
-            if let Some(ip) = sess.resolved_ip.or(sess.destination.ip()) {
-                Self::populate_geo_for_ip(
-                    ip,
-                    &self.country_mmdb,
-                    &self.asn_mmdb,
-                    sess,
-                );
-            }
-
-            if r.apply(sess) {
-                let process = sess.process_name.as_deref().unwrap_or("<unknown>");
-                if let Some(host) = sess.destination.domain()
-                    && self.dns_resolver.fake_ip_enabled()
-                {
-                    match self.dns_resolver.fake_ip_for_host(host).await {
-                        Some(fake_ip) => info!(
-                            "matched {} process={} fake_ip={} reused=true to target {}[{}]",
-                            &sess,
-                            process,
-                            fake_ip,
-                            r.target(),
-                            r.type_name()
-                        ),
-                        None => info!(
-                            "matched {} process={} fake_ip=<none> reused=false to target {}[{}]",
-                            &sess,
-                            process,
-                            r.target(),
-                            r.type_name()
-                        ),
-                    }
-                } else {
-                    info!(
-                        "matched {} process={} to target {}[{}]",
-                        &sess,
-                        process,
-                        r.target(),
-                        r.type_name()
-                    );
-                }
-                return (r.target(), Some(r));
-            }
-        }
-
-        (MATCH, None)
+        self.execution.match_route(sess).await
     }
 
-    /// Look up country code and ASN for an IP address.
-    fn populate_geo_for_ip(
-        ip: std::net::IpAddr,
-        country_mmdb: &Option<MmdbLookup>,
-        asn_mmdb: &Option<MmdbLookup>,
+    pub(crate) async fn match_route_with_process(
+        &self,
         sess: &mut Session,
-    ) {
-        if sess.country.is_some() && sess.asn.is_some() {
-            return;
-        }
-
-        if sess.country.is_none()
-            && let Some(country_mmdb) = country_mmdb
-        {
-            match country_mmdb.lookup_country(ip) {
-                Ok(country) => {
-                    trace!("country for {} is {:?}", ip, country.country_code);
-                    sess.country = Some(country.country_code);
-                }
-                Err(e) => {
-                    trace!("failed to lookup country for {}: {}", ip, e);
-                }
-            }
-        }
-
-        if sess.asn.is_none()
-            && let Some(asn_mmdb) = asn_mmdb
-        {
-            if let Ok(country) = asn_mmdb.lookup_country(ip) {
-                sess.asn = Some(country.country_code);
-                return;
-            }
-
-            match asn_mmdb.lookup_asn(ip) {
-                Ok(asn) => {
-                    trace!("asn for {} is {:?}", ip, asn);
-                    sess.asn = Some(asn.asn_name);
-                }
-                Err(e) => {
-                    trace!("failed to lookup ASN for {}: {}", ip, e);
-                }
-            }
-        }
+        find_process: &mut (dyn FnMut(&mut Session) + Send),
+    ) -> (&str, Option<&Box<dyn RuleMatcher>>) {
+        self.execution
+            .match_route_with_process(sess, find_process)
+            .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -443,7 +425,7 @@ impl Router {
         geodata: Option<GeoDataLookup>,
         cwd: String,
         defer_http_providers: bool,
-        required_dns_rule_sets: &[String],
+        prepared_dns_rule_sets: HashMap<String, ThreadSafeRuleProvider>,
     ) -> Result<Vec<ThreadSafeRuleProvider>, crate::Error> {
         for (name, provider) in rule_providers.into_iter() {
             match provider {
@@ -508,49 +490,8 @@ impl Router {
             }
         }
 
-        // DNS-referenced RuleSets must be ready before their registry is
-        // published. Config conversion limits these to inline domain sources,
-        // so initialization is synchronous and has no DNS bootstrap dependency.
-        for requested in required_dns_rule_sets {
-            let mut matches = rule_provider_registry
-                .iter()
-                .filter(|(name, _)| name.eq_ignore_ascii_case(requested));
-            let Some((name, provider)) = matches.next() else {
-                return Err(crate::Error::InvalidConfig(
-                    "DNS nameserver-policy references a missing RuleSet provider"
-                        .to_owned(),
-                ));
-            };
-            if matches.next().is_some() {
-                return Err(crate::Error::InvalidConfig(
-                    "DNS nameserver-policy RuleSet provider name is ambiguous"
-                        .to_owned(),
-                ));
-            }
-            if provider.vehicle_type() != ProviderVehicleType::Inline
-                || provider.behavior()
-                    != crate::app::remote_content_manager::providers::rule_provider::RuleSetBehavior::Domain
-            {
-                return Err(crate::Error::InvalidConfig(
-                    "DNS nameserver-policy RuleSet requires an inline domain provider"
-                        .to_owned(),
-                ));
-            }
-            provider.initialize().await.map_err(|_| {
-                crate::Error::InvalidConfig(format!(
-                    "DNS nameserver-policy RuleSet provider {name} failed initialization"
-                ))
-            })?;
-        }
-
         let mut deferred = Vec::new();
-        for (name, provider) in rule_provider_registry.iter() {
-            if required_dns_rule_sets
-                .iter()
-                .any(|required| required.eq_ignore_ascii_case(name))
-            {
-                continue;
-            }
+        for provider in rule_provider_registry.values() {
             if defer_http_providers
                 && provider.vehicle_type() == ProviderVehicleType::Http
             {
@@ -564,11 +505,10 @@ impl Router {
                         ))
                     })?;
                 deferred.push(provider.clone());
-                continue;
             }
         }
 
-        if required_dns_rule_sets.is_empty() {
+        if prepared_dns_rule_sets.is_empty() {
             let deferred_names = deferred
                 .iter()
                 .map(|provider: &ThreadSafeRuleProvider| provider.name().to_owned())
@@ -577,6 +517,10 @@ impl Router {
                 rule_provider_registry,
                 &deferred_names,
             );
+        } else {
+            for provider in prepared_dns_rule_sets.into_values() {
+                rule_provider_registry.insert(provider.name().to_owned(), provider);
+            }
         }
 
         Ok(deferred)
@@ -678,7 +622,11 @@ pub fn map_rule_type(
         RuleType::Network { network, target } => {
             Ok(Box::new(NetworkRule { network, target }))
         }
-        RuleType::RuleSet { rule_set, target } => match rule_provider_registry {
+        RuleType::RuleSet {
+            rule_set,
+            target,
+            no_resolve,
+        } => match rule_provider_registry {
             Some(rule_provider_registry) => Ok(Box::new(RuleSet::new(
                 rule_set.clone(),
                 target,
@@ -691,6 +639,7 @@ pub fn map_rule_type(
                         ))
                     })?
                     .clone(),
+                no_resolve,
             ))),
             None => Err(crate::Error::InvalidConfig(
                 "rule-set cannot be nested inside another rule-set".to_owned(),

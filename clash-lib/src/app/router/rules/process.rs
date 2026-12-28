@@ -38,6 +38,16 @@ impl RuleMatcher for ProcessRule {
             "ProcessPath"
         }
     }
+
+    fn evaluate_for_route_with_process(
+        &self,
+        sess: &mut Session,
+        allow_ip_resolution: bool,
+        find_process: &mut dyn FnMut(&mut Session),
+    ) -> Option<bool> {
+        find_process(sess);
+        self.evaluate_for_route(sess, allow_ip_resolution)
+    }
 }
 
 #[cfg(test)]
@@ -72,5 +82,51 @@ mod tests {
         };
         assert!(rule.apply(&session(Some("C:\\Games\\Steam\\steam.exe"))));
         assert!(!rule.apply(&session(Some("C:\\Windows\\notepad.exe"))));
+    }
+
+    #[test]
+    fn process_rule_requests_attribution_when_evaluated() {
+        let name = ProcessRule {
+            value: "browser".to_string(),
+            target: "PROXY".to_string(),
+            name_only: true,
+        };
+        let path = ProcessRule {
+            value: "/usr/bin/browser".to_string(),
+            target: "PROXY".to_string(),
+            name_only: false,
+        };
+
+        let mut name_session = session(None);
+        let mut name_lookups = 0;
+        let mut name_lookup = |sess: &mut Session| {
+            name_lookups += 1;
+            sess.process_name = Some("browser".to_string());
+        };
+        assert_eq!(
+            name.evaluate_for_route_with_process(
+                &mut name_session,
+                false,
+                &mut name_lookup,
+            ),
+            Some(true)
+        );
+        assert_eq!(name_lookups, 1);
+
+        let mut path_session = session(None);
+        let mut path_lookups = 0;
+        let mut path_lookup = |sess: &mut Session| {
+            path_lookups += 1;
+            sess.process_name = Some("/usr/bin/browser".to_string());
+        };
+        assert_eq!(
+            path.evaluate_for_route_with_process(
+                &mut path_session,
+                false,
+                &mut path_lookup,
+            ),
+            Some(true)
+        );
+        assert_eq!(path_lookups, 1);
     }
 }

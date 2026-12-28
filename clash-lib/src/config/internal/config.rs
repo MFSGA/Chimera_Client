@@ -227,6 +227,7 @@ fn validate_macos_fake_ip_dns_egress(
 
 impl Config {
     pub fn validate(mut self) -> Result<Self, crate::Error> {
+        dns::config::validate_doh3_listener_feature(self.dns.listen.doh3.is_some())?;
         validate_default_nameserver_bootstrap(&self.dns.default_nameserver)?;
         #[cfg(target_os = "macos")]
         if self.tun.enable && !self.tun.route_exclude_address.is_empty() {
@@ -242,6 +243,9 @@ impl Config {
         if let Some(hosts) = &self.dns.hosts {
             dns::config::validate_dns_hosts_trie(hosts)?;
         }
+        // Internal reloads can change the gateway or DNS hijack targets after
+        // YAML conversion. Always derive reservations from the current TUN.
+        super::convert::configure_fake_ip_route(&mut self.dns, &mut self.tun)?;
         #[cfg(not(feature = "tun"))]
         if self.tun.enable {
             return Err(Error::InvalidConfig(
@@ -609,19 +613,7 @@ impl Config {
             )));
         }
 
-        let name_servers = self
-            .dns
-            .nameserver
-            .iter()
-            .chain(self.dns.fallback.iter())
-            .chain(self.dns.default_nameserver.iter())
-            .chain(self.dns.proxy_server_nameserver.iter().flatten())
-            .chain(self.dns.direct_nameserver.iter().flatten())
-            .chain(self.dns.nameserver_policy.values().flatten());
-        if name_servers
-            .into_iter()
-            .any(|nameserver| matches!(&nameserver.host, url::Host::Ipv6(_)))
-        {
+        if self.dns.has_ipv6_nameserver() {
             return Err(invalid("a DNS nameserver uses an IPv6 address"));
         }
         let listen = &self.dns.listen;
@@ -712,6 +704,7 @@ pub struct General {
     pub bind_address: BindAddress,
     pub controller: Controller,
     pub mode: RunMode,
+    pub find_process_mode: def::FindProcessMode,
     pub log_level: LogLevel,
     pub ipv6: bool,
     pub interface: Option<Interface>,

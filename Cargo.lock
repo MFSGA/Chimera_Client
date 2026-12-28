@@ -688,6 +688,7 @@ name = "clash-lib"
 version = "0.32.1"
 dependencies = [
  "anyhow",
+ "arc-swap",
  "async-recursion",
  "async-trait",
  "aws-lc-rs",
