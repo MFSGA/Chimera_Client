@@ -65,6 +65,8 @@ pub enum FlowEndReason {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RecentClosure {
     pub flow_id: uuid::Uuid,
+    // Filled by diagnostics only if a decision for this exact ID still exists.
+    pub current: Option<bool>,
     closed_at_ms: i64,
     end_reason: FlowEndReason,
 }
@@ -288,6 +290,7 @@ impl StatisticsManager {
             .take(limit)
             .map(|entry| RecentClosure {
                 flow_id: entry.uuid,
+                current: None,
                 closed_at_ms: entry.closed_at.timestamp_millis(),
                 end_reason: entry.end_reason,
             })

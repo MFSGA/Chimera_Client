@@ -195,3 +195,41 @@ test('reports identify a standby by its position only for a verified group compa
   const blocked = run({ selector }, [ok, failed]);
   assert.doesNotMatch(redactedReport(snapshot, blocked.rounds, 'unknown'), /Suggested standby/);
 });
+
+test('conflicting service stages stay visible instead of attributing every failure to access', () => {
+  for (const other of [429, 503]) {
+    const { rounds } = run({ selector }, [http(403,'unexpected'), http(other,'unexpected')], {}, service);
+    const finding = attributeTarget(snapshot,rounds);
+    assert.equal(finding.level,'Mixed evidence');
+    assert.match(finding.title,/different HTTP/i);
+    assert.match(finding.evidence.join(' '),new RegExp('403.*' + other));
+    assert.doesNotMatch(JSON.stringify(finding),/front|alt|secret|service\.example/);
+  }
+  const partial = run({ selector }, [http(204,'matched'), http(429,'unexpected')], {}, service);
+  assert.equal(attributeTarget(snapshot,partial.rounds).level,'Mixed evidence');
+  const same = run({ selector }, [http(429,'unexpected'), http(429,'unexpected')], {}, service);
+  assert.equal(attributeTarget(snapshot,same.rounds).level,'Observed');
+  const httpError = run({ selector },[http(404,'matched'),http(404,'matched')],{}, { ...service, expectedStatus:'404' });
+  assert.doesNotMatch(attributeTarget(snapshot,httpError.rounds).title,/All tested paths/);
+});
+
+test('service history compares the same path on the same profile and keeps the latest result', () => {
+  const good = http(204,'matched'), rate = http(429,'unexpected');
+  const first = run({ selector },[good,rate],{},service);
+  const next = run({ selector },[rate,good],{},service,first.rounds);
+  const finding = attributeTarget(snapshot,next.rounds);
+  assert.match(finding.title,/rate/);
+  assert.match(finding.evidence.join(' '),/previously passed/);
+  assert.match(finding.evidence.join(' '),/now passed/);
+  const repeat = run({ selector },[rate,good],{},service,next.rounds);
+  assert.doesNotMatch(attributeTarget(snapshot,repeat.rounds).evidence.join(' '),/previously passed|now passed/);
+  const other = run({ selector },[rate,good],{},{...service,id:'another'},first.rounds);
+  assert.doesNotMatch(attributeTarget(snapshot,other.rounds).evidence.join(' '),/previously passed|now passed/);
+  const chainRound = run({ chain },[good,rate],{ chainResults: [
+    { diagnosis:'reached', path:rate },{ diagnosis:'reached', path:good },
+  ] },service);
+  const fronts = run({ chain },[rate,good],{ chainResults: [
+    { diagnosis:'reached', path:rate },{ diagnosis:'reached', path:good },
+  ] },service,chainRound.rounds);
+  assert.doesNotMatch(attributeTarget(snapshot,fronts.rounds).evidence.join(' '),/previously passed|now passed/);
+});

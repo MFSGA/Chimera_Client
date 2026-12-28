@@ -120,6 +120,11 @@ pub(crate) async fn client_handshake(
     if request[1] != response_code::SUCCEEDED {
         return Err(new_io_error(super::ReplyFailure::Response {
             code: request[1],
+            scope: if command == socks_command::CONNECT {
+                super::ReplyScope::Destination
+            } else {
+                super::ReplyScope::UdpAssociation
+            },
             message: ERROR_CODE_LOOKUP
                 .get(usize::from(request[1]))
                 .copied()
@@ -128,4 +133,64 @@ pub(crate) async fn client_handshake(
     }
 
     SocksAddr::read_from(s).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{app::dispatcher::attribution::Cause, proxy::OutboundType};
+
+    // Adapted from clash-rs socks5::tests::handshake_against. Check the
+    // actual request as well as the typed response on the same duplex pipe.
+    async fn handshake_against(command: u8, code: u8) -> std::io::Error {
+        let (client, mut server) = tokio::io::duplex(1024);
+        let mut client: AnyStream = Box::new(client);
+        let target = SocksAddr::Ip(([127, 0, 0, 1], 443).into());
+        let serve = async {
+            let mut greeting = [0; 3];
+            server.read_exact(&mut greeting).await.unwrap();
+            assert_eq!(greeting, [5, 1, 0]);
+            server.write_all(&[5, 0]).await.unwrap();
+            let mut request = [0; 10];
+            server.read_exact(&mut request).await.unwrap();
+            assert_eq!(&request[..4], &[5, command, 0, 1]);
+            if command == socks_command::CONNECT {
+                assert_eq!(&request[4..], &[127, 0, 0, 1, 1, 187]);
+            } else {
+                assert_eq!(&request[4..], &[0; 6]);
+            }
+            server.write_all(&[5, code, 0]).await.unwrap();
+        };
+        let (result, ()) = tokio::join!(
+            client_handshake(&mut client, &target, command, None, None),
+            serve
+        );
+        result.unwrap_err()
+    }
+
+    #[tokio::test]
+    async fn only_final_connect_replies_can_blame_the_destination() {
+        for code in [3, 4, 5] {
+            let dial = handshake_against(socks_command::CONNECT, code).await;
+            let associate =
+                handshake_against(socks_command::UDP_ASSOCIATE, code).await;
+            assert_eq!(dial.kind(), std::io::ErrorKind::Other);
+            assert_eq!(dial.to_string(), associate.to_string());
+            assert_eq!(
+                Cause::dial(&dial, OutboundType::Socks5),
+                if code == 5 {
+                    Cause::TargetRefused
+                } else {
+                    Cause::TargetUnreachable
+                }
+            );
+            assert_eq!(
+                Cause::dial(&associate, OutboundType::Socks5),
+                Cause::ProxyReply
+            );
+            let hop = super::super::ReplyFailure::for_proxy_hop(dial);
+            assert_eq!(Cause::dial(&hop, OutboundType::Relay), Cause::ProxyReply);
+            assert_eq!(hop.to_string(), associate.to_string());
+        }
+    }
 }

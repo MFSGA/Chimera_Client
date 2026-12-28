@@ -1352,7 +1352,7 @@ impl RemoteConnector for DirectConnector {
                         }
                         Err(error) => {
                             local_resource |= is_local_resource_io_error(&error);
-                        last_error_kind = Some(error.kind());
+                            last_error_kind = Some(error.kind());
                             trace!(
                                 endpoint = %attempt.endpoint,
                                 path = ?attempt.path.as_ref().map(|path| &path.id),

@@ -73,6 +73,8 @@ WebSocket payload and authentication requirements remain unchanged.
 
 `GET /capabilities` has an optional `diagnostics` object with `schemaVersion`,
 `instanceId` and `features`. Version 1 supports `overview` and `flowDetail`.
+Check for optional `flowAttribution` and `smartChoice` support when reading
+richer evidence. An older response can omit these fields.
 A controller replacement generates a new UUID even when the address is reused.
 The Dashboard reads the version and ID from the overview itself, saving a
 separate capabilities request. Legacy controllers may omit these fields.
@@ -82,6 +84,33 @@ instance, capture time, config, policy and network versions, network phase,
 passive DNS status, TUN task readiness and two bounded event lists. Each list
 holds up to 16 entries. A discarded attempt and a closure may share an ID.
 The lists cover different retention windows and cannot establish an error rate.
+
+With `flowAttribution`, `GET /diagnostics` includes a typed `cause` and
+`current` flag on each failed or discarded attempt. A closure also carries
+`current` when its exact decision ID is known. A JSON null marks an expired
+or missing decision. The timeline labels earlier and unknown versions and
+excludes them from the current diagnosis. Concurrent DNS and transfer
+problems appear as mixed evidence. Passive DNS health alone cannot identify
+the cause of a particular connection failure.
+
+`GET /flows/{flowId}` can return `attribution` with `cause`, `certainty`
+(`observed`, `limited` or `conflict`) and `current`. Only a SOCKS5 reply
+to a final CONNECT can report a destination refusal or unreachable target.
+The same reply codes during UDP association or a middle hop give limited
+proxy evidence. The client cannot establish whether the destination received
+a packet. The optional `decision.policyVersionAtStart` and
+`decision.networkVersionAtStart` appear only when the corresponding
+decision version differs from the one at dispatch. A change during setup
+makes the attempt historical even if its completion matches the snapshot.
+
+For a current failed dial without a conflicting lifecycle, `attribution.related`
+can count comparable attempts within 120 seconds of that record. The bounded
+history retains up to 256 entries for five minutes. Matching requires the
+same configuration, policy, network, transport, recorded target including
+port and logical outbound. `attempts` includes the selected dial. `sameCause`
+also requires the same cause and failure category. `laterOpened` indicates
+a subsequent open in record order. Members can differ, and an open alone
+cannot establish recovery of the application or receipt of a UDP reply.
 
 `GET /diagnostics` can include a `routing` summary prepared at config load.
 `ruleCount` includes the complete ordered list. `indexedDomainRules` counts
@@ -124,11 +153,21 @@ authentication. A stale instance returns 409. An older core can return 404.
 
 `GET /group/{name}/decision?instanceId={uuid}&network=udp` predicts the next
 connection using the same scoring and tolerance policy as the group.
-The instance is optional here. The network defaults to `tcp`. An optional
-`host` and `port` (default 443) can refine session-dependent UDP eligibility.
-The Dashboard omits both. These reads never resolve the target or advance
-selection. They cannot reconstruct an existing UDP session or a historical
-decision. Use the exact flow route for that.
+The instance is optional here. The network defaults to `tcp`. With no
+`host` or `port`, the response uses `scope: group` for an aggregate estimate.
+A hostname or IP selects `domain` or `ip` history for the chosen transport.
+`port` (1–65535, default 443) requires a host and can affect UDP eligibility.
+The learning key ignores the port. A cold target uses existing probe data
+and provider order without borrowing another site's history.
+
+The Dashboard opens an untargeted preview first. It only offers **Preview
+target** after recognizing the extended response. Typing sends no request.
+After confirmation, switching group or transport and refreshing reuse the
+confirmed target. Editing or clearing cancels pending reads and excludes old
+results from reports. A controller or intermediary may log the request URL,
+which includes the target. The response and the redacted report omit that
+target. These reads do not resolve or contact it, advance selection or
+change the score.
 
 The response includes `group`, `network`, nullable `selected` and `previous`,
 `reason`, `toleranceMs`, `total`, `truncated` and at most 128 `candidates`.
@@ -139,6 +178,21 @@ duration is the remaining window at capture and can end early on recovery.
 Member names and the previous selection are read-only labels. Preserve their
 full identity even if they exceed 256 UTF-8 bytes. The 256-byte limit still
 applies to group names in the catalog and active comparison selections.
+
+The optional `explanation` summarizes the predicted choice. It is null
+when there is no choice. Candidate `position` and the positions in the
+explanation are one-based indices in provider order, independent of display
+order. `basis` describes the determining step, such as tolerance, a learned
+penalty or UDP eligibility. `scores` records probe and adjusted leaders,
+penalties, delays and tolerance. A penalty can reflect slow setup, repeated
+failures or both.
+
+With `smartChoice`, `decision.smart` in a flow detail records the outermost
+Smart choice at dispatch. The snapshot contains ordinals and evidence
+without group names, member names or the target. An existing UDP association
+can retain its live choice without ranking candidates again. That explanation
+omits scores. A fresh preview uses current evidence and cannot reconstruct
+which socket was used or identify an earlier member after provider changes.
 
 ## On-demand path comparison
 

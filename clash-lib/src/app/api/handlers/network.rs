@@ -53,7 +53,7 @@ pub fn status_routes(
 
 async fn network_status(State(state): State<NetworkState>) -> Json<NetworkStatus> {
     let status = state.global.lock().await.network_status.clone();
-    Json(status.read().await.clone())
+    Json(status.read().await.diagnostic_snapshot())
 }
 
 #[derive(Deserialize)]

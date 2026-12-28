@@ -1,5 +1,6 @@
+import { attemptAdvice, matchesAttempt, type AttemptCause } from './fault.ts';
 import { labels, sameRuntime, type Overview } from './overview.ts';
-import { copyStep, isComparison, nextCheck, type Comparison, type ProbeRequest } from './probe.ts';
+import { copyStep, isComparison, nextCheck, passed, type Comparison, type Path, type ProbeRequest } from './probe.ts';
 import { copyScope, sameScope, type Service } from './probeScope.ts';
 
 const windowMs = 120_000;
@@ -34,8 +35,10 @@ export function recordRound(snapshot: Overview, history: readonly Round[], sent:
   return [{ result, names: [...sent.proxies] }, ...prior];
 }
 
+const initializing = (snapshot: Overview) => snapshot.phase === 'observing' && snapshot.networkVersion === 0;
+
 export function unstableNetwork(snapshot: Overview) {
-  return ['recovering', 'waitingForNetwork', 'degraded'].includes(snapshot.phase);
+  return initializing(snapshot) || ['recovering', 'waitingForNetwork', 'degraded'].includes(snapshot.phase);
 }
 
 interface Finding {
@@ -50,14 +53,21 @@ interface Finding {
 export function attributeSnapshot(snapshot: Overview): Finding {
   const recent = (at: number) => at <= snapshot.capturedAtMs && at >= snapshot.capturedAtMs - windowMs;
   const planning = new Set<string>(), dialing = new Set<string>(), io = new Set<string>(), changes = new Set<string>();
+  const causes = new Map<AttemptCause, Set<string>>();
   for (const event of snapshot.attempts) {
-    if (!recent(event.recordedAtMs)) continue;
+    if (!recent(event.recordedAtMs) || event.current === false) continue;
+    if (event.cause && matchesAttempt(event.outcome,event.cause,event.current)) {
+      const ids = causes.get(event.cause) ?? new Set<string>();
+      ids.add(event.flowId);
+      causes.set(event.cause,ids);
+    }
     if (event.outcome === 'pathPlanningFailed') planning.add(event.flowId);
     if (event.outcome === 'dialFailed') dialing.add(event.flowId);
     if (event.outcome === 'staleNetworkDiscarded') changes.add(event.flowId);
   }
   for (const event of snapshot.closures) {
-    if (!recent(event.closedAtMs)) continue;
+    // Controllers predating closure versions omit the field entirely.
+    if (!recent(event.closedAtMs) || event.current === false || event.current === null) continue;
     if (event.endReason === 'ioError') io.add(event.flowId);
     if (event.endReason === 'networkChanged') changes.add(event.flowId);
   }
@@ -69,19 +79,44 @@ export function attributeSnapshot(snapshot: Overview): Finding {
     evidence.push(count + (count === 1 ? ' flow' : ' flows') + ' with errors in the last 2 min (' + stages + ').');
   }
   if (changes.size) evidence.push('A network change affected ' + changes.size + (changes.size === 1 ? ' flow.' : ' flows.'));
+  for (const [cause,ids] of causes) {
+    const advice = attemptAdvice(cause);
+    if (advice && (causes.size > 1 || ids.size < count || io.size || unstableNetwork(snapshot)
+      || ['degraded', 'unavailable'].includes(snapshot.dnsStatus))) {
+      evidence.push(advice.title + ' · ' + ids.size + (ids.size === 1 ? ' flow.' : ' flows.'));
+    }
+  }
   const dnsIssue = ['degraded', 'unavailable'].includes(snapshot.dnsStatus);
   if (dnsIssue) evidence.push('Passive DNS health was ' + labels(snapshot).dns.toLowerCase() + '.');
   if (unstableNetwork(snapshot)) return {
-    title: 'Check the local network first', level: 'Uncertain',
+    title: initializing(snapshot) ? 'Waiting for the first network observation' : 'Check the local network first',
+    level: 'Uncertain',
     evidence: ['Network state at capture was “' + labels(snapshot).network + '”.', ...evidence],
     limit: 'Earlier errors can belong to a previous route. A shared outage is unproven.',
     next: 'Refresh after the network settles before comparing nodes.',
   };
+  if (dnsIssue && (io.size || [...causes.keys()].some(cause =>
+    !['dnsTimeout','dnsFailure','noAddress','dial','pathPlanning'].includes(cause)))) {
+    return {
+      title: 'DNS and connection issues', level: 'Mixed evidence', evidence,
+      limit: 'A passive DNS warning alone cannot explain failures at another stage.',
+      next: 'Inspect an affected flow and compare the DNS result separately.',
+    };
+  }
   if (dnsIssue) return {
     title: 'DNS needs attention', level: 'Observed', evidence,
     limit: 'Main and fallback health does not identify the resolver or target of a failed flow.',
     next: 'Compare a target to check local resolution and a proxy independently.',
   };
+  if (causes.size === 1 && !io.size) {
+    const [cause,ids] = causes.entries().next().value!;
+    const advice = attemptAdvice(cause);
+    if (advice && ids.size === count) return {
+      title: advice.title, level: 'Observed', evidence,
+      limit: 'This sample records the failure stage. It cannot identify a faulty member or establish a failure rate.',
+      next: advice.hint,
+    };
+  }
   if (count) return {
     title: [planning, dialing, io].filter(s => s.size).length > 1 ? 'Errors at multiple stages'
       : planning.size ? 'Path planning failed' : dialing.size ? 'Connections failed during dialing' : 'I/O errors after setup',
@@ -135,7 +170,7 @@ export function attributeTarget(snapshot: Overview, rounds: readonly Round[]): F
   const evidence: string[] = [];
   const weakDns = ['degraded', 'unavailable'].includes(snapshot.dnsStatus);
   const conflict = (weakDns && local) || (snapshot.dnsStatus === 'healthy' && !local && dns !== 'blocked');
-  if (result.chainResults || result.serviceId) return attributeExtended(snapshot, result);
+  if (result.chainResults || result.serviceId) return attributeExtended(snapshot, current, older);
   if (conflict) evidence.push('Passive DNS and this lookup differ. The resolver, time or cache can differ too.');
   else if (weakDns && !local && dns !== 'blocked') evidence.push('The earlier DNS health snapshot also showed problems.');
   for (const sameHost of [true, false]) {
@@ -177,13 +212,39 @@ export const chainNotes = {
   skipped: 'The pair was skipped. It provides no reachability evidence.',
 };
 
-function attributeExtended(snapshot: Overview, result: Comparison): Finding {
+// Compare only complete paths, matched by the controller's selection and
+// member identity. A standalone front can have a different HTTP result.
+function serviceChanges(current: Round, older: Round[]) {
+  const { result } = current;
+  const history = older.filter(({ result: r }) => sameRuntime(r,result) && sameScope(r,result)
+    && r.serviceId === result.serviceId && r.target === result.target
+    && r.startedAtMs < result.startedAtMs && result.startedAtMs - r.startedAtMs <= windowMs);
+  const notes = new Set<string>();
+  function compare(path: Path, member?: string) {
+    if (path.status === 'skipped') return;
+    for (const { names, result: r } of history) {
+      const i = member === undefined ? -1 : names.indexOf(member);
+      const prior = member === undefined ? r.direct : r.chainResults ? r.chainResults[i]?.path : r.proxies[i];
+      if (!prior || prior.status === 'skipped') continue;
+      if (passed(path) !== passed(prior)) notes.add(passed(path)
+        ? 'A path that failed the previous comparable check now passed.'
+        : 'A failing path previously passed this service check.');
+      break;
+    }
+  }
+  if (!result.chainResults) compare(result.direct);
+  current.names.forEach((name,i) => compare(result.chainResults?.[i].path ?? result.proxies[i],name));
+  return [...notes];
+}
+
+function attributeExtended(snapshot: Overview, current: Round, older: Round[]): Finding {
+  const { result } = current;
   const pairs = result.chainResults;
   const paths = pairs ? pairs.map(pair => pair.path) : [result.direct, ...result.proxies];
   const tried = paths.filter(p => p.status !== 'skipped');
   const verified = tried.filter(p => p.status === 'verified');
   const codes = verified.flatMap(p => p.http?.statusCode === undefined ? [] : [p.http.statusCode]);
-  const expected = verified.filter(p => p.http?.status === 'matched');
+  const expected = verified.filter(passed);
   const evidence: string[] = [];
   const limit = 'A TLS failure can include deferred proxy setup. Application recovery requires a separate confirmation.';
   const finding = (title: string, next: string, level: Finding['level'] = 'Observed'): Finding => ({
@@ -200,19 +261,28 @@ function attributeExtended(snapshot: Overview, result: Comparison): Finding {
   const stage = tried.filter(p => p.status !== 'verified').map(p => p.phase === 'tls' ? 'TLS' : 'dial');
   if (stage.length) evidence.push('Failed checks by last stage · ' + stage.join(', ') + '.');
   if (codes.length) evidence.push('HTTP responses · ' + codes.join(', ') + '.');
+  if (result.serviceId) evidence.push(...serviceChanges(current,older));
   if (result.serviceId && verified.length) {
-    if (codes.some(code => code === 401 || code === 403)) return finding('The service returned an access response',
-      'Check account access and service policy. A 401 or 403 confirms a response but cannot establish sign-in.');
-    if (codes.some(code => code === 429)) return finding('The service reported rate limiting',
-      'Wait for the service limit to reset before repeating the request.');
-    if (codes.some(code => code >= 500)) return finding('A service or gateway returned a server error',
-      'Compare another approved service before attributing the problem to a path.');
+    const access = codes.filter(code => code === 401 || code === 403).length;
+    const limited = codes.filter(code => code === 429).length;
+    const server = codes.filter(code => code >= 500).length;
+    if ([access,limited,server].filter(Boolean).length > 1) return finding('Paths returned different HTTP errors',
+      'Check each response separately before drawing a conclusion about the service or the network.', 'Mixed evidence');
+    const level = access + limited + server === tried.length ? 'Observed' : 'Mixed evidence';
+    if (access) return finding('The service returned an access response',
+      'Check account access and service policy. A 401 or 403 confirms a response but cannot establish sign-in.', level);
+    if (limited) return finding('The service reported rate limiting',
+      'Wait for the service limit to reset before repeating the request.', level);
+    if (server) return finding('A service or gateway returned a server error',
+      'Compare another approved service before attributing the problem to a path.', level);
     if (expected.length === tried.length) return finding('All tested paths matched the HTTP profile',
       'Verify the affected task in the application.');
     if (!codes.length) return finding('TLS succeeded without a usable HTTP response',
       'Check the HTTP stage and whether this endpoint supports HEAD.');
     if (expected.length) return finding('Only some paths matched the HTTP profile',
       'Compare the same profile again before choosing a standby path.', 'Mixed evidence');
+    if (verified.some(path => path.http?.status === 'matched')) return finding('The profile matched an HTTP error',
+      'Inspect the service response before treating this path as a standby.');
     return finding('HTTP response outside the expected range',
       'Check the configured path, status range and any redirect policy. Redirects were not followed.');
   }

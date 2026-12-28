@@ -110,10 +110,7 @@ pub(crate) struct OutboundContext {
 
 pub struct OutboundManager {
     context: OutboundContext,
-    /// name -> handler
-    /// handlers: HashMap<String, AnyOutboundHandler>,
-    /// proxy_names: Vec<String>,
-    /// name -> provider
+    /// Proxy providers indexed by name.
     proxy_providers: HashMap<String, ThreadSafeProxyProvider>,
     deferred_proxy_providers: Vec<DeferredProxyProvider>,
     proxy_manager: ProxyManager,

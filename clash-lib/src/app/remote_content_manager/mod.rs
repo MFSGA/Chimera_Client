@@ -203,6 +203,7 @@ impl ProxyManager {
             }),
             adjusted_delay,
             penalty: u32::from(penalty),
+            penalty_source: None,
         }
     }
 

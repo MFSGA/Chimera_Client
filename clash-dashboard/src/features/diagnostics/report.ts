@@ -3,7 +3,7 @@ import { recommend } from './backup.ts';
 import { diagnose, type FlowDetail } from './diagnose.ts';
 import { labels, routingNote, sameRuntime, type Overview } from './overview.ts';
 import { statusLabels, type Comparison, type Path } from './probe.ts';
-import { decisionText, type SmartDecision } from './smart.ts';
+import { choiceText, decisionText, isSmartChoice, reportableDecision, type SmartDecision } from './smart.ts';
 
 export type Application = 'unknown' | 'working' | 'failing';
 
@@ -34,16 +34,20 @@ export function redactedReport(snapshot: Overview, rounds: readonly Round[], app
     '- ' + finding.limit];
   const routing = routingNote(snapshot);
   if (routing) lines.push('- ' + routing);
-  if (detail && sameRuntime(snapshot, detail)) {
-    const flow = diagnose(detail);
+  const flow = detail && sameRuntime(snapshot, detail) ? diagnose(detail) : undefined;
+  if (flow) {
     lines.push('', '## Selected event', '- ' + flow.title,
       ...flow.facts.map(fact => '- ' + fact), ...flow.gaps.map(gap => '- ' + gap));
   }
-  if (smart && smart.instanceId === snapshot.instanceId) {
+  if (smart && reportableDecision(smart, snapshot.instanceId)) {
     const selected = smart.candidates.find(c => c.name === smart.selected);
-    lines.push('', '## Smart preview', '- New ' + (smart.network === 'udp' ? 'UDP' : 'TCP') + ' connection · ' + decisionText(smart),
-      '- ' + smart.total + ' members · ' + smart.toleranceMs + ' ms tolerance');
-    if (selected) lines.push('- Selected penalty ' + selected.penalty + (selected.adjustedDelayMs === null ? '' : ' · ' + selected.adjustedDelayMs + ' ms adjusted delay'));
+    const transport = smart.network === 'udp' ? 'UDP' : 'TCP';
+    const heading = smart.scope === 'group' ? transport + ' group estimate' : 'New ' + transport + ' connection';
+    lines.push('', '## Smart preview', '- ' + heading + (isSmartChoice(smart.explanation) ? '' : ' · ' + decisionText(smart)),
+      '- ' + smart.total + (smart.total === 1 ? ' member' : ' members') + ' · ' + smart.toleranceMs + ' ms tolerance');
+    if (isSmartChoice(smart.explanation)) lines.push('- ' + choiceText(smart.explanation));
+    else if (selected) lines.push('- Selected penalty ' + selected.penalty + (selected.adjustedDelayMs === null ? '' : ' · ' + selected.adjustedDelayMs + ' ms adjusted delay'));
+    if (smart.scope === 'group') lines.push('- Per-destination history can change the choice.');
     lines.push('- This prediction cannot identify a historical route.');
   }
   const current = rounds[0]?.result;
@@ -78,7 +82,7 @@ export function redactedReport(snapshot: Overview, rounds: readonly Round[], app
       })[application], '', '## Next check', application === 'working'
         ? 'No further action requested. User confirmation applies only to the task checked.' : attribution.next);
   } else {
-    lines.push('', '## Next check', finding.next);
+    lines.push('', '## Next check', flow?.hint ?? finding.next);
   }
   return lines.join('\n');
 }

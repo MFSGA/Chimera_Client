@@ -23,6 +23,7 @@ interface Recent {
   penaltyRemainingMs: number | null;
 }
 interface Candidate {
+  position?: number;
   name: string;
   alive: boolean;
   eligible: boolean;
@@ -32,9 +33,12 @@ interface Candidate {
   adjustedDelayMs: number | null;
   probePenalty: number;
   penalty: number;
+  penaltySource?: PenaltySource;
   recent: Recent | null;
 }
 export interface SmartDecision {
+  scope?: Scope;
+  explanation?: SmartChoice | null;
   schemaVersion: 1;
   instanceId: string;
   network: Transport;
@@ -61,7 +65,7 @@ export function isSmartCatalog(value: unknown, instance: string): value is Smart
     && !data.groups.some(n => n === '.' || n === '..');
 }
 
-const count = (n: unknown) => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0;
+const count = (n: unknown): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0;
 const nullable = (n: unknown) => n === null || count(n);
 function validCandidate(c: Candidate) {
   const r = c?.recent;
@@ -69,11 +73,13 @@ function validCandidate(c: Candidate) {
     && [c.alive, c.eligible, c.nested].every(v => typeof v === 'boolean')
     && (!c.eligible || c.alive) && count(c.penalty) && count(c.probePenalty)
     && nullable(c.probeDelayMs) && nullable(c.adjustedDelayMs)
+    && validPenaltySource(c.penaltySource, c.probePenalty, c.penalty, c.probeDelayMs, c.adjustedDelayMs)
     && (r === null || (count(r?.outcomes) && count(r.failures) && r.failures <= r.outcomes && count(r.delaySamples)
       && nullable(r.adjustedDialMs) && nullable(r.penaltyRemainingMs)));
 }
 
-export function isDecision(value: unknown, instance: string, group: string, network: Transport): value is SmartDecision {
+export function isDecision(value: unknown, instance: string, group: string, network: Transport,
+  scope: Scope = 'group'): value is SmartDecision {
   const d = value as SmartDecision;
   if (d?.schemaVersion !== 1 || d.instanceId !== instance || !isFlowId(instance) || d.group !== group
     || !validName(group) || d.network !== network || typeof d.reason !== 'string' || !Object.hasOwn(reasons, d.reason)
@@ -81,6 +87,8 @@ export function isDecision(value: unknown, instance: string, group: string, netw
     || !Array.isArray(d.candidates) || d.candidates.length !== Math.min(d.total, 128)
     || d.truncated !== (d.total > 128) || !d.candidates.every(validCandidate)
     || new Set(d.candidates.map(c => c.name)).size !== d.candidates.length) return false;
+  if ((scope !== 'group' && scope !== 'domain' && scope !== 'ip') || (d.scope ?? 'group') !== scope
+    || !matchesExplanation(d)) return false;
   if (network === 'tcp' && (d.reason === 'udp_disabled' || d.reason === 'no_udp_candidate')) return false;
   const first = d.candidates[0];
   if (d.reason === 'lowest_score' || d.reason === 'tolerance') {
@@ -98,3 +106,156 @@ export function decisionText(data: SmartDecision) {
   return reasons[data.reason];
 }
 export const candidateText = (reason: Candidate['reason']) => candidateReasons[reason];
+
+export type Scope = 'group' | 'domain' | 'ip';
+export interface PreviewTarget {
+  host: string;
+  port: number;
+  scope: Exclude<Scope, 'group'>;
+}
+
+// No URL, credentials, path, zone ID, search or fragment. URL parses the
+// IPv6 literal locally. Restrict the grammar before invoking its normalizer.
+export function previewTarget(input: string, port: string): PreviewTarget | undefined {
+  if (!/^[1-9]\d{0,4}$/.test(port) || Number(port) > 65535) return;
+  if (!/^[a-zA-Z0-9.:-]+$/.test(input)) return;
+  const host = input.toLowerCase().replace(/\.$/, '');
+  if (!host || host.length > 253) return;
+  if (host.includes(':')) {
+    if (input.endsWith('.') || !/^[a-f0-9:.]+$/.test(host) || !URL.canParse('http://[' + host + ']/')) return;
+    return { host, port: Number(port), scope: 'ip' };
+  }
+  const labels = host.split('.');
+  if (/^[0-9.]+$/.test(host)) {
+    if (labels.length !== 4 || labels.some(part => !/^(0|[1-9]\d{0,2})$/.test(part) || Number(part) > 255)) return;
+    return { host, port: Number(port), scope: 'ip' };
+  }
+  if (labels.some(label => !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label)) || /^\d+$/.test(labels.at(-1)!)) return;
+  return { host, port: Number(port), scope: 'domain' };
+}
+
+const basis = {
+  onlyHealthy: 'Only one member was eligible by health',
+  providerOrder: 'Equal scores, resolved by provider order',
+  lowestScore: 'Lowest penalty, then shortest known delay',
+  learnedPenalty: 'Real connections raised the leading member’s penalty',
+  learnedDelay: 'Real connection times changed the lead',
+  tolerance: 'The previous choice stayed within tolerance',
+  udpEligibility: 'The first choice could not carry UDP',
+  association: 'The UDP association kept its member without scoring again',
+};
+interface Scores {
+  probePosition: number;
+  scorePosition: number;
+  probePenalty: number;
+  probeLeaderPenalty: number;
+  probeLeaderPenaltySource?: PenaltySource;
+  probeDelayMs: number | null;
+  probeLeaderDelayMs: number | null;
+  scoreDelayMs: number | null;
+  penalty: number;
+  adjustedDelayMs: number | null;
+  toleranceMs: number;
+}
+export interface SmartChoice {
+  basis: keyof typeof basis;
+  network: Transport;
+  scope: Scope;
+  position: number;
+  total: number;
+  scores?: Scores;
+}
+
+const penalties = {
+  slowDial: 'Slow setup raised the penalty',
+  failures: 'Repeated failures raised the penalty',
+  both: 'Slow setup and repeated failures raised the penalty',
+};
+type PenaltySource = keyof typeof penalties;
+export const penaltyText = (source: PenaltySource) => penalties[source];
+
+function validPenaltySource(source: unknown, base: number, final: number, probe: number | null, delay: number | null) {
+  if (final < base) return false;
+  if (source === undefined) return true;
+  if (source === 'failures') return final - base >= 2;
+  if (probe !== null || delay === null) return false;
+  return source === 'slowDial' ? final - base === 1 : source === 'both' && final - base >= 3;
+}
+
+const position = (n: unknown, total: number) => count(n) && n > 0 && n <= total;
+
+export function isSmartChoice(value: unknown): value is SmartChoice {
+  const c = value as SmartChoice;
+  if (!count(c?.total) || !position(c.position, c.total) || (c.network !== 'tcp' && c.network !== 'udp')
+    || (c.scope !== 'domain' && c.scope !== 'group' && c.scope !== 'ip')
+    || typeof c.basis !== 'string' || !Object.hasOwn(basis,c.basis)) return false;
+  const s = c.scores;
+  if (c.basis === 'association') return c.network === 'udp' && c.scope === 'group' && s === undefined;
+  if (!s || !position(s.probePosition,c.total) || !position(s.scorePosition,c.total)
+    || ![s.probePenalty,s.probeLeaderPenalty,s.penalty,s.toleranceMs].every(count)
+    || ![s.probeDelayMs,s.probeLeaderDelayMs,s.scoreDelayMs,s.adjustedDelayMs].every(nullable)
+    || !validPenaltySource(s.probeLeaderPenaltySource,s.probePenalty,s.probeLeaderPenalty,s.probeDelayMs,s.probeLeaderDelayMs)) return false;
+  if (s.probePosition === c.position && (s.probeLeaderPenalty !== s.penalty || s.probeLeaderDelayMs !== s.adjustedDelayMs)) return false;
+  if (s.scorePosition === c.position && s.scoreDelayMs !== s.adjustedDelayMs) return false;
+  if (c.basis === 'udpEligibility') return c.network === 'udp' && c.total > 1;
+  if (c.basis === 'tolerance') return c.position !== s.scorePosition;
+  if (c.position !== s.scorePosition) return false;
+  if (c.basis === 'learnedPenalty') return s.probePosition !== c.position && s.probeLeaderPenalty > s.probePenalty;
+  if (c.basis === 'learnedDelay') return s.probePosition !== c.position && s.probeLeaderPenalty === s.probePenalty;
+  return s.probePosition === c.position && (c.total > 1 || c.basis === 'onlyHealthy');
+}
+
+export function choiceReason(c: SmartChoice) {
+  const s = c.scores;
+  return c.basis === 'learnedPenalty' && s?.probeLeaderPenaltySource
+    ? penaltyText(s.probeLeaderPenaltySource) + ' for #' + s.probePosition : basis[c.basis];
+}
+
+export function choiceText(c: SmartChoice) {
+  if (!isSmartChoice(c)) return '';
+  const scope = { domain: 'domain', ip: 'IP', group: 'group' }[c.scope];
+  const lead = 'Smart ' + c.network.toUpperCase() + ' · ' + scope + ' · #' + c.position + ' of ' + c.total + '. ' + choiceReason(c) + '.';
+  const s = c.scores;
+  if (!s) return lead;
+  const delay = (ms: number | null) => ms === null ? 'unmeasured' : ms + ' ms';
+  const change = s.probeLeaderPenalty !== s.probePenalty ? ' · penalty ' + s.probePenalty + ' → ' + s.probeLeaderPenalty : '';
+  const time = s.probeLeaderDelayMs !== s.probeDelayMs ? ' · delay ' + delay(s.probeDelayMs) + ' → ' + delay(s.probeLeaderDelayMs) : '';
+  const tolerance = c.basis === 'tolerance' ? ' · tolerance ' + s.toleranceMs + ' ms' : '';
+  const stages = s.probePosition !== s.scorePosition || s.scorePosition !== c.position || change || time
+    ? ' Before learning #' + s.probePosition + change + time + '. After learning #' + s.scorePosition
+      + (s.scoreDelayMs === null || s.scorePosition === c.position ? '' : ' (' + delay(s.scoreDelayMs) + ')') + tolerance + '.'
+    : '';
+  return lead + stages + ' Selected penalty ' + s.penalty + ' · delay ' + delay(s.adjustedDelayMs) + '.';
+}
+
+function matchesExplanation(d: SmartDecision) {
+  const trace = d.explanation;
+  if (trace === undefined) return d.scope === undefined || d.scope === 'group';
+  if (d.scope === undefined || d.scope === null) return false;
+  const positions = d.candidates.map(c => c.position);
+  if (!positions.every(i => position(i,d.total)) || new Set(positions).size !== positions.length) return false;
+  if (!d.selected) return trace === null;
+  const first = d.candidates[0];
+  if (!first || !isSmartChoice(trace) || trace.network !== d.network || trace.scope !== d.scope || trace.total !== d.total
+    || trace.position !== first.position || !trace.scores || trace.scores.toleranceMs !== d.toleranceMs
+    || trace.scores.penalty !== first.penalty || trace.scores.adjustedDelayMs !== first.adjustedDelayMs) return false;
+  const s = trace.scores;
+  const probe = d.candidates.find(c => c.position === s.probePosition);
+  const best = d.candidates.find(c => c.position === s.scorePosition);
+  return (!probe || (probe.alive && probe.probePenalty === s.probePenalty && probe.probeDelayMs === s.probeDelayMs
+    && probe.penalty === s.probeLeaderPenalty && probe.penaltySource === s.probeLeaderPenaltySource
+    && probe.adjustedDelayMs === s.probeLeaderDelayMs))
+    && (!best || (best.alive && best.adjustedDelayMs === s.scoreDelayMs));
+}
+
+// The report may also receive an older summary with no per-member telemetry.
+// Verify every field interpolated into shared text independently of the UI.
+export function reportableDecision(d: SmartDecision, instance: string) {
+  if (d.instanceId !== instance || (d.network !== 'tcp' && d.network !== 'udp')) return false;
+  if (d.scope !== undefined || d.explanation !== undefined) {
+    return isDecision(d, instance, d.group, d.network, d.scope);
+  }
+  return count(d.total) && count(d.toleranceMs) && typeof d.reason === 'string' && Object.hasOwn(reasons, d.reason)
+    && Array.isArray(d.candidates) && d.candidates.length <= 128
+    && d.candidates.every(c => count(c?.penalty) && nullable(c.adjustedDelayMs));
+}

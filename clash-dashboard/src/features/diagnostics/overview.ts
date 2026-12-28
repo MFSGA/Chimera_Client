@@ -1,8 +1,9 @@
 import { isFlowId } from '../../lib/flowId.ts';
+import { attemptAdvice, matchesAttempt, type AttemptCause } from './fault.ts';
 import type { FlowDetail, Versions } from './diagnose.ts';
 
-interface Attempt { flowId: string; outcome: string; recordedAtMs: number }
-interface Closure { flowId: string; endReason: string; closedAtMs: number }
+interface Attempt { flowId: string; outcome: string; recordedAtMs: number; cause?: AttemptCause; current?: boolean }
+interface Closure { flowId: string; endReason: string; closedAtMs: number; current?: boolean | null }
 
 interface RoutingSummary {
   ruleCount: number;
@@ -52,9 +53,11 @@ export function isOverview(value: unknown): value is Overview {
     && [o.phase, o.dnsStatus, o.tunStatus].every(v => typeof v === 'string' && v.length > 0)
     && (o.routing === undefined || validRouting(o.routing))
     && Array.isArray(o.attempts) && o.attempts.length <= 16
-    && o.attempts.every(e => isFlowId(e?.flowId) && typeof e.outcome === 'string' && validTime(e.recordedAtMs))
+    && o.attempts.every(e => isFlowId(e?.flowId) && typeof e.outcome === 'string' && validTime(e.recordedAtMs)
+      && ((e.cause === undefined && e.current === undefined) || matchesAttempt(e.outcome,e.cause,e.current)))
     && Array.isArray(o.closures) && o.closures.length <= 16
-    && o.closures.every(e => isFlowId(e?.flowId) && typeof e.endReason === 'string' && validTime(e.closedAtMs));
+    && o.closures.every(e => isFlowId(e?.flowId) && typeof e.endReason === 'string' && validTime(e.closedAtMs)
+      && (e.current == null || typeof e.current === 'boolean'));
 }
 
 const attempts = new Map([
@@ -70,10 +73,13 @@ const closures = new Map([
 export function timeline(snapshot: Overview) {
   return [
     ...snapshot.attempts.map(e => ({
-      flowId: e.flowId, at: e.recordedAtMs, kind: 'Attempt', label: attempts.get(e.outcome) ?? 'Unknown outcome',
+      flowId: e.flowId, at: e.recordedAtMs, kind: 'Attempt',
+      label: (e.current === false ? 'Earlier · ' : '') + (attemptAdvice(e.cause)?.title ?? attempts.get(e.outcome) ?? 'Unknown outcome'),
     })),
     ...snapshot.closures.map(e => ({
-      flowId: e.flowId, at: e.closedAtMs, kind: 'Closure', label: closures.get(e.endReason) ?? 'Flow closed',
+      flowId: e.flowId, at: e.closedAtMs, kind: 'Closure',
+      label: (e.current === false ? 'Earlier · ' : e.current === null ? 'Version unknown · ' : '')
+        + (closures.get(e.endReason) ?? 'Flow closed'),
     })),
   ].sort((a, b) => b.at - a.at);
 }
@@ -97,8 +103,10 @@ export function labels(snapshot: Overview) {
   };
 }
 
+type Runtime = Versions & { instanceId: string };
+
 // A later observation cannot explain an earlier flow by itself.
-export function sameRuntime(snapshot: Overview, value: Versions & { instanceId: string }) {
+export function sameRuntime(snapshot: Runtime, value: Runtime) {
   return snapshot.instanceId === value.instanceId && snapshot.configVersion === value.configVersion
     && snapshot.policyVersion === value.policyVersion && snapshot.networkVersion === value.networkVersion;
 }

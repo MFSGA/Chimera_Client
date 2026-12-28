@@ -382,6 +382,27 @@ struct TemporaryPathPriority {
     expires_at: Instant,
 }
 
+/// Config, policy, network and operation counters captured together.
+pub(crate) type DecisionVersions = (u64, u64, u64, u64);
+
+/// Operation IDs count recovery attempts and need not invalidate a route.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DecisionContext {
+    pub config: u64,
+    pub policy: u64,
+    pub network: u64,
+}
+
+impl From<DecisionVersions> for DecisionContext {
+    fn from((config, policy, network, _): DecisionVersions) -> Self {
+        Self {
+            config,
+            policy,
+            network,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct StoredPathDecision {
     pub decision: crate::app::flow::PathDecisionRecord,
@@ -503,13 +524,29 @@ impl RuntimeStatus {
 
     /// Versions captured by Explain records so a dial racing a reload remains
     /// attributable to the configuration and network snapshot it used.
-    pub(crate) fn decision_versions(&self) -> (u64, u64, u64, u64) {
+    pub(crate) fn decision_versions(&self) -> DecisionVersions {
         (
             self.config_version,
-            self.policy_version,
+            self.effective_policy_version(),
             self.network_version,
             self.generation,
         )
+    }
+
+    // Diagnostics can be the first read after expiry. Reflect the same
+    // version that path planning will commit, without mutating the runtime.
+    fn effective_policy_version(&self) -> u64 {
+        self.policy_version
+            .saturating_add(u64::from(self.temporary_priority_expired()))
+    }
+
+    pub(crate) fn diagnostic_snapshot(&self) -> Self {
+        let mut view = self.clone();
+        view.policy_version = self.effective_policy_version();
+        if view.policy_version != self.policy_version {
+            view.temporary_path_priority = None;
+        }
+        view
     }
 
     /// Only expose strict-DNS epochs after a current network observation.
@@ -612,7 +649,7 @@ impl RuntimeStatus {
             return Err("ttlMs must be between 1000 and 86400000".to_owned());
         }
         let policy_version = self
-            .policy_version
+            .effective_policy_version()
             .checked_add(1)
             .ok_or_else(|| "policyVersion is exhausted".to_owned())?;
 
@@ -711,12 +748,14 @@ impl RuntimeStatus {
             .map_or(&self.path_priority, |temporary| &temporary.priority)
     }
 
-    fn expire_temporary_path_priority(&mut self) {
-        if self
-            .temporary_path_priority
+    fn temporary_priority_expired(&self) -> bool {
+        self.temporary_path_priority
             .as_ref()
             .is_some_and(|temporary| Instant::now() >= temporary.expires_at)
-        {
+    }
+
+    fn expire_temporary_path_priority(&mut self) {
+        if self.temporary_priority_expired() {
             self.temporary_path_priority = None;
             self.policy_version = self.policy_version.saturating_add(1);
             tracing::info!(
@@ -2086,10 +2125,32 @@ mod tests {
 
         state.temporary_path_priority.as_mut().unwrap().expires_at =
             Instant::now() - Duration::from_millis(1);
+        assert_eq!(state.decision_versions().1, 3);
+        let snapshot = state.diagnostic_snapshot();
+        assert_eq!(snapshot.policy_version, 3);
+        assert_eq!(snapshot.decision_versions().1, 3);
+        assert_eq!(state.policy_version, 2, "diagnostics should be read-only");
         let restored = state.path_preference_view();
         assert_eq!(restored.policy_version, 3);
         assert_eq!(restored.source, "runtime");
         assert_eq!(restored.priority, base);
+    }
+
+    #[test]
+    fn replacing_an_expired_preference_never_reuses_the_restored_version() {
+        let mut state = running();
+        state.set_automatic_supported_for_test(true);
+        state.set_path_priority(vec![], Some(1_000)).unwrap();
+        state.temporary_path_priority.as_mut().unwrap().expires_at = Instant::now();
+        assert_eq!(state.decision_versions().1, 2);
+        assert_eq!(
+            state
+                .set_path_priority(vec![], None)
+                .unwrap()
+                .policy_version,
+            3
+        );
+        assert_eq!(state.decision_versions().1, 3);
     }
 
     #[test]

@@ -582,6 +582,7 @@ async fn closed_sender_cannot_keep_a_dead_relay_alive() {
         tokio::spawn(std::future::pending()),
         tx,
         Arc::default(),
+        None,
     );
     drop(rx);
     assert!(
@@ -682,6 +683,7 @@ async fn association_does_not_cross_interfaces_or_same_name_replacements() {
         tokio::spawn(std::future::pending()),
         tx,
         Arc::default(),
+        None,
     );
     assert!(sessions.lookup(&key).is_some());
     key.iface = nic("uplink", 8);
@@ -708,12 +710,20 @@ async fn fixed_destination_limit_evicts_the_idlest_not_another_client() {
         k
     };
     let (tx, _rx) = mpsc::channel(1);
+    let smart = |port| {
+        Some(super::SmartAssociation {
+            root: 1,
+            choices: Arc::default(),
+            bound: Some(Arc::new((TARGET, port).into())),
+        })
+    };
     let mut insert = |src, port| {
         sessions.insert(
             key(src, port),
             tokio::spawn(std::future::pending()),
             tx.clone(),
             Arc::default(),
+            smart(port),
         )
     };
     insert(FAST, 1);
@@ -727,8 +737,19 @@ async fn fixed_destination_limit_evicts_the_idlest_not_another_client() {
         tokio::spawn(std::future::pending()),
         tx,
         Arc::default(),
+        smart(257),
     );
     assert_eq!(sessions.0.len(), 257);
+    let hints = &sessions.4[&((Ipv4Addr::LOCALHOST, SLOW).into(), 1)];
+    assert_eq!(hints.bound.len(), 256);
+    assert!(hints.lookup(&SocksAddr::from((TARGET, 17))).is_none());
+    assert!(hints.lookup(&SocksAddr::from((TARGET, 257))).is_some());
+    assert_eq!(
+        sessions.4[&((Ipv4Addr::LOCALHOST, FAST).into(), 1)]
+            .bound
+            .len(),
+        1
+    );
     assert!(sessions.lookup(&key(SLOW, 17)).is_none());
     assert!(sessions.lookup(&key(SLOW, 257)).is_some());
     assert!(sessions.lookup(&key(FAST, 1)).is_some());
@@ -748,6 +769,7 @@ async fn reply_traffic_keeps_udp_association_alive_until_it_really_goes_idle() {
         tokio::spawn(std::future::pending()),
         sender,
         tracker.clone(),
+        None,
     );
     let mut now = std::time::Instant::now();
     for _ in 0..5 {

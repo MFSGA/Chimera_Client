@@ -28,6 +28,7 @@ use crate::{
         outbound::manager::ThreadSafeOutboundManager,
         path_policy::compile_path_plan,
         router::{RoutingSnapshot, ThreadSafeRouter},
+        runtime_state::{DecisionContext, DecisionVersions},
     },
     common::io::{DEFAULT_BUFFER_SIZE, RelayBufferSize, ShutdownMode},
     config::{
@@ -129,8 +130,8 @@ fn classify_path_planning_failure(
 
 fn dispatch_failure_record(
     flow_id: uuid::Uuid,
-    versions_at_start: (u64, u64, u64, u64),
-    versions_at_failure: (u64, u64, u64, u64),
+    versions_at_start: DecisionVersions,
+    versions_at_failure: DecisionVersions,
     route: crate::app::flow::RouteDecision,
     destination: &SocksAddr,
     failure_kind: &str,
@@ -188,7 +189,7 @@ where
 async fn explain_versions_from_status(
     status: Option<&Arc<RwLock<crate::app::network::NetworkStatus>>>,
     fallback_network_version: u64,
-) -> (u64, u64, u64, u64) {
+) -> DecisionVersions {
     match status {
         Some(status) => status.read().await.decision_versions(),
         None => (0, 0, fallback_network_version, 0),
@@ -206,6 +207,21 @@ async fn udp_path_cache_versions(
             .path_cache_versions()
             .unwrap_or((fallback_network_version, 0)),
         None => (fallback_network_version, 0),
+    }
+}
+
+// A path can be superseded solely by policy. Only a changed network or
+// socket generation establishes that the network was invalidated.
+fn discarded_udp_path(
+    planned_network: u64,
+    observed_network: u64,
+    sockets_changed: bool,
+) -> crate::app::flow::PathExecutionOutcome {
+    use crate::app::flow::PathExecutionOutcome;
+    if sockets_changed || planned_network != observed_network {
+        PathExecutionOutcome::StaleNetworkDiscarded
+    } else {
+        PathExecutionOutcome::StaleDecisionDiscarded
     }
 }
 
@@ -362,7 +378,7 @@ impl Debug for Dispatcher {
 }
 
 impl Dispatcher {
-    async fn explain_versions(&self) -> (u64, u64, u64, u64) {
+    async fn explain_versions(&self) -> DecisionVersions {
         explain_versions_from_status(self.network_status.get(), 0).await
     }
 
@@ -1180,7 +1196,8 @@ impl Dispatcher {
                     return;
                 }
                 if let Some(elapsed) = smart_elapsed
-                    && current_versions.2 == explain_versions_at_start.2
+                    && DecisionContext::from(explain_versions_at_start)
+                        == current_versions.into()
                 {
                     pinned.feedback.success(elapsed);
                 }
@@ -1243,6 +1260,7 @@ impl Dispatcher {
                 store_attempt(
                     self.network_status.get(),
                     AttemptEvidence {
+                        started: explain_versions_at_start.into(),
                         network: crate::session::Network::Tcp,
                         smart: smart_choice,
                         failure: None,
@@ -1424,7 +1442,10 @@ impl Dispatcher {
                 }
                 let stale_network =
                     current_versions.2 != explain_versions_at_start.2;
-                if !stale_network && smart_elapsed.is_some() {
+                if smart_elapsed.is_some()
+                    && DecisionContext::from(explain_versions_at_start)
+                        == current_versions.into()
+                {
                     pinned.feedback.failure(&err);
                 }
                 let reason = if outbound_name == PROXY_DIRECT {
@@ -1440,6 +1461,7 @@ impl Dispatcher {
                 store_attempt(
                     self.network_status.get(),
                     AttemptEvidence {
+                        started: explain_versions_at_start.into(),
                         network: crate::session::Network::Tcp,
                         smart: smart_choice,
                         failure: Some(Cause::dial(&err, pinned.handler.proto())),
@@ -2020,7 +2042,7 @@ impl Dispatcher {
                                         policy_version: explain_versions_at_start.1,
                                         network_version: current_versions.2,
                                         operation_id: explain_versions_at_start.3,
-                                        outcome: crate::app::flow::PathExecutionOutcome::StaleNetworkDiscarded,
+                                        outcome: discarded_udp_path(network_version, observed_version, false),
                                         route: explain_route(),
                                         destination: Some(sess.destination.to_string()),
                                         candidate_paths: Vec::new(),
@@ -2273,12 +2295,14 @@ impl Dispatcher {
                                 root,
                                 choices,
                                 bound: key.destination.as_ref()
-                                    .map(|_| sess.destination.clone()),
+                                    .map(|_| Arc::new(sess.destination.clone())),
                             });
                         let mut smart_sample = UdpSample::begin(
                             std::mem::take(&mut pinned.feedback),
                             &outbound_handle_guard.generation,
                             packet_generation,
+                            network_status.as_ref(),
+                            explain_versions_at_start,
                         );
                         let connect_result = match path_selection.as_ref() {
                             Some(selection) => {
@@ -2366,6 +2390,7 @@ impl Dispatcher {
                                 store_attempt(
                                     network_status.as_ref(),
                                     AttemptEvidence {
+                                        started: explain_versions_at_start.into(),
                                         network: crate::session::Network::Udp,
                                         smart: smart_choice,
                                         failure: Some(Cause::dial(&err, pinned.handler.proto())),
@@ -2452,10 +2477,9 @@ impl Dispatcher {
                             } else {
                                 false
                             };
-                        if !outbound_handle_guard
-                            .generation_is_current(packet_generation)
-                            || stale_network_path
-                        {
+                        let sockets_changed = !outbound_handle_guard
+                            .generation_is_current(packet_generation);
+                        if sockets_changed || stale_network_path {
                             let current_versions = explain_versions_from_status(
                                 network_status.as_ref(),
                                 packet_generation,
@@ -2477,7 +2501,7 @@ impl Dispatcher {
                                         }),
                                     network_version: current_versions.2,
                                     operation_id: explain_versions_at_start.3,
-                                    outcome: crate::app::flow::PathExecutionOutcome::StaleNetworkDiscarded,
+                                    outcome: discarded_udp_path(network_version, current_versions.2, sockets_changed),
                                     route: explain_route(),
                                     destination: Some(sess.destination.to_string()),
                                     candidate_paths: Vec::new(),
@@ -2743,6 +2767,7 @@ impl Dispatcher {
                         store_attempt(
                             network_status.as_ref(),
                             AttemptEvidence {
+                                started: explain_versions_at_start.into(),
                                 network: crate::session::Network::Udp,
                                 smart: smart_choice,
                                 failure: None,
@@ -3069,7 +3094,65 @@ struct SmartAssociation {
     root: usize,
     choices: Arc<SmartFeedback>,
     // Only a destination-specific socket needs a matching logical target.
-    bound: Option<SocksAddr>,
+    bound: Option<Arc<SocksAddr>>,
+}
+
+impl SmartUdpChoice {
+    fn live(&self) -> Option<Arc<SmartFeedback>> {
+        (!self.sender.upgrade()?.is_closed())
+            .then(|| self.association.choices.clone())
+    }
+}
+
+type SmartUdpIndex = HashMap<(SocketAddr, usize), SmartUdpChoices>;
+
+#[derive(Default)]
+struct SmartUdpChoices {
+    shared: Option<Arc<SmartUdpChoice>>,
+    bound: HashMap<Arc<SocksAddr>, Arc<SmartUdpChoice>>,
+}
+
+impl SmartUdpChoices {
+    fn lookup(&self, destination: &SocksAddr) -> Option<Arc<SmartFeedback>> {
+        self.bound
+            .get(destination)
+            .and_then(|choice| choice.live())
+            .or_else(|| self.shared.as_ref()?.live())
+    }
+
+    fn insert(&mut self, choice: &Arc<SmartUdpChoice>) {
+        if let Some(target) = &choice.association.bound {
+            self.bound.insert(target.clone(), choice.clone());
+        } else {
+            self.shared = Some(choice.clone());
+        }
+    }
+
+    // A new physical socket may have taken over the same logical target.
+    // Retiring the old one must neither delete its successor nor rely on
+    // senders held by in-flight packets being dropped promptly.
+    fn retire(
+        index: &mut SmartUdpIndex,
+        source: SocketAddr,
+        value: &OutboundHandleVal,
+    ) {
+        let Some(choice) = &value.smart else { return };
+        let key = (source, choice.association.root);
+        let Some(group) = index.get_mut(&key) else {
+            return;
+        };
+        let same = |current: &Arc<SmartUdpChoice>| Arc::ptr_eq(current, choice);
+        if let Some(target) = &choice.association.bound {
+            if group.bound.get(target).is_some_and(same) {
+                group.bound.remove(target);
+            }
+        } else if group.shared.as_ref().is_some_and(same) {
+            group.shared = None;
+        }
+        if group.bound.is_empty() && group.shared.is_none() {
+            index.remove(&key);
+        }
+    }
 }
 
 struct OutboundUdpSessionState {
@@ -3149,16 +3232,13 @@ impl TimeoutUdpSessionManager {
                 .set_end_reason(FlowEndReason::NetworkChanged);
             return false;
         }
-        if let Some(association) = session.smart {
-            map.4.insert(
-                (key.src_addr, association.root),
-                SmartUdpChoice {
-                    sender: sender.downgrade(),
-                    association,
-                },
-            );
-        }
-        map.insert(key, rw_handle.detach(), sender, session.tracker);
+        map.insert(
+            key,
+            rw_handle.detach(),
+            sender,
+            session.tracker,
+            session.smart,
+        );
         true
     }
 
@@ -3173,17 +3253,7 @@ impl TimeoutUdpSessionManager {
         if map.1 != generation {
             return None;
         }
-        let choice = map.4.get(&(source, root))?;
-        if choice
-            .association
-            .bound
-            .as_ref()
-            .is_some_and(|peer| peer != destination)
-        {
-            return None;
-        }
-        (!choice.sender.upgrade()?.is_closed())
-            .then(|| choice.association.choices.clone())
+        map.4.get(&(source, root))?.lookup(destination)
     }
 
     #[cfg(test)]
@@ -3350,6 +3420,7 @@ struct OutboundHandleVal {
     sender: OutboundPacketSender,
     /// Lets session retirement report why the forwarding task was stopped.
     tracker: Arc<TrackerInfo>,
+    smart: Option<Arc<SmartUdpChoice>>,
     last_download: u64,
     last_active: Instant,
 }
@@ -3359,7 +3430,7 @@ struct OutboundHandleMap(
     u64,
     HashMap<UdpFlowDecisionKey, CachedUdpPathDecision>,
     Option<Vec<(String, String)>>,
-    HashMap<(SocketAddr, usize), SmartUdpChoice>,
+    SmartUdpIndex,
 );
 
 impl OutboundHandleMap {
@@ -3419,12 +3490,12 @@ impl OutboundHandleMap {
             } else {
                 expired += 1;
                 trace!("udp session expired: {:?}", key);
+                SmartUdpChoices::retire(&mut self.4, key.src_addr, value);
                 value.tracker.set_end_reason(FlowEndReason::IdleTimeout);
                 value.rw_handle.abort();
             }
             alive
         });
-        self.4.retain(|_, choice| choice.sender.strong_count() != 0);
         (alived, expired)
     }
 
@@ -3434,6 +3505,7 @@ impl OutboundHandleMap {
         rw_handle: JoinHandle<()>,
         sender: OutboundPacketSender,
         tracker: Arc<TrackerInfo>,
+        smart: Option<SmartAssociation>,
     ) {
         // As in clash-rs, bound destination-specific sockets per client and
         // outbound. A full-cone association does not need this scan.
@@ -3448,19 +3520,32 @@ impl OutboundHandleMap {
                     .map(|(k, _)| k.clone())
                 && let Some(old) = self.0.remove(&oldest)
             {
+                SmartUdpChoices::retire(&mut self.4, oldest.src_addr, &old);
                 old.rw_handle.abort();
             }
         }
+        let source = key.src_addr;
+        let smart = smart.map(|association| {
+            let index = (source, association.root);
+            let choice = Arc::new(SmartUdpChoice {
+                sender: sender.downgrade(),
+                association,
+            });
+            self.4.entry(index).or_default().insert(&choice);
+            choice
+        });
         if let Some(old) = self.0.insert(
             key,
             OutboundHandleVal {
                 rw_handle,
+                smart,
                 sender,
                 last_download: tracker.download_total.load(Ordering::Relaxed),
                 tracker,
                 last_active: Instant::now(),
             },
         ) {
+            SmartUdpChoices::retire(&mut self.4, source, &old);
             old.rw_handle.abort();
         }
     }
@@ -3470,6 +3555,7 @@ impl OutboundHandleMap {
     fn lookup(&mut self, key: &OutboundHandleKey) -> Option<LiveSession> {
         let val = self.0.get_mut(key)?;
         if val.sender.is_closed() || val.rw_handle.is_finished() {
+            SmartUdpChoices::retire(&mut self.4, key.src_addr, val);
             val.rw_handle.abort();
             self.0.remove(key);
             return None;
@@ -3825,6 +3911,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn smart_udp_choices_prefer_each_live_destination_then_shared() {
+        let sessions = super::TimeoutUdpSessionManager::new(Arc::new(
+            std::sync::atomic::AtomicU64::new(0),
+        ));
+        let source = "127.0.0.1:53000".parse().unwrap();
+        let x = super::SocksAddr::Domain("x.example".into(), 53);
+        let y = super::SocksAddr::Domain("y.example".into(), 53);
+        let z = super::SocksAddr::Domain("z.example".into(), 53);
+        let install = async |bound: Option<super::SocksAddr>, port: u16| {
+            let mut key = super::OutboundHandleKey::test("A", source, None);
+            // The physical socket key may differ from the logical name.
+            key.destination = bound
+                .as_ref()
+                .map(|_| super::SocksAddr::Ip(([127, 0, 0, 1], port).into()));
+            let (sender, receiver) = mpsc::channel(1);
+            let choices = Arc::new(super::SmartFeedback::default());
+            assert!(
+                sessions
+                    .insert(
+                        key.clone(),
+                        tokio::spawn(pending()),
+                        sender.clone(),
+                        super::OutboundUdpSessionState {
+                            selector_epoch: 0,
+                            smart: Some(super::SmartAssociation {
+                                root: 1,
+                                choices: choices.clone(),
+                                bound: bound.map(Arc::new),
+                            }),
+                            tracker: Arc::new(super::TrackerInfo::default()),
+                            generation: 0,
+                        },
+                    )
+                    .await
+            );
+            (key, choices, sender, receiver)
+        };
+        let choice = async |target: &super::SocksAddr| {
+            sessions.smart_choices(source, 1, 0, target).await.unwrap()
+        };
+        let (x_key, x_choice, _x_sender, x_receiver) =
+            install(Some(x.clone()), 3001).await;
+        let (y_key, y_choice, _y_sender, y_receiver) =
+            install(Some(y.clone()), 3002).await;
+        assert!(Arc::ptr_eq(&choice(&x).await, &x_choice));
+        assert!(Arc::ptr_eq(&choice(&y).await, &y_choice));
+        let (_, shared, _sender, _receiver) = install(None, 0).await;
+        assert!(Arc::ptr_eq(&choice(&z).await, &shared));
+        assert!(Arc::ptr_eq(&choice(&x).await, &x_choice));
+        assert!(Arc::ptr_eq(&choice(&y).await, &y_choice));
+        drop(x_receiver);
+        assert!(Arc::ptr_eq(&choice(&x).await, &shared));
+        assert!(sessions.map.write().await.lookup(&x_key).is_none());
+        assert!(Arc::ptr_eq(&choice(&y).await, &y_choice));
+        let (_, replacement, _new_sender, _new_receiver) =
+            install(Some(y.clone()), 3003).await;
+        drop(y_receiver);
+        assert!(sessions.map.write().await.lookup(&y_key).is_none());
+        assert!(Arc::ptr_eq(&choice(&y).await, &replacement));
+        let mut map = sessions.map.write().await;
+        // Holding an extra sender must not resurrect an expired hint.
+        assert_eq!(
+            map.expire_sessions(Instant::now() + UDP_SESSION_IDLE, UDP_SESSION_IDLE),
+            (0, 2)
+        );
+        assert!(map.4.is_empty());
+    }
+
+    #[tokio::test]
     async fn smart_live_udp_choice_expires_with_socket_and_is_scoped_to_source_and_route()
      {
         let sessions = super::TimeoutUdpSessionManager::new(Arc::new(
@@ -3846,7 +4001,7 @@ mod tests {
                         smart: Some(super::SmartAssociation {
                             root: 1,
                             choices: choices.clone(),
-                            bound: Some(dest.clone())
+                            bound: Some(Arc::new(dest.clone()))
                         }),
                         tracker: Arc::new(super::TrackerInfo::default()),
                         generation: 0,
@@ -4110,6 +4265,7 @@ mod tests {
             tokio::spawn(pending()),
             sender,
             tracker.clone(),
+            None,
         );
 
         let (alive, expired) =
@@ -4910,12 +5066,14 @@ mod tests {
             tokio::spawn(pending()),
             sender_a,
             Arc::new(super::TrackerInfo::default()),
+            None,
         );
         map.insert(
             super::OutboundHandleKey::test("DIRECT", src_addr, None),
             tokio::spawn(pending()),
             sender_b,
             Arc::new(super::TrackerInfo::default()),
+            None,
         );
 
         let handle_a = map
@@ -4982,6 +5140,7 @@ mod tests {
                 network_paths: vec![path_a.clone()],
                 ..Default::default()
             }),
+            None,
         );
         map.insert(
             super::OutboundHandleKey::test("DIRECT", src_addr, Some(path_b.clone())),
@@ -4991,6 +5150,7 @@ mod tests {
                 network_paths: vec![path_b.clone()],
                 ..Default::default()
             }),
+            None,
         );
 
         assert_eq!(
@@ -5083,6 +5243,7 @@ mod tests {
             tokio::spawn(pending()),
             sender,
             Arc::new(super::TrackerInfo::default()),
+            None,
         );
         assert!(
             cache
@@ -5114,6 +5275,7 @@ mod tests {
                 network_paths: vec![observed.clone()],
                 ..Default::default()
             }),
+            None,
         );
         assert_eq!(
             cache
@@ -5364,6 +5526,15 @@ mod tests {
             ..Default::default()
         };
         assert!(!udp_path_selection_is_current(Some(&status), &selected).await);
+        use crate::app::flow::PathExecutionOutcome;
+        assert_eq!(
+            super::discarded_udp_path(network_version, new_network_version, false),
+            PathExecutionOutcome::StaleDecisionDiscarded
+        );
+        assert_eq!(
+            super::discarded_udp_path(network_version, new_network_version, true),
+            PathExecutionOutcome::StaleNetworkDiscarded
+        );
         let updated = crate::app::flow::DirectPathSelection {
             policy_generation: new_policy_generation,
             ..selected.clone()
@@ -5374,6 +5545,14 @@ mod tests {
             ..updated
         };
         assert!(!udp_path_selection_is_current(Some(&status), &wrong_network).await);
+        assert_eq!(
+            super::discarded_udp_path(
+                wrong_network.network_generation,
+                new_network_version,
+                false
+            ),
+            PathExecutionOutcome::StaleNetworkDiscarded
+        );
     }
 
     #[test]

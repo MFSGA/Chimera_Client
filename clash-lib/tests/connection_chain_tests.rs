@@ -471,6 +471,7 @@ async fn direct_tcp_flow_is_queryable_from_path_explain() {
     });
 
     let (_clash, api_port, socks_port) = start_direct_client();
+    wait_for_initial_network_observation(api_port).await;
     let mut stream = socks5_connect(socks_port, target_port).await;
     stream
         .write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
@@ -571,6 +572,8 @@ async fn direct_tcp_flow_is_queryable_from_path_explain() {
         .iter()
         .find(|entry| entry["flowId"] == flow_id)
         .unwrap();
+    assert_eq!(event["current"], true);
+    assert_eq!(event["current"], closed["attribution"]["current"]);
     assert_eq!(event["endReason"], closed["lifecycle"]["endReason"]);
     assert!(event["closedAtMs"].is_i64());
     assert!(!overview.to_string().contains("127.0.0.1"));
@@ -1783,6 +1786,10 @@ rules:
             assert_eq!(same["selected"], next);
             if next == "B" {
                 assert_eq!(same["explanation"]["basis"], "learnedPenalty");
+                assert_eq!(
+                    same["explanation"]["scores"]["probeLeaderPenaltySource"],
+                    "failures"
+                );
                 assert_eq!(same["explanation"]["scores"]["probePosition"], 1);
                 assert_eq!(same["candidates"][0]["position"], 2);
                 assert_eq!(same["candidates"][1]["position"], 1);

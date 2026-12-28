@@ -1,6 +1,6 @@
 //! Passive, allowlisted evidence. Never serialize a session, destination, rule,
 //! provider name, interface, raw error, or the full decision into these views.
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use axum::{
     Json, Router,
@@ -23,7 +23,9 @@ use crate::{
         dns::{DnsHealthStatus, ThreadSafeDNSResolver},
         flow::{PathDecisionRecord, PathExecutionOutcome},
         router::RulePlanSummary,
-        runtime_state::NetworkPhase,
+        runtime_state::{
+            DecisionVersions, NetworkPhase, RuntimeStatus, StoredPathDecision,
+        },
     },
 };
 
@@ -89,27 +91,50 @@ struct Overview {
     closures: Vec<RecentClosure>,
 }
 
+// Both event lists share a single bounded scan and a single version
+// snapshot. A closure can outlive its decision, so do not guess by address.
+fn recent_attempts(
+    status: &RuntimeStatus,
+    versions: DecisionVersions,
+    closures: &mut [RecentClosure],
+) -> Vec<FailedAttempt> {
+    let mut pending: HashMap<_, _> = closures
+        .iter_mut()
+        .map(|entry| (entry.flow_id, &mut entry.current))
+        .collect();
+    let mut attempts = Vec::new();
+    for entry in status.recent_path_decisions() {
+        let decision = &entry.decision;
+        if let Some(current) = pending.remove(&decision.flow_id) {
+            *current = Some(entry.current(versions));
+        }
+        if attempts.len() < EVENT_LIMIT
+            && decision.outcome != PathExecutionOutcome::Connected
+        {
+            attempts.push(FailedAttempt {
+                flow_id: decision.flow_id,
+                recorded_at_ms: decision.recorded_at_ms,
+                outcome: decision.outcome,
+                cause: entry.cause(),
+                current: entry.current(versions),
+            });
+        }
+        if pending.is_empty() && attempts.len() == EVENT_LIMIT {
+            break;
+        }
+    }
+    attempts
+}
+
 async fn overview(State(state): State<Diagnostics>) -> impl IntoResponse {
     let status = state.global.lock().await.network_status.clone();
+    let mut closures = state.statistics.recent_closures(EVENT_LIMIT).await;
     let (phase, (config_version, policy_version, network_version, _), attempts) = {
         let status = status.read().await;
-        let attempts = status
-            .recent_path_decisions()
-            .filter(|entry| {
-                entry.decision.outcome != PathExecutionOutcome::Connected
-            })
-            .take(EVENT_LIMIT)
-            .map(|entry| FailedAttempt {
-                flow_id: entry.decision.flow_id,
-                recorded_at_ms: entry.decision.recorded_at_ms,
-                outcome: entry.decision.outcome,
-                cause: entry.cause(),
-                current: entry.current(&status),
-            })
-            .collect();
-        (status.phase(), status.decision_versions(), attempts)
+        let versions = status.decision_versions();
+        let attempts = recent_attempts(&status, versions, &mut closures);
+        (status.phase(), versions, attempts)
     };
-    let closures = state.statistics.recent_closures(EVENT_LIMIT).await;
     // Task readiness does not prove the OS routed a specific flow through TUN.
     #[cfg(feature = "tun")]
     let tun_status = if state.tun.is_ready() {
@@ -153,7 +178,11 @@ struct Decision {
     #[serde(skip_serializing_if = "Option::is_none")]
     config_version_at_completion: Option<u64>,
     policy_version: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    policy_version_at_start: Option<u64>,
     network_version: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    network_version_at_start: Option<u64>,
     outcome: PathExecutionOutcome,
     outbound_kind: &'static str,
     path_recorded: bool,
@@ -171,7 +200,9 @@ impl From<&PathDecisionRecord> for Decision {
             config_version: record.config_version,
             config_version_at_completion: record.config_version_at_completion,
             policy_version: record.policy_version,
+            policy_version_at_start: None,
             network_version: record.network_version,
+            network_version_at_start: None,
             outcome: record.outcome,
             outbound_kind: match record.route.outbound.as_str() {
                 "DIRECT" => "direct",
@@ -198,6 +229,21 @@ impl From<&PathDecisionRecord> for Decision {
             }),
             recorded_at_ms: record.recorded_at_ms,
         }
+    }
+}
+
+impl From<&StoredPathDecision> for Decision {
+    fn from(entry: &StoredPathDecision) -> Self {
+        let mut view = Decision::from(&entry.decision);
+        if let Some(evidence) = entry.evidence {
+            view.smart = evidence.smart;
+            let started = evidence.started;
+            view.policy_version_at_start =
+                (started.policy != view.policy_version).then_some(started.policy);
+            view.network_version_at_start =
+                (started.network != view.network_version).then_some(started.network);
+        }
+        view
     }
 }
 
@@ -239,13 +285,11 @@ async fn flow_detail(
         let attempt = status
             .recent_path_decisions()
             .find(|entry| entry.decision.flow_id == flow_id);
+        let versions = status.decision_versions();
         let attribution =
-            Attribution::describe(&status, attempt, lifecycle.as_ref());
-        let decision = attempt.map(|entry| Decision {
-            smart: entry.evidence.and_then(|e| e.smart),
-            ..Decision::from(&entry.decision)
-        });
-        (status.decision_versions(), decision, attribution)
+            Attribution::describe(&status, versions, attempt, lifecycle.as_ref());
+        let decision = attempt.map(Decision::from);
+        (versions, decision, attribution)
     };
     if lifecycle.is_none() && decision.is_none() {
         return (headers, StatusCode::NOT_FOUND).into_response();
@@ -270,9 +314,8 @@ async fn flow_detail(
 mod tests {
     use super::*;
 
-    #[test]
-    fn decision_keeps_only_known_categories() {
-        let mut record = PathDecisionRecord {
+    fn record() -> PathDecisionRecord {
+        PathDecisionRecord {
             flow_id: Uuid::new_v4(),
             config_version: 2,
             config_version_at_completion: None,
@@ -291,7 +334,44 @@ mod tests {
             failure_kind: Some("private error".into()),
             reason: "private message".into(),
             recorded_at_ms: 6,
+        }
+    }
+
+    #[test]
+    fn only_expose_distinct_start_versions_on_crossing() {
+        use crate::app::dispatcher::attribution::AttemptEvidence;
+
+        let mut entry = StoredPathDecision {
+            decision: record(),
+            evidence: None,
+            stored_at: tokio::time::Instant::now(),
         };
+        entry.decision.outcome = PathExecutionOutcome::Connected;
+        for (policy, network) in [(3, 4), (2, 4), (3, 0), (2, 0)] {
+            entry.evidence = Some(AttemptEvidence {
+                started: (2, policy, network, 5).into(),
+                network: crate::session::Network::Tcp,
+                failure: None,
+                smart: None,
+            });
+            let view = serde_json::to_value(Decision::from(&entry)).unwrap();
+            assert_eq!(view["networkVersion"], 4);
+            assert_eq!(view["policyVersion"], 3);
+            assert_eq!(
+                view.get("networkVersionAtStart").and_then(|n| n.as_u64()),
+                (network != 4).then_some(network)
+            );
+            assert_eq!(
+                view.get("policyVersionAtStart").and_then(|n| n.as_u64()),
+                (policy != 3).then_some(policy)
+            );
+            assert!(!view.to_string().contains("private"));
+        }
+    }
+
+    #[test]
+    fn decision_keeps_only_known_categories() {
+        let mut record = record();
         let decision = Decision::from(&record);
         assert_eq!(decision.outbound_kind, "unknown");
         assert_eq!(decision.failure_kind, Some("unknown"));

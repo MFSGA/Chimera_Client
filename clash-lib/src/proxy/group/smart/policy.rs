@@ -80,6 +80,15 @@ impl Quality {
     }
 }
 
+/// What actually added cost to the probe score on this selection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum PenaltySource {
+    SlowDial,
+    Failures,
+    Both,
+}
+
 /// A single candidate's most recent, already collected health observations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Candidate<'a> {
@@ -87,6 +96,7 @@ pub struct Candidate<'a> {
     pub alive: bool,
     pub adjusted_delay: Option<Duration>,
     pub penalty: u32,
+    pub(crate) penalty_source: Option<PenaltySource>,
 }
 
 impl Candidate<'_> {
@@ -222,6 +232,7 @@ mod tests {
             alive,
             adjusted_delay: delay_ms.map(Duration::from_millis),
             penalty: failures,
+            penalty_source: None,
         }
     }
 

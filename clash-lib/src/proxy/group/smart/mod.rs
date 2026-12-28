@@ -962,6 +962,57 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn explain_separates_unprobed_slow_setup_from_confirmed_failures() {
+        let smart = super::Handler::new(
+            super::HandlerOptions::default(),
+            15,
+            vec![provider(&["a", "b"])],
+            ProxyManager::new(Arc::new(NoopResolver), None),
+        );
+        let site = target("slow.example");
+        let mut ticket = super::learning::Feedback::default();
+        smart.capture(&site, &mut ticket, None).await.unwrap();
+        let preview = async || {
+            serde_json::to_value(smart.decision(site.network, Some(&site)).await)
+                .unwrap()
+        };
+        for _ in 0..3 {
+            ticket.clone().success(Duration::from_millis(320));
+        }
+        let cold = preview().await;
+        assert_eq!(cold["selected"], "a");
+        assert!(cold["candidates"][0].get("penaltySource").is_none());
+        ticket.clone().success(Duration::from_millis(320));
+        for expected in ["slowDial", "both"] {
+            let next = preview().await;
+            assert_eq!(next["selected"], "b");
+            assert_eq!(next["candidates"][1]["penaltySource"], expected);
+            let scores = &next["explanation"]["scores"];
+            assert_eq!(scores["probeLeaderPenaltySource"], expected);
+            let mut selected = super::learning::Feedback::default();
+            smart.capture(&site, &mut selected, None).await.unwrap();
+            assert_eq!(
+                serde_json::to_value(selected.explanation).unwrap(),
+                next["explanation"]
+            );
+            if expected == "slowDial" {
+                for _ in 0..2 {
+                    ticket
+                        .clone()
+                        .failure(&io::ErrorKind::ConnectionRefused.into());
+                }
+            }
+        }
+        tokio::time::advance(Duration::from_secs(31)).await;
+        assert_eq!(
+            preview().await["candidates"][1]["penaltySource"],
+            "slowDial"
+        );
+        tokio::time::advance(Duration::from_secs(270)).await;
+        assert_eq!(preview().await["selected"], "a");
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn decision_tracks_actual_tolerance_and_short_lived_dial_failures() {
         use crate::session::Network;
         let manager = ProxyManager::new(Arc::new(NoopResolver), None);

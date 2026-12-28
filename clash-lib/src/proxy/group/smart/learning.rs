@@ -8,10 +8,15 @@ use std::{
 };
 
 use lru_time_cache::LruCache;
-use tokio::time::Instant;
+use tokio::{sync::RwLock, time::Instant};
 
-use super::{penalty::ProxyPenalty, policy::Candidate, stats::SiteStats};
+use super::{
+    penalty::ProxyPenalty,
+    policy::{Candidate, PenaltySource},
+    stats::SiteStats,
+};
 use crate::{
+    app::runtime_state::{DecisionContext, DecisionVersions, RuntimeStatus},
     proxy::{AnyOutboundHandler, OutboundHandler},
     session::{Session, SocksAddr},
 };
@@ -150,6 +155,7 @@ impl Quality {
             // rank repeated failure below a slow but working member.
             let mut penalty = self.penalty;
             penalty.decay(now.duration_since(updated));
+            candidate.penalty_source = Some(PenaltySource::Failures);
             candidate.penalty = candidate
                 .penalty
                 .saturating_add((penalty.value().round() as u32).max(2));
@@ -165,6 +171,12 @@ impl Quality {
                 // With probes disabled, an untried member otherwise always
                 // loses to a known latency, no matter how slow it is.
                 if dial > Duration::from_millis(250).saturating_add(tolerance) {
+                    candidate.penalty_source =
+                        Some(if candidate.penalty_source.is_some() {
+                            PenaltySource::Both
+                        } else {
+                            PenaltySource::SlowDial
+                        });
                     candidate.penalty = candidate.penalty.saturating_add(1);
                 }
                 candidate.adjusted_delay = Some(dial);
@@ -511,6 +523,7 @@ pub(crate) struct UdpSample {
     dial: Option<(Duration, SocksAddr)>,
     generation: Arc<std::sync::atomic::AtomicU64>,
     expected: u64,
+    runtime: Option<(Weak<RwLock<RuntimeStatus>>, DecisionContext)>,
 }
 
 impl UdpSample {
@@ -518,6 +531,8 @@ impl UdpSample {
         feedback: Feedback,
         generation: &Arc<std::sync::atomic::AtomicU64>,
         expected: u64,
+        status: Option<&Arc<RwLock<RuntimeStatus>>>,
+        versions: DecisionVersions,
     ) -> Option<Box<Self>> {
         let start = feedback.start()?;
         Some(Box::new(Self {
@@ -526,6 +541,7 @@ impl UdpSample {
             dial: None,
             generation: generation.clone(),
             expected,
+            runtime: status.map(|status| (Arc::downgrade(status), versions.into())),
         }))
     }
 
@@ -561,6 +577,19 @@ impl UdpSample {
         {
             return;
         }
+        // Check only once, on a real outcome. Never delay a reply behind a
+        // runtime writer or count a sample whose context we cannot confirm.
+        if let Some((status, started)) = self.runtime {
+            let Some(status) = status.upgrade() else {
+                return;
+            };
+            let Ok(status) = status.try_read() else {
+                return;
+            };
+            if started != status.decision_versions().into() {
+                return;
+            }
+        }
         match error {
             Some(err) => self.feedback.failure(err),
             None => {
@@ -589,6 +618,7 @@ mod tests {
             name: "same",
             alive: true,
             penalty: 0,
+            penalty_source: None,
             adjusted_delay: None,
         }
     }
@@ -903,7 +933,9 @@ mod tests {
         let domain = SocksAddr::Domain("one.example".into(), 53);
         let other = SocksAddr::Domain("two.example".into(), 53);
         let peer: SocksAddr = "192.0.2.1:53".parse().unwrap();
-        let mut sample = UdpSample::begin(feedback, &generation, 1).unwrap();
+        let mut sample =
+            UdpSample::begin(feedback, &generation, 1, None, Default::default())
+                .unwrap();
         assert!(!sample.accepts_reply(&peer));
         sample.connected(&domain);
         assert!(sample.sent_to(&domain));
@@ -918,6 +950,54 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn udp_skips_feedback_on_expiry_change_or_unavailable_runtime() {
+        let history = Arc::new(History::default());
+        let proxy = node();
+        let generation = Arc::new(AtomicU64::new(1));
+        let mut status = RuntimeStatus::default();
+        status.set_automatic_supported_for_test(true);
+        status.set_path_priority(vec![], Some(1_000)).unwrap();
+        let status = Arc::new(RwLock::new(status));
+        let start = |versions| {
+            let mut feedback = Feedback::default();
+            feedback.push(history.ticket(None, 0, &proxy));
+            let mut sample =
+                UdpSample::begin(feedback, &generation, 1, Some(&status), versions)
+                    .unwrap();
+            sample.connected(&SocksAddr::any_ipv4());
+            sample
+        };
+        let old = status.read().await.decision_versions();
+        let delayed = start(old);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        delayed.finish(None);
+        start(old).finish(Some(&ErrorKind::ConnectionReset.into()));
+        let current = status.read().await.decision_versions();
+        let busy = start(current);
+        let guard = status.write().await;
+        busy.finish(None);
+        drop(guard);
+        let retired = start(current);
+        let (config, policy, network, operation) = current;
+        start((config + 1, policy, network, operation)).finish(None);
+        start((config, policy, network + 1, operation)).finish(None);
+        assert!(history.windows.lock().unwrap().group.entries.is_empty());
+        start((config, policy, network, operation + 1)).finish(None);
+        drop(status);
+        retired.finish(Some(&ErrorKind::ConnectionReset.into()));
+        let windows = history.windows.lock().unwrap();
+        assert_eq!(windows.group.entries.len(), 1);
+        assert_eq!(
+            windows.group.entries[0]
+                .quality
+                .stats
+                .success_history
+                .as_slice(),
+            [true]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn udp_needs_a_reply_on_the_original_generation() {
         let history = Arc::new(History::default());
         let proxy = node();
@@ -925,7 +1005,8 @@ mod tests {
         let start = |epoch| {
             let mut feedback = Feedback::default();
             feedback.push(history.ticket(None, 0, &proxy));
-            UdpSample::begin(feedback, &generation, epoch).unwrap()
+            UdpSample::begin(feedback, &generation, epoch, None, Default::default())
+                .unwrap()
         };
         drop(start(1));
         let mut stale = start(0);

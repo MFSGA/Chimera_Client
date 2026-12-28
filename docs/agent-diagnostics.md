@@ -875,3 +875,70 @@ L2 独立审查通过 `176fd0ed`，并指出一个只读预览的兼容性问题
 
 - 同一份配置在 HTTP 关闭时验证 `/configs` 的 `port` 为 null，且 `/diagnostics` 没有虚构拨号失败。启用时确认端口，保留双向 WebSocket 升级、头部隔离和 502 断言，并核对该 502 对应的 `directDial` 及有限确定性，无 Smart 选择。断言前等待初始网络恢复。
 - 复现命令为 `cargo test --offline --locked -p clash-lib --no-default-features --features ring --test connection_chain_tests http_inbound_forwards_websocket_upgrade_bidirectionally -- --exact`，第二次将 `ring` 替换为 `ring,http_port`。修复后分别运行 `cargo test --offline --locked -p clash-lib --no-default-features --features ring --test connection_chain_tests --test api_smoke_tests --test api_probe_tests -- --test-threads=1` 及同命令 `--features ring,http_port`，各通过 33 项。最终单测复核使用 `--features ring` 和 `disabled_http_listener_has_no_port_or_dial_failures`，以及 `ring,http_port`、默认、全功能三种组合的原双向测试，各实际执行并通过一项。
+
+### E · 真实反馈的降权来源
+
+当探测没有延时值时，实际建联偏慢也可能加罚。原先预览只报告惩罚变化，无法区分失败和缓慢。现在在 `Quality::apply` 当场记录来源，候选 `penaltySource` 与解释的 `scores.probeLeaderPenaltySource` 可为 `slowDial`、`failures` 或 `both`，无额外惩罚则省略。排序、实际阈值和时间窗口均未改变。TCP 测量建联，UDP 以首个有效回包确认建联样本，延时只计创建关联的耗时。至少四个有效延时样本后才启用原有趋势修正。
+
+新增 `explain_separates_unprobed_slow_setup_from_confirmed_failures` 先复现字段缺失，补齐后验证了三次慢样本、第四次降权、叠加连续失败、短期故障到期、全部样本到期和预览与实际选择一致。按 C 的完整命令复跑，分别通过 309 项、35 项、74 项、CLI 构建、全功能 Clippy 和格式检查。回环中连续四次延迟 290 ms 的成功握手使该域名的第五次连接切至另一成员。两个目标混合并发 48 次，选择与各自历史一致。连续两次策略拒绝没有产生失败惩罚。
+
+### F · 内嵌诊断页、AI 预览与报告
+
+通过内嵌 Dashboard 的 **Diagnostics → Explain Smart** 打开只读组估计。选择传输和组，输入域名或裸 IP 及端口（默认 443），再按 **Preview target**。先前确认的目标会随组、传输或刷新操作重用，编辑即取消在途请求并清空旧预测，**Clear target** 返回组估计。只检查格式，无目标解析、连接或主动健康检查。请求的 Controller URL 可能被中间层记录，不要在目标栏填写 URL、令牌或凭据。端口供当次路径判断使用，质量按主机共享。旧内核只有组预览时，页面不显示目标输入。
+
+- **Recent events** 保留旧尝试并标出历史状态。判断当前故障时排除不匹配的旧版本。单条详情结合故障阶段、I/O 类型、后续可比尝试和关闭原因给出只读下一步。多种 HTTP 错误并存或 DNS 健康和其他阶段故障同时出现时，呈现混合证据。只在两分钟窗口内按同一实例、版本、目标、服务、选择修订和路径比较，完整链不从单独前置的通过状态推导。
+- **Preview for AI** 与 **Preview report** 使用固定用语和数值，不嵌入成员名、域名、流程标识符、原始异常和控制器认证信息。只读组估计和目标预测独立于单条历史事实。先校验位置、范围、惩罚来源、关联样本数及版本一致性。生成 Markdown 时再次核对插入的 Smart 数值。没有外部模型调用或自动切换手动组。
+- Node 22.23.3 与 pnpm 11.27。原有 69 项测试通过，新增测试先复现缺失行为，包括未校验的报告数值、旧版本误报、混合 HTTP 证据、关闭原因和惩罚来源。历史比较最初把完整快照类型用于两条对照结果，类型检查发现后抽取双方实际共有的运行时版本字段。在 `clash-dashboard/` 执行 `node --experimental-strip-types --test tests/*.test.mjs`（83 项）、`pnpm run lint`、`pnpm run build` 并在根目录执行 `cargo build --offline --locked -p clash-rs`。
+- Chromium 连接沙箱 CLI 和两个合成 SOCKS5 节点，桌面与 320px 暗色窄屏核对两次服务失败、第三次切换建联、原序号和新预测、域名与 IPv4 / IPv6、输入不发请求、取消过期响应、TCP 与 UDP 分离、AI 脱敏及 Markdown 下载一致。模拟旧版、作用域错配和版本漂移返回值检验降级或拒绝。五组均通过，没有额外建联、外部请求、写操作或页面错误。
+
+首次用外部夹具冷启动时，仅等 Controller 响应可能在第 0 代取样，导致首次网络识别后预览回到提供者顺序。2 ms 轮询的 20 次复现中，网络版本均从 0 变为 1，旧样本全部失效。夹具现复用 `tests/common/mod.rs::wait_for_initial_network_recovery` 的判据，确认已有网络观测且本代恢复操作成功后再测试，连续 20 次保持预期选择。页面也把第 0 代的 `observing` 标为尚未稳定，此时不推荐备用节点。性能记录只采用完成初始化后重测的数据。
+
+### 本机验证与回退
+
+- macOS arm64，两版各用 `CARGO_PROFILE_RELEASE_DEBUG=0 cargo build --offline --locked --release -p clash-rs --no-default-features --features standard,aws-lc-rs`。对照 `878d9672` 与内核 `c5366fce`，通过本地 SOCKS5 入口、手动组、Smart 组与合成回环出口，包含进出站握手及收发。不走公网。以 8、64、512 个成员分别测试已知域名 TCP、新域名 TCP、复用 UDP。每种规模按 4 组各 16 轮交替运行，反向安排两组的进程启动顺序，剔除各组预热。每版每种规模 3,072 次热建联、2,048 次冷建联、19,200 次 UDP 往返。
+- 下表为同一轮中新旧耗时之比减一后取中位数。每格依次为 64 轮 P50 与 P95 的配对变化，正数表示增加。P95 尤其受调度影响，不能据此推断实际公网时延或吞吐。
+
+| 成员数 | TCP 已知域名 | TCP 新域名 | UDP 复用 |
+| --- | --- | --- | --- |
+| 8 | +0.33% / +0.59% | +0.74% / +0.97% | +2.22% / +1.35% |
+| 64 | +0.79% / +2.03% | +1.22% / +1.62% | −0.19% / −0.58% |
+| 512 | −0.22% / −1.68% | +0.25% / −1.27% | −0.29% / −1.68% |
+
+- 扩展验证命令如下。初次默认和全功能库单测分别通过 1,526、1,754 项，各 11 项忽略。补充 E 的独立回归后，按最终提交再次核对。集成测试默认 90 项、全功能 92 项。默认配置下 `api_protocol_tests` 依赖 Shadowsocks，`api_user_stats_tests` 依赖 AnyTLS，均在全功能组合执行。六项支持档位与 13 组共 75 项 Dashboard API 契约已通过，计数有重叠。
+  - `cargo test --offline --locked -p clash-lib --lib -- --test-threads=3`，另在 `--lib` 前加 `--all-features`。
+  - `cargo test --offline --locked -p clash-lib --test api_config_view_tests --test api_delay_tests --test api_error_tests --test api_patch_tests --test api_probe_tests --test api_protocol_tests --test api_provider_tests --test api_reload_tests --test api_resource_tests --test api_selector_tests --test api_smoke_tests --test api_tests --test api_user_stats_tests --test connection_chain_tests --test ref_api_compat_tests --test ref_api_config_patch_tests -- --test-threads=1`，另在第一个 `--test` 前加 `--all-features`。
+  - `CARGO_NET_OFFLINE=true bash ci/check-feature-profiles.sh`、`cargo check --offline --locked --workspace`、`CARGO_NET_OFFLINE=true bash ci/test-dashboard-api-contract.sh`，以及 C 的 Clippy 和格式检查。既有依赖清单告警保留。
+- 未覆盖 Windows、Linux、特权 TUN、真实跨网故障、Docker 吞吐、长时间压力或全工作区测试。离线、无交互的规则归因不调用外部模型。若需回退，按 F 到 A 逆序撤回本轮变更并重建内嵌 Dashboard，重启后清除进程内样本，无数据库迁移。合入前仍需独立审查、维护者批准、GitHub 验签和适用检查。下一步可在受控跨平台环境比较相同目标重拨和网络切换的结果。
+
+#### F 补充 · 切换预览范围
+
+独立复核指出，首次提交目标后若结果未返回就切换组或传输，目标仍处于编辑态。原逻辑只改控件，导致旧响应显示在新范围。Chromium 暂扣首次目标响应、切换组或切至 UDP、释放旧响应，两种情况均复现旧预测进入页面和报告。编辑态切换现先取消请求并清空结果，用户重新确认后只读新范围。按 F 的命令重新通过 83 项前端测试、lint、构建、内嵌 CLI、原五组浏览器检查及两组新回归。切换时只产生原请求，旧结果未展示或导出。
+
+#### A 补充 · 多个 UDP 目标并存
+
+独立复核发现，同一来源和路由下第二个单目标关联会覆盖第一个提示。现在用逻辑目的地址及端口匹配单目标关联，优先于同组的共享关联。主表替换、淘汰、超时、关闭或切网时同步移除相应提示，原连接退休不移除接替者。提示仅引用当前 NAT 表的选择和弱发送端，不增加历史容量。复用原有 clash-rs 单目标 256 条淘汰逻辑。
+
+- 新增的 `smart_udp_choices_prefer_each_live_destination_then_shared` 在修复前找不到第一条提示。补充上限淘汰测试后，执行 `cargo test --offline --locked -p clash-lib --lib -- app::dispatcher:: app::runtime_state:: app::api::handlers::diagnostics:: app::api::handlers::network:: proxy::group::smart:: proxy::group::selector:: proxy::socks:: proxy::utils::proxy_connector:: app::remote_content_manager:: --test-threads=3` 通过 310 项，A 的无默认功能命令通过 75 项。执行 `cargo test --offline --locked -p clash-lib --test connection_chain_tests --test api_probe_tests --test api_smoke_tests -- --test-threads=1` 通过 35 项。
+- 本地 CLI、两条 Relay 和回环 SOCKS5 对照中，同一来源向两个目标开通 A，另两次独立失败让首个目标的新选择变为 B。旧版再次发包时多建一次关联。修复后两条原关联继续复用 A，新来源才走 B。另复测并发拨号、限容和首包计分。
+
+#### B 补充 · SOCKS5 回复的作用范围
+
+- 沿用 clash-rs `proxy/socks/socks5.rs` 类型化回复和 `handshake_against` 双工夹具。保留本地 I/O 错误种类和消息，额外区分最终 CONNECT、UDP ASSOCIATE 和代理中间跳。回复 3、4、5 仅在最终 CONNECT 时能表述为代理报告的目标不可达或拒绝，不能证明目标实际收到了请求。UDP 使用通配地址，中间跳指向下一代理，这两类返回 `proxyReply` 和 `limited`，不据此处罚成员。同步修正连接器宏体内的一处缩进。
+- 修复前双工用例把 UDP 回复 3 判断为目标不可达。回环 CLI 在最终请求、UDP 关联和双跳 Relay 返回 5 时也都判断为目标拒绝。修复后双工用例逐个核对命令、请求地址和回复 3–5，通过。三种回环情形的 `/diagnostics` 和 `/flows/{id}` 分类一致，只有最终 CONNECT 保留 `targetRefused`。A 补充的默认单测和集成命令通过 311 项和 35 项。执行 `cargo test --offline --locked -p clash-lib --no-default-features --lib -- proxy::socks:: app::dispatcher::attribution:: proxy::group::smart:: --test-threads=3` 通过 55 项。
+
+#### B/F 补充 · 关闭事件的版本
+
+- `/diagnostics` 针对最近 16 条关闭事件按 flow ID 关联原有记录。与失败概览共用一次有界扫描，整份响应只读一次版本。关闭事件 `current` 为 true、false 或 null，依次为当前、旧版本、无匹配记录。后两类仅留在时间线。旧控制器不带该字段时保留原有兼容行为。当前 I/O 错误与被动 DNS 异常并存时单列为混合证据。
+- 改前 `direct_tcp_flow_is_queryable_from_path_explain` 新断言取到 null，前端会把旧错误纳入当前故障。改后执行 A 补充的两条默认命令通过 311 项和 35 项，F 的前端测试通过 84 项，lint、build 和 7 组浏览器检查通过。回环 CLI 依次完成一条流、切换策略、产生 256 个新决策，概览和详情对相同 ID 均依次返回 true、false、null。
+
+#### A/B/F 补充 · 以拨号开始时的上下文为准
+
+- TCP 和 UDP 仅采纳开始与结果处于同一配置、策略、网络的样本。恢复操作序号本身不代表网络切换。UDP 仅在出现一次可归因结果时用弱引用和非阻塞读核对上下文，状态繁忙或已销毁时会少一份样本，避免阻塞回包。变更前已完成的有效历史仍按原有期限保留，网络重置仍分离旧学习表。
+- 不可观测路径跨版本建联时不改变原始转发，按历史证据展示，不再当成新环境的 `related.laterOpened`。仅在与原始决策字段不同时，诊断详情增加 `decision.networkVersionAtStart`、`decision.policyVersionAtStart`。前端据此复核 `current`，提示另查当前连接。原始路径决策接口保留原有版本字段。
+- UDP 规划或建关联期间只改策略会记 `staleDecisionDiscarded`。网络或套接字代次变更才记 `staleNetworkDiscarded`。临时偏好到期时，读取 `/runtime`、`/diagnostics` 和流详情立即反映恢复后的有效版本。读操作不提交更改，后续替换不会复用已恢复的版本号。
+- 两项到期回归改前失败。回环 CLI 暂扣两次失败、一次成功和一次 UDP 首回包，在放行前仅改运行时路径偏好。修复前 4 份过期结果均被采纳，修复后均为 0，已完成的正常样本仍有 1 份。偏好到期后仅查询诊断就能看到旧事件变为历史，下一次更新再递增一次版本。单元测试模拟切网、历史关联、繁忙状态和过期，不声称实机切换了网卡。
+- A 补充的默认单测通过 314 项、集成 35 项，A 的无默认功能命令通过 76 项。随后新增一个只读序列化用例，执行 `cargo test --offline --locked -p clash-lib --lib -- app::api::handlers::diagnostics:: app::dispatcher::attribution:: app::runtime_state::tests::path_preference app::runtime_state::tests::replacing_an_expired_preference proxy::group::smart::learning:: --test-threads=3` 通过 24 项。全功能 Clippy、85 项前端测试、lint 和构建通过。
+
+#### 接口契约与 Rust 文档
+
+更新 [Dashboard 接口契约](dashboard-api-contract.md#passive-diagnostics) 中的目标请求、URL 日志边界、实际与预测选择、故障证据和版本兼容说明。原基线与本分支执行 `cargo doc --offline --locked -p clash-lib --no-deps` 均在 `outbound/manager.rs` 的旧伪字段和 `succinct_set.rs` 的两个裸链接处报错。只订正这三处注释并保留来源后，该命令及 `cargo clippy --offline --locked -p clash-lib --no-default-features --features ring --lib --test connection_chain_tests -- -D warnings`、同命令的 `ring,http_port` 组合、格式和差异检查通过。最终复测还包括默认及全功能的 `direct_udp_integration_tests`、真实回环代理和前述前端交互。

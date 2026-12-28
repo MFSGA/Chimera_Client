@@ -8,11 +8,13 @@ use super::{FlowEndReason, FlowLifecycle};
 use crate::{
     app::{
         flow::PathExecutionOutcome,
-        runtime_state::{RuntimeStatus, StoredPathDecision},
+        runtime_state::{
+            DecisionContext, DecisionVersions, RuntimeStatus, StoredPathDecision,
+        },
     },
     proxy::{
         OutboundType,
-        socks::ReplyFailure,
+        socks::{ReplyFailure, ReplyScope},
         utils::{DialDnsError, ProxyEndpointConnectError},
     },
     session::Network,
@@ -21,6 +23,7 @@ use crate::{
 /// Optional facts retained alongside the bounded Explain record.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct AttemptEvidence {
+    pub started: DecisionContext,
     pub network: Network,
     pub failure: Option<Cause>,
     pub smart: Option<crate::proxy::group::smart::SmartChoice>,
@@ -84,11 +87,15 @@ impl Cause {
                 return match reply {
                     ReplyFailure::Authentication => Self::ProxyAuthentication,
                     ReplyFailure::Method => Self::Unsupported,
-                    ReplyFailure::Response { code, .. } => match code {
+                    ReplyFailure::Response { code, scope, .. } => match code {
                         1 => Self::ProxyServer,
                         2 => Self::ProxyPolicy,
-                        3 | 4 => Self::TargetUnreachable,
-                        5 => Self::TargetRefused,
+                        3 | 4 if matches!(scope, ReplyScope::Destination) => {
+                            Self::TargetUnreachable
+                        }
+                        5 if matches!(scope, ReplyScope::Destination) => {
+                            Self::TargetRefused
+                        }
                         7 | 8 => Self::Unsupported,
                         _ => Self::ProxyReply,
                     },
@@ -119,14 +126,15 @@ impl Cause {
 }
 
 impl StoredPathDecision {
-    pub(crate) fn current(&self, status: &RuntimeStatus) -> bool {
+    pub(crate) fn current(&self, versions: DecisionVersions) -> bool {
         let d = &self.decision;
-        let (config, policy, network, _) = status.decision_versions();
+        let (config, policy, network, _) = versions;
         !matches!(
             d.outcome,
             PathExecutionOutcome::StaleNetworkDiscarded
                 | PathExecutionOutcome::StaleDecisionDiscarded
-        ) && config == d.config_version
+        ) && self.evidence.is_none_or(|e| e.started == versions.into())
+            && config == d.config_version
             && policy == d.policy_version
             && network == d.network_version
             && d.config_version_at_completion.is_none_or(|at| config == at)
@@ -169,10 +177,11 @@ struct Related {
 impl Related {
     fn for_attempt(
         status: &RuntimeStatus,
+        versions: DecisionVersions,
         selected: &StoredPathDecision,
     ) -> Option<Self> {
         let d = &selected.decision;
-        if !selected.current(status)
+        if !selected.current(versions)
             || d.outcome != PathExecutionOutcome::DialFailed
             || d.destination.as_deref().is_none_or(str::is_empty)
             || d.route.outbound.is_empty()
@@ -195,7 +204,7 @@ impl Related {
                 other.outcome,
                 PathExecutionOutcome::DialFailed | PathExecutionOutcome::Connected
             ) || entry.evidence.is_none_or(|e| e.network != evidence.network)
-                || !entry.current(status)
+                || !entry.current(versions)
                 || other.destination != d.destination
                 || other.route.outbound != d.route.outbound
                 || entry
@@ -232,6 +241,7 @@ pub(crate) struct Attribution {
 impl Attribution {
     pub(crate) fn describe(
         status: &RuntimeStatus,
+        versions: DecisionVersions,
         attempt: Option<&StoredPathDecision>,
         flow: Option<&FlowLifecycle>,
     ) -> Self {
@@ -275,10 +285,10 @@ impl Attribution {
         Self {
             cause,
             certainty,
-            current: attempt.map(|e| e.current(status)),
+            current: attempt.map(|e| e.current(versions)),
             related: attempt
                 .filter(|_| flow.is_none())
-                .and_then(|e| Related::for_attempt(status, e)),
+                .and_then(|e| Related::for_attempt(status, versions, e)),
         }
     }
 }
@@ -307,6 +317,7 @@ mod tests {
             let error = io::Error::other(ReplyFailure::Response {
                 code,
                 message: "private message",
+                scope: ReplyScope::Destination,
             });
             assert_eq!(classify(error), expected);
         }
@@ -391,6 +402,7 @@ mod tests {
     async fn only_comparable_attempts_contribute_and_recovery_is_ordered() {
         let mut status = RuntimeStatus::default();
         let evidence = AttemptEvidence {
+            started: status.decision_versions().into(),
             network: Network::Tcp,
             failure: Some(Cause::ProxyServer),
             smart: None,
@@ -407,7 +419,12 @@ mod tests {
                 .recent_path_decisions()
                 .find(|entry| entry.decision.flow_id == selected.flow_id)
                 .unwrap();
-            let result = Attribution::describe(status, Some(entry), None);
+            let result = Attribution::describe(
+                status,
+                status.decision_versions(),
+                Some(entry),
+                None,
+            );
             assert!(!serde_json::to_string(&result).unwrap().contains("private"));
             result.related.unwrap()
         };
@@ -415,7 +432,7 @@ mod tests {
         tokio::time::advance(Duration::from_secs(121)).await;
         status.record_attempt(opened.clone(), Some(connected));
         status.record_attempt(selected.clone(), Some(evidence));
-        for change in 0..7 {
+        for change in 0..10 {
             let mut other = failed(&status);
             let mut other_evidence = evidence;
             match change {
@@ -428,6 +445,15 @@ mod tests {
                 3 => other.destination = Some("private.example:444".into()),
                 4 => other.route.outbound = "other".into(),
                 5 => other_evidence.network = Network::Udp,
+                6 => other_evidence.started.policy += 1,
+                7 => other_evidence.started.config += 1,
+                8 => {
+                    // A socket without a path witness can open across a change.
+                    // Its completion network alone is not evidence of recovery.
+                    other.outcome = PathExecutionOutcome::Connected;
+                    other_evidence = connected;
+                    other_evidence.started.network += 1;
+                }
                 _ => other.outcome = PathExecutionOutcome::StaleNetworkDiscarded,
             }
             status.record_attempt(other, Some(other_evidence));
@@ -453,18 +479,49 @@ mod tests {
     }
 
     #[test]
+    fn opening_across_a_version_boundary_is_not_current() {
+        let mut status = RuntimeStatus::default();
+        let (config, policy, network, operation) = status.decision_versions();
+        let mut d = failed(&status);
+        d.outcome = PathExecutionOutcome::Connected;
+        let evidence = AttemptEvidence {
+            started: (config, policy + 1, network + 1, operation).into(),
+            network: Network::Udp,
+            failure: None,
+            smart: None,
+        };
+        assert!(status.record_attempt(d, Some(evidence)));
+        let attempt = status.recent_path_decisions().next();
+        let result = Attribution::describe(
+            &status,
+            status.decision_versions(),
+            attempt,
+            None,
+        );
+        assert_eq!(result.cause, Cause::Opened);
+        assert_eq!(result.current, Some(false));
+        assert!(result.related.is_none());
+    }
+
+    #[test]
     fn stale_records_never_identify_a_current_failure() {
         let mut status = RuntimeStatus::default();
         let mut d = failed(&status);
         d.outcome = PathExecutionOutcome::StaleDecisionDiscarded;
         let evidence = AttemptEvidence {
+            started: status.decision_versions().into(),
             network: Network::Tcp,
             failure: Some(Cause::ProxyServer),
             smart: None,
         };
         status.record_attempt(d, Some(evidence));
         let first = status.recent_path_decisions().next().unwrap();
-        let result = Attribution::describe(&status, Some(first), None);
+        let result = Attribution::describe(
+            &status,
+            status.decision_versions(),
+            Some(first),
+            None,
+        );
         assert_eq!(result.cause, Cause::DecisionChanged);
         assert_eq!(result.current, Some(false));
         assert!(result.related.is_none());

@@ -1,4 +1,6 @@
 import { isFlowId } from '../../lib/flowId.ts';
+import { attemptAdvice, matchesAttribution, type Attribution } from './fault.ts';
+import { choiceText, isSmartChoice, type SmartChoice } from './smart.ts';
 
 export interface Versions {
   configVersion: number;
@@ -23,8 +25,11 @@ export interface Decision extends Versions {
   failureKind?: string;
   recordedAtMs: number;
   configVersionAtCompletion?: number;
+  networkVersionAtStart?: number;
+  policyVersionAtStart?: number;
   outboundKind: 'direct' | 'reject' | 'named' | 'unknown';
   pathRecorded: boolean;
+  smart?: SmartChoice;
 }
 
 export interface FlowDetail extends Versions {
@@ -32,6 +37,7 @@ export interface FlowDetail extends Versions {
   flowId: string;
   lifecycle: FlowLifecycle | null;
   decision: Decision | null;
+  attribution?: Attribution;
 }
 
 export interface Diagnosis {
@@ -83,13 +89,20 @@ export function isFlowDetail(value: unknown, flowId: string, instanceId: string)
     } else if (flow.state !== 'closed' || (flow.closedAt !== undefined && !isTime(flow.closedAt))
       || (flow.endReason !== undefined && !isLabel(flow.endReason))) return false;
   }
-  return decision === null || (isRecord(decision) && hasVersions(decision) && decision.flowId === flowId
+  const valid = decision === null || (isRecord(decision) && hasVersions(decision) && decision.flowId === flowId
     && isCount(decision.recordedAtMs) && decision.recordedAtMs <= 8640000000000000
     && isLabel(decision.outcome) && typeof decision.pathRecorded === 'boolean'
     && (decision.configVersionAtCompletion === undefined || isCount(decision.configVersionAtCompletion))
+    && (decision.networkVersionAtStart === undefined || (isCount(decision.networkVersionAtStart)
+      && decision.networkVersionAtStart !== decision.networkVersion))
+    && (decision.policyVersionAtStart === undefined || (isCount(decision.policyVersionAtStart)
+      && decision.policyVersionAtStart !== decision.policyVersion))
     && (decision.failureKind === undefined || isLabel(decision.failureKind))
+    && (decision.smart === undefined || (isSmartChoice(decision.smart)
+      && (flow === null || (isRecord(flow) && flow.protocol === decision.smart.network))))
     && (decision.outboundKind === 'direct' || decision.outboundKind === 'reject'
       || decision.outboundKind === 'named' || decision.outboundKind === 'unknown'));
+  return valid && (value.attribution === undefined || matchesAttribution(value as unknown as FlowDetail));
 }
 
 // The exit trigger can coincide with a failure without establishing its cause.
@@ -123,7 +136,7 @@ const dialing = new Map([
 function summary(title: string, facts: string[], gaps: string[], hint: string, severity: Diagnosis['severity']): Diagnosis {
   const prompt = [
     'Explain this Chimera flow using only the evidence below. Suggest one read-only check.',
-    ...facts, ...gaps,
+    title + '.', ...facts, ...gaps,
   ].join(' ');
   return { title, facts, gaps, hint, severity, prompt };
 }
@@ -164,10 +177,35 @@ export function diagnose(detail: FlowDetail): Diagnosis {
     gaps.push('No flow lifecycle is available.');
   }
 
+  if (flow?.state === 'closed' && matchesAttribution(detail)) {
+    switch (detail.attribution?.cause) {
+      case 'transferError':
+        title = 'I/O failure after setup';
+        hint = 'Check the last transfer direction and closure times on both sides.';
+        gaps.push('The I/O error does not identify the failing endpoint.');
+        break;
+      case 'idleTimeout':
+        title = 'Idle timer expired';
+        hint = 'Compare the application’s idle interval with the connection timeout.';
+        break;
+      case 'controllerClosed':
+        title = 'Closed by the controller';
+        hint = 'Check which controller action requested closure.';
+        severity = 'neutral';
+        break;
+      case 'outboundChanged':
+        title = 'Outbound changed';
+        hint = 'Check the selection in effect when the flow closed.';
+        break;
+      case 'networkChanged':
+        title = 'Network changed during the flow';
+        break;
+    }
+  }
   if (!decision) {
     gaps.push('The route and connection attempt are unknown.');
     severity = 'warning';
-    hint = 'Check whether this flow still has a recorded path decision.';
+    if (!flow || !detail.attribution) hint = 'Check whether this flow still has a recorded path decision.';
   } else {
     const { outcome, outboundKind, configVersionAtCompletion } = decision;
     const failed = outcome === 'pathPlanningFailed' || outcome === 'dialFailed';
@@ -176,14 +214,20 @@ export function diagnose(detail: FlowDetail): Diagnosis {
       return summary('Conflicting records', [], ['A failed attempt and a tracked flow share this ID.'],
         'Check the original records in this controller.', 'warning');
     }
+    if (isSmartChoice(decision.smart)) facts.push('At selection · ' + choiceText(decision.smart));
     if (failed) {
       severity = 'error';
       title = outcome === 'dialFailed' ? 'Dial failed' : 'Path planning failed';
-      facts.push(`${title}.`);
+      const attribution = matchesAttribution(detail) ? detail.attribution : undefined;
+      const advice = attemptAdvice(attribution?.cause);
       const reason = (outcome === 'pathPlanningFailed' ? planning : dialing).get(decision.failureKind ?? '');
       if (reason) facts.push(reason);
-      else gaps.push('The specific cause is unverified.');
-      if (outcome === 'pathPlanningFailed') {
+      if ((!reason && !advice) || attribution?.certainty === 'limited') gaps.push('The specific cause is unverified.');
+      // Prefer the typed stage over generic I/O categories shared by multiple hops.
+      if (advice && attribution?.cause !== 'dial' && attribution?.cause !== 'pathPlanning') {
+        title = advice.title;
+        hint = advice.hint;
+      } else if (outcome === 'pathPlanningFailed') {
         hint = decision.failureKind === 'fakeIpMappingMissing'
           ? 'Check whether the application still uses a cached Fake-IP address.'
           : 'Check the routing configuration used for this attempt.';
@@ -195,6 +239,16 @@ export function diagnose(detail: FlowDetail): Diagnosis {
         hint = 'Compare another recent attempt on the same outbound for timeouts.';
       } else {
         hint = 'Check recent errors for the selected outbound.';
+      }
+      const related = attribution?.related;
+      if (related && related.attempts > 1) {
+        facts.push(related.sameCause + ' of ' + related.attempts
+          + ' comparable attempts had the same failure within two minutes of this event.');
+        gaps.push('The same destination, transport and logical outbound can still involve different members.');
+        if (related.laterOpened) {
+          facts.push('A later comparable attempt opened an outbound.');
+          hint = 'Compare the later flow and check for an application response before changing routes.';
+        }
       }
     } else if (discarded) {
       severity = 'warning';
@@ -220,11 +274,15 @@ export function diagnose(detail: FlowDetail): Diagnosis {
     const config = decision.configVersion !== detail.configVersion;
     const policy = decision.policyVersion !== detail.policyVersion;
     const network = decision.networkVersion !== detail.networkVersion;
+    const policyChanged = decision.policyVersionAtStart !== undefined;
+    const networkChanged = decision.networkVersionAtStart !== undefined;
     if (changed) facts.push('The configuration changed during the attempt.');
+    if (policyChanged) facts.push('The routing policy changed during the attempt.');
+    if (networkChanged) facts.push('The network changed during the attempt.');
     if (config) facts.push('The recorded configuration version differs from the current one.');
     if (policy) facts.push('The recorded policy version differs from the current one.');
     if (network) facts.push('The recorded network version differs from the current one.');
-    if (changed || config || policy || network || discarded) {
+    if (changed || policyChanged || networkChanged || config || policy || network || discarded) {
       severity = 'warning';
       gaps.push('This attempt cannot establish the current path.');
       hint = 'Check a more recent flow on the current network.';

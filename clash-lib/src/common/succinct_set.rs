@@ -1,6 +1,5 @@
-//! idea: https://github.com/openacid/succinct
-//! impl: https://github.com/MetaCubeX/mihomo/blob/Meta/component/trie/domain_set.go
-//! I have no idea what's going on here, just copy the code from above link.
+//! Based on <https://github.com/openacid/succinct>.
+//! Adapted from <https://github.com/MetaCubeX/mihomo/blob/Meta/component/trie/domain_set.go>.
 
 use super::trie::StringTrie;
 

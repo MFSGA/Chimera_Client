@@ -37,7 +37,8 @@ use crate::{
     common::errors::new_io_error,
     proxy::{
         AnyOutboundDatagram, AnyOutboundHandler, AnyStream, datagram::UdpPacket,
-        direct::datagram::OutboundDatagramImpl, utils::new_protected_udp_socket,
+        direct::datagram::OutboundDatagramImpl, socks::ReplyFailure,
+        utils::new_protected_udp_socket,
     },
     session::{Network, Session, SocksAddr, Type},
 };
@@ -1018,7 +1019,8 @@ impl ProxyConnector {
         let stream = self
             .proxy
             .connect_stream_with_connector(&sess, resolver, self.connector.as_ref())
-            .await?;
+            .await
+            .map_err(ReplyFailure::for_proxy_hop)?;
         let paths = stream.network_path_ids();
         let chained =
             ChainedStreamWrapper::new_with_network_path_ids(stream, paths.clone());
@@ -1051,7 +1053,8 @@ impl ProxyConnector {
                 resolver,
                 self.connector.as_ref(),
             )
-            .await?;
+            .await
+            .map_err(ReplyFailure::for_proxy_hop)?;
         let path_ids = datagram.network_path_ids();
         let chained = ChainedDatagramWrapper::new_with_network_path_ids(
             datagram,

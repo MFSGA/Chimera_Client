@@ -46,6 +46,8 @@ struct SmartCandidate {
     adjusted_delay_ms: Option<u64>,
     probe_penalty: u32,
     penalty: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    penalty_source: Option<policy::PenaltySource>,
     recent: Option<Recent>,
 }
 
@@ -85,6 +87,8 @@ struct Scores {
     score_position: usize,
     probe_penalty: u32,
     probe_leader_penalty: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    probe_leader_penalty_source: Option<policy::PenaltySource>,
     probe_delay_ms: Option<u64>,
     probe_leader_delay_ms: Option<u64>,
     score_delay_ms: Option<u64>,
@@ -111,7 +115,7 @@ impl SmartChoice {
         } else if rank.only_healthy {
             Basis::OnlyHealthy
         } else if probe != chosen {
-            if candidates[probe].penalty > original.penalty {
+            if candidates[probe].penalty_source.is_some() {
                 Basis::LearnedPenalty
             } else {
                 Basis::LearnedDelay
@@ -135,6 +139,7 @@ impl SmartChoice {
                 score_position: rank.best + 1,
                 probe_penalty: original.penalty,
                 probe_leader_penalty: candidates[probe].penalty,
+                probe_leader_penalty_source: candidates[probe].penalty_source,
                 probe_delay_ms: original
                     .adjusted_delay
                     .map(|d| d.as_millis() as u64),
@@ -283,6 +288,7 @@ impl Handler {
                         .map(|d| d.as_millis() as u64),
                     probe_penalty: probe.penalty,
                     penalty: candidate.penalty,
+                    penalty_source: candidate.penalty_source,
                     recent: recent[i],
                 }
             })
