@@ -8,7 +8,7 @@ export interface ProbeOptions extends Context {
   proxies: string[];
   truncated: boolean;
 }
-interface ProbeRequest extends Context {
+export interface ProbeRequest extends Context {
   requestId: string;
   target: string;
   proxies: string[];

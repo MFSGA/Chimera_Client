@@ -72,9 +72,13 @@ export function labels(snapshot: Overview) {
 }
 
 // A later observation cannot explain an earlier flow by itself.
+export function sameRuntime(snapshot: Overview, value: Versions & { instanceId: string }) {
+  return snapshot.instanceId === value.instanceId && snapshot.configVersion === value.configVersion
+    && snapshot.policyVersion === value.policyVersion && snapshot.networkVersion === value.networkVersion;
+}
+
 export function contextNote(snapshot: Overview, detail: FlowDetail) {
-  if (snapshot.instanceId !== detail.instanceId || snapshot.configVersion !== detail.configVersion
-    || snapshot.policyVersion !== detail.policyVersion || snapshot.networkVersion !== detail.networkVersion) {
+  if (!sameRuntime(snapshot, detail)) {
     return 'The runtime changed between reads. Refresh before comparing these records.';
   }
   const current = labels(snapshot);

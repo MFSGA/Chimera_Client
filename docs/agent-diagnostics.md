@@ -352,3 +352,40 @@ cargo test --offline --locked -p clash-lib --test api_probe_tests --test api_smo
 cargo test --offline --locked -p clash-lib --no-default-features --test api_probe_tests --lib -- app::api::handlers::probes:: app::dns::runtime::udp_tests:: active_checks_need_authorization missing_tls_provider_rejects --test-threads=1
 cargo test --offline --locked -p clash-lib --no-default-features --features port,ring --test api_probe_tests --lib -- app::api::handlers::probes:: app::dns::runtime::udp_tests:: active_checks_need_authorization with_tls:: --test-threads=1
 ```
+
+### v0.33.0 · 故障归因
+
+基线为 `codex/ai-evolution` 的 `50f95db9`，开工时 `master` 和 `origin/master` 均为 `91bd4909`，两处工作树干净。沿用本节的 clash-rs `04a85af4`、meow-rs `a69472d7`、Mihomo `95492550`。参考 clash-rs 的 `app/dispatcher/proxy_quality.rs` 区分阶段和样本，参考 meow-rs 的 `meow-common/src/chain_health.rs` 按目标隔离，及 `meow-proxy/src/health.rs` 在没有成功对照时保留不确定性。仅在 Client 的内嵌 Dashboard 实现，无新接口、依赖、模型请求或转发路径改动。
+
+打开 **Diagnostics** 即可看到快照判断。只分析控制器采样前两分钟内的事件，按连接 ID 去重，分开列出选路、拨号与传输错误。正常关闭和决策作废不计为节点故障。换网单独说明。事件没有目标和节点身份，不能据此计算故障率或给具体节点打分。点击事件仍可查看单条证据。
+
+手动运行 **Run comparison** 后显示目标判断。比较各路径的成功与失败，区分受限地址、无可用答案、跳过直连和实际拨号失败。被动 DNS 汇总的是主组与回退组，主动查询可能使用不同的解析器、缓存或 hosts。两者有分歧时同时保留两条线索。网络恢复、等网或降级时优先标为不确定，保留 DNS 分歧提示。评级仅描述证据强弱，无概率估计，TLS 成功不能证明应用恢复。
+
+每个快照最多在页面内存保留八轮经过校验的对照。以新一轮控制器时间为准，只参考此前两分钟的记录。其他目标仅用于解释同一条路径是否也在另一主机失败。结果绑定请求 ID、发送时的名称顺序、实例和三个版本。遇到时间倒退、版本冲突、关闭对照、切换控制器、离页或五分钟到期，会丢弃相关证据。选中连接后若发现运行时版本已变，会关闭路径对照并提示刷新。主动结果不进入被动 AI 摘要。
+
+基线 41 项 Node 测试通过。新增用例发现网络恢复与 DNS 分歧同时出现时，分歧标签覆盖了网络不确定性，调整优先级后 49 项通过。以下命令在已安装锁定依赖的 Dashboard 执行。
+
+```sh
+cd clash-dashboard
+node --experimental-strip-types --test tests/*.test.mjs
+pnpm run lint
+pnpm run build
+```
+
+### v0.33.0 · 智能备用节点推荐
+
+在 **Diagnostics → Prepare comparison** 中选择内置目标和最多三个符合条件的静态节点，手动点击 **Run comparison**。面板使用同一份对照结果，就地显示 **Backup recommendation**，不额外读取 `/proxies`、测速历史或订阅数据。列表只说明当前目标的 TLS 可达性，无法确定所选节点是否属于同一策略组，也不代表吞吐、业务恢复或长期可用率。
+
+- 只有本轮通过 TLS 的候选才参与排序。可在 **Reference proxy** 指定一个参考节点，排除它自身。界面不猜测当前实际在用的节点。只测 DIRECT、没有合格替代节点、网络处于恢复、等网或降级状态时，不给出备用名单。
+- 沿用同一快照最多八轮、距最新一轮不超过两分钟的样本，按目标和确切节点名匹配，保持本轮请求顺序与返回值一一对应。优先多次全部通过，然后是仅一次通过，最后是近期有失败但本轮通过。组内先看失败更少、通过更多，再看成功检查的耗时中位数。完全并列按用户选择顺序。只有混合记录时提示复测。
+- 如果可以缩小范围，面板允许只保留前两名、唯一通过的候选，或参考节点和首选备份。此操作仅调整待测清单，再次点击 **Run comparison** 才会发包。复测保留参考，手动更换目标或勾选节点会清除参考。不会改动当前代理、路由、健康评分和 AI 预览。
+
+在第一批 `e03a13d7` 上继续。沿用上一节的上游、命令和功能边界。最终 55 项 Node 测试通过，另通过 lint、TypeScript、前端构建与仓库根目录的 `cargo build --offline --locked -p clash-rs`。诊断页按需加载，Vite 报告压缩后由 9.69 kB 增至 13.01 kB。连续三轮隔离回环联调中，打开页面和选择节点没有探测流量。确认后只收到一次本机 DNS 请求和一次代理连接。模拟受限地址与 TLS 失败时正确跳过直连、不给出备份，修改参考没有新请求，选择器和延迟历史未变。多个成功节点的排序由合成样本覆盖。未实测公网节点、特权 TUN、跨平台或全量工作区测试。
+
+后续可优先在受控环境验证多个真实可达的代理，评估同组身份能否可靠取得，再设计用户确认的恢复操作。回退时先撤销推荐，再撤销归因，保留上一阶段的主动检查。
+
+### v0.33.0 · 交替检查不同路径
+
+独立复核后，在 `cbc16689` 上用两个测试复现了归因遗漏。A 成功、中间只测 B、A 再次失败时，页面会漏掉 A 曾经成功的线索。中间一轮跳过 DIRECT 也有同样的问题。现在每条失败路径分别查找同目标与其他目标最近一次可比记录，跳过未选或未测的路径，遇到更近的失败就停止。沿用八轮和两分钟上限，备用排序不变。
+
+复跑上两节的 Node 测试、lint、前端构建和离线 CLI 构建，57 项测试通过，诊断页压缩后为 13.03 kB。三轮回环联调结果与上节一致。回退整批时先撤销这项修复。

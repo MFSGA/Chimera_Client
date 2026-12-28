@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useLocation } from 'react-router-dom';
 import { AlertCircle, ArrowRight, ChevronRight, Clock3, RefreshCw, Route, ShieldCheck, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
@@ -8,8 +8,9 @@ import { formatBytes } from '@/features/flows/flowModel';
 import { useApiSettingsRevision } from '@/hooks/useApiSettingsRevision';
 import { captureApiSettings } from '@/lib/api/client';
 import { useInitialFlow } from '@/lib/diagnosticLink';
+import { attributeSnapshot, snapshotLifetime } from './attribution';
 import { diagnose, type FlowDetail } from './diagnose';
-import { contextNote, labels, timeline, type Overview } from './overview';
+import { contextNote, labels, sameRuntime, timeline, type Overview } from './overview';
 import { ProbeComparison } from './ProbeComparison';
 import { failure, readDetail, readOverview } from './read';
 
@@ -69,6 +70,8 @@ function Capture({ ticket }: { ticket?: unknown }) {
   const [settings] = useState(captureApiSettings);
   const initial = useInitialFlow(ticket, settings);
   const [snapshot, setSnapshot] = useState<Overview>();
+  const assessment = useMemo(() => snapshot && attributeSnapshot(snapshot), [snapshot]);
+  const [outdated, setOutdated] = useState(false);
   const [problem, setProblem] = useState<string>();
   const [selection, setSelection] = useState<Selection>();
   const pending = useRef<AbortController | null>(null);
@@ -86,7 +89,9 @@ function Capture({ ticket }: { ticket?: unknown }) {
     pending.current = controller;
     setSelection({ id });
     readDetail(settings, controller.signal, id, current.instanceId).then(detail => {
-      if (!controller.signal.aborted) setSelection({ id, detail });
+      if (controller.signal.aborted) return;
+      if (!sameRuntime(current, detail)) setOutdated(true);
+      setSelection({ id, detail });
     }, error => {
       if (controller.signal.aborted) return;
       const issue = failure(error, true);
@@ -97,7 +102,7 @@ function Capture({ ticket }: { ticket?: unknown }) {
 
   useEffect(() => {
     const controller = new AbortController();
-    const timer = window.setTimeout(() => discard('Snapshot expired. Refresh to collect current evidence.'), 300_000);
+    const timer = window.setTimeout(() => discard('Snapshot expired. Refresh to collect current evidence.'), snapshotLifetime);
     readOverview(settings, controller.signal).then(current => {
       if (controller.signal.aborted) return;
       setSnapshot(current);
@@ -113,7 +118,7 @@ function Capture({ ticket }: { ticket?: unknown }) {
   }, [settings, select, initial, discard]);
 
   if (problem) return <p role="alert" className="liquid-glass-card flex items-center gap-2 rounded-xl p-5"><AlertCircle size={16} /> {problem}</p>;
-  if (!snapshot) return <p role="status">Reading the controller…</p>;
+  if (!snapshot || !assessment) return <p role="status">Reading the controller…</p>;
   const status = labels(snapshot);
   const events = timeline(snapshot);
   return (
@@ -129,7 +134,19 @@ function Capture({ ticket }: { ticket?: unknown }) {
           </div>
         ))}
       </div>
-      <ProbeComparison settings={settings} snapshot={snapshot} discard={discard} />
+      {outdated ? <p role="alert" className="liquid-glass-card rounded-xl p-4">
+        The runtime changed. Refresh for a new assessment and path comparison.
+      </p> : <>
+        <section aria-label="Fault attribution" className="liquid-glass-card space-y-1.5 rounded-xl p-4">
+          <div className="flex flex-wrap items-center gap-2">
+            <h2 className="font-semibold text-(--color-text-primary)">{assessment.title}</h2>
+            <Badge variant="blue">{assessment.level} · Snapshot</Badge>
+          </div>
+          <p className="leading-relaxed">{[...assessment.evidence, assessment.next].join(' ')}</p>
+          <p className="text-xs">{assessment.limit}</p>
+        </section>
+        <ProbeComparison settings={settings} snapshot={snapshot} discard={discard} />
+      </>}
       <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]">
         <section className="liquid-glass-card min-w-0 overflow-hidden rounded-xl">
           <div className="border-b border-(--color-separator) p-4">
