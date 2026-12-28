@@ -1,6 +1,6 @@
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     io::ErrorKind,
     sync::{
         Arc, OnceLock,
@@ -23,6 +23,9 @@ struct Schedule {
     pending: AtomicBool,
     needs_verification: AtomicBool,
     recovered: OnceLock<watch::Sender<()>>,
+    // Like meow-rs group::DialFailureTracker, coalesce demand into a
+    // single wake. Each partial sweep owns its own permit.
+    partial: OnceLock<arc_swap::ArcSwapOption<Notify>>,
     wake: Notify,
     checking: Mutex<()>,
 }
@@ -133,6 +136,7 @@ impl HealthCheck {
                 pending: AtomicBool::new(false),
                 needs_verification: AtomicBool::new(false),
                 recovered: OnceLock::new(),
+                partial: OnceLock::new(),
                 wake: Notify::new(),
                 checking: Mutex::new(()),
             }),
@@ -209,6 +213,14 @@ impl HealthCheck {
         }
     }
 
+    pub(crate) fn request_smart_recovery(&self) {
+        if let Some(slot) = self.inner.partial.get()
+            && let Some(wake) = slot.load().as_ref()
+        {
+            wake.notify_one();
+        }
+    }
+
     // Publication may race with the worker checking the DNS owner. Notify
     // even then. A wake alone cannot create demand for an idle lazy provider.
     pub(super) fn resume(&self) {
@@ -238,6 +250,7 @@ impl HealthCheck {
 #[derive(Debug, PartialEq, Eq)]
 enum Outcome {
     Reachable,
+    Partial(VecDeque<usize>),
     AllFailed,
     Inconclusive,
 }
@@ -294,6 +307,10 @@ impl Schedule {
         // Serialize explicit and background checks. Member publication and
         // traffic never wait on a network operation.
         let _guard = self.checking.lock().await;
+        // A newer full sweep (including a manual check) owns recovery.
+        if let Some(slot) = self.partial.get() {
+            slot.store(None);
+        }
         let current = members.borrow_and_update().clone();
         if current.is_empty() {
             return Round::NoMembers;
@@ -317,17 +334,79 @@ impl Schedule {
             // A dial can return e.g. PermissionDenied and be excluded by
             // Smart. Keep accepting demand at the normal interval even
             // though only AllFailed qualifies for an accelerated retry.
-            let was_pending = self
-                .needs_verification
-                .swap(*outcome != Outcome::Reachable, Ordering::AcqRel);
+            let reachable =
+                matches!(outcome, Outcome::Reachable | Outcome::Partial(_));
+            let was_pending =
+                self.needs_verification.swap(!reachable, Ordering::AcqRel);
             if was_pending
-                && *outcome == Outcome::Reachable
+                && reachable
                 && let Some(signal) = self.recovered.get()
             {
                 signal.send_replace(());
             }
         }
         result
+    }
+
+    // This is a branch of the existing worker, never a second probe task.
+    // A partial outage does not move the next regular sweep or mark a parent
+    // recovered. Only this provider's affected members can be reconsidered.
+    async fn recheck_partial(
+        &self,
+        config: &ProbeConfig,
+        current: &Members,
+        interval: Duration,
+        missed: &mut VecDeque<usize>,
+    ) {
+        let slot = self.partial.get_or_init(Default::default);
+        let mut delay = next_delay(interval, None);
+        let target = Some(config.url.clone());
+        while !missed.is_empty() && delay < interval {
+            // A new permit per round coalesces a burst even if demand
+            // arrives on both sides of the wake. No timer for idle pools.
+            let wake = Arc::new(Notify::new());
+            slot.store(Some(wake.clone()));
+            let started = tokio::time::Instant::now();
+            wake.notified().await;
+            let remaining = delay.saturating_sub(started.elapsed());
+            if !remaining.is_zero() {
+                tokio::time::sleep(remaining).await;
+            }
+            let _guard = self.checking.lock().await;
+            if slot.load().is_none() || !Arc::ptr_eq(current, &self.members.borrow())
+            {
+                break;
+            }
+            // A small serial sample bounds load even for streaming probes.
+            for _ in 0..missed.len().min(4) {
+                let Some(index) = missed.pop_front() else {
+                    break;
+                };
+                let Some(proxy) = current.get(index) else {
+                    break;
+                };
+                if !config.proxy_manager.permits_background_egress() {
+                    missed.clear();
+                    break;
+                }
+                if !config
+                    .proxy_manager
+                    .needs_recheck(proxy.name(), &target)
+                    .await
+                {
+                    continue;
+                }
+                if let Err(kind) = config.check_member(proxy.clone()).await
+                    && retryable(kind)
+                {
+                    missed.push_back(index);
+                }
+            }
+            delay = next_delay(interval, Some(delay));
+        }
+        slot.store(None);
+        // Leave the original timer and pending lazy demand intact.
+        std::future::pending().await
     }
 
     async fn run(
@@ -371,6 +450,10 @@ impl Schedule {
                 Round::Finished(outcome) => {
                     retry = (outcome == Outcome::AllFailed)
                         .then(|| next_delay(interval, retry));
+                    let mut partial = match outcome {
+                        Outcome::Partial(indices) => indices,
+                        _ => VecDeque::new(),
+                    };
                     let mut children = if retry.is_some() && !verification {
                         children
                     } else {
@@ -378,6 +461,7 @@ impl Schedule {
                         Children::new()
                     };
                     loop {
+                        let snapshot = members.borrow().clone();
                         tokio::select! {
                             biased;
                             _ = members.changed() => {
@@ -398,6 +482,14 @@ impl Schedule {
                                 tokio::time::sleep(retry.unwrap_or(interval)).await;
                                 if lazy { self.wait_for_use().await; }
                             } => {}
+                            // The original deadline and revision still own
+                            // this work. Dropping it cancels an unfinished dial.
+                            _ = self.recheck_partial(
+                                &config, &snapshot, interval, &mut partial
+                            ), if !partial.is_empty() => {}
+                        }
+                        if let Some(slot) = self.partial.get() {
+                            slot.store(None);
                         }
                         break;
                     }
@@ -430,6 +522,15 @@ impl Schedule {
 // current round, so replacing the member list drops unfinished probes too.
 const MAX_IN_FLIGHT: usize = 32;
 
+fn retryable(kind: ErrorKind) -> bool {
+    !matches!(
+        kind,
+        ErrorKind::InvalidInput
+            | ErrorKind::Unsupported
+            | ErrorKind::PermissionDenied
+    )
+}
+
 impl ProbeConfig {
     async fn run_check(&self, proxies: &[AnyOutboundHandler]) -> Round {
         let limit = match self.probe {
@@ -437,31 +538,32 @@ impl ProbeConfig {
             HealthCheckProbe::Sse | HealthCheckProbe::Websocket => 1,
         };
         let mut checks = FuturesUnordered::new();
-        let mut members = proxies.iter();
+        let mut members = proxies.iter().enumerate();
+        let mut missed = VecDeque::new();
         let mut successes = 0;
         let mut failures = 0;
         let mut last_error = None;
         loop {
             while checks.len() < limit
-                && let Some(proxy) = members.next()
+                && let Some((index, proxy)) = members.next()
             {
                 if !self.proxy_manager.permits_background_egress() {
                     return Round::Blocked;
                 }
-                checks.push(self.check_member(proxy.clone()));
+                checks.push(async move {
+                    (index, self.check_member(proxy.clone()).await)
+                });
             }
             match checks.next().await {
-                Some(Ok(())) => successes += 1,
-                Some(Err(kind)) => {
+                Some((_, Ok(()))) => successes += 1,
+                Some((index, Err(kind))) => {
                     // Configuration, feature and publication failures do not
                     // establish that a remote endpoint was unreachable.
-                    if !matches!(
-                        kind,
-                        ErrorKind::InvalidInput
-                            | ErrorKind::Unsupported
-                            | ErrorKind::PermissionDenied
-                    ) {
+                    if retryable(kind) {
                         failures += 1;
+                        if missed.len() < MAX_IN_FLIGHT {
+                            missed.push_back(index);
+                        }
                     }
                     last_error = Some(kind);
                 }
@@ -479,7 +581,9 @@ impl ProbeConfig {
                 "provider health check incomplete"
             );
         }
-        Round::Finished(if successes > 0 {
+        Round::Finished(if successes > 0 && !missed.is_empty() {
+            Outcome::Partial(missed)
+        } else if successes > 0 {
             Outcome::Reachable
         } else if failures == total && total > 0 {
             Outcome::AllFailed
@@ -555,10 +659,12 @@ mod tests {
 
     #[derive(Debug, Default)]
     struct CountProbe {
+        name: Option<&'static str>,
         calls: AtomicUsize,
         healthy: AtomicBool,
         failure: Option<ErrorKind>,
         hold: bool,
+        stall_after_first: bool,
         active: tokio::sync::Mutex<()>,
     }
 
@@ -573,7 +679,7 @@ mod tests {
     #[async_trait]
     impl OutboundHandler for CountProbe {
         fn name(&self) -> &str {
-            "counted"
+            self.name.unwrap_or("counted")
         }
 
         fn proto(&self) -> OutboundType {
@@ -587,7 +693,7 @@ mod tests {
         ) -> io::Result<BoxedChainedStream> {
             let _guard = self.active.lock().await;
             self.calls.fetch_add(1, Ordering::Relaxed);
-            if self.hold {
+            if self.hold || (self.stall_after_first && self.calls() > 1) {
                 std::future::pending::<()>().await;
             }
             if self.healthy.load(Ordering::Relaxed) {
@@ -950,6 +1056,228 @@ mod tests {
         health.touch().await;
         settle().await;
         assert_eq!(proxy.calls(), 3);
+    }
+
+    async fn mixed_smart(
+        interval: u64,
+    ) -> (
+        crate::proxy::group::smart::Handler,
+        Arc<CountProbe>,
+        Arc<CountProbe>,
+        ProxyManager,
+    ) {
+        use crate::proxy::group::smart;
+
+        let bad = Arc::new(CountProbe::default());
+        let good = Arc::new(CountProbe {
+            name: Some("other"),
+            healthy: AtomicBool::new(true),
+            ..Default::default()
+        });
+        let (health, _) = fixture(false, interval, bad.clone());
+        let manager = health.config.proxy_manager.clone();
+        let members: Vec<AnyOutboundHandler> = vec![bad.clone(), good.clone()];
+        health.update(members.clone()).await;
+        let provider: ThreadSafeProxyProvider = Arc::new(tokio::sync::RwLock::new(
+            PlainProvider::new("pool".into(), members, health).unwrap(),
+        ));
+        let smart = smart::Handler::new(
+            Default::default(),
+            0,
+            vec![provider],
+            manager.clone(),
+        );
+        settle().await;
+        (smart, bad, good, manager)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn smart_demand_recovers_only_failed_members_without_delaying_full_checks()
+    {
+        use crate::proxy::group::GroupProxyAPIResponse;
+        let (smart, bad, good, manager) = mixed_smart(90).await;
+        let counts = || (bad.calls(), good.calls());
+        assert_eq!(counts(), (1, 1));
+        assert!(!manager.alive("counted").await);
+        let session = Session::default();
+        let dial =
+            async || smart.select_proxy_for_connection(&session).await.unwrap();
+        for _ in 0..100 {
+            assert_eq!(dial().await.name(), "other");
+        }
+        advance(Duration::from_secs(9)).await;
+        settle().await;
+        assert_eq!(counts(), (1, 1));
+        advance(Duration::from_secs(1)).await;
+        settle().await;
+        assert_eq!(counts(), (2, 1));
+        bad.healthy.store(true, Ordering::Relaxed);
+        dial().await;
+        advance(Duration::from_secs(19)).await;
+        settle().await;
+        assert_eq!(counts(), (2, 1));
+        advance(Duration::from_secs(1)).await;
+        settle().await;
+        assert_eq!(counts(), (3, 1));
+        assert!(manager.alive("counted").await);
+        dial().await;
+        advance(Duration::from_secs(59)).await;
+        settle().await;
+        assert_eq!(counts(), (3, 1));
+        advance(Duration::from_secs(1)).await;
+        settle().await;
+        assert_eq!(counts(), (4, 2));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn previews_nested_probes_and_ordinary_use_do_not_arm_partial_recovery() {
+        use crate::proxy::group::GroupProxyAPIResponse;
+        let (smart, bad, good, manager) = mixed_smart(90).await;
+        let session = Session::default();
+        for _ in 0..3 {
+            smart.decision(session.network, Some(&session)).await;
+            smart.get_active_proxy().await;
+            super::super::PROBING
+                .scope((), smart.select_proxy_for_connection(&session))
+                .await
+                .unwrap();
+        }
+        advance(Duration::from_secs(12)).await;
+        settle().await;
+        assert_eq!((bad.calls(), good.calls()), (1, 1));
+        bad.healthy.store(true, Ordering::Relaxed);
+        smart.select_proxy_for_connection(&session).await.unwrap();
+        settle().await;
+        assert_eq!((bad.calls(), good.calls()), (2, 1));
+        assert!(manager.alive("counted").await);
+        let (disabled, bad, good, _) = mixed_smart(0).await;
+        disabled
+            .select_proxy_for_connection(&session)
+            .await
+            .unwrap();
+        advance(Duration::from_secs(400)).await;
+        settle().await;
+        assert_eq!((bad.calls(), good.calls()), (0, 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn smart_recheck_honors_overrides_newer_results_and_manual_checks() {
+        use crate::proxy::group::GroupProxyAPIResponse;
+        for explicit in [true, false] {
+            let (smart, bad, good, manager) = mixed_smart(90).await;
+            smart
+                .select_proxy_for_connection(&Session::default())
+                .await
+                .unwrap();
+            if explicit {
+                manager.report_alive("counted", false).await;
+            } else {
+                manager
+                    .report_delay_for_url(
+                        "counted",
+                        "http://127.0.0.1/health",
+                        true,
+                        Some(Duration::ZERO),
+                    )
+                    .await;
+            }
+            advance(Duration::from_secs(11)).await;
+            settle().await;
+            assert_eq!((bad.calls(), good.calls()), (1, 1));
+            assert_eq!(manager.alive("counted").await, !explicit);
+        }
+        let bad = Arc::new(CountProbe::default());
+        let good = Arc::new(CountProbe {
+            name: Some("other"),
+            healthy: AtomicBool::new(true),
+            ..Default::default()
+        });
+        let (health, _) = fixture(false, 90, bad.clone());
+        health.update(vec![good.clone(), bad.clone()]).await;
+        health.start();
+        settle().await;
+        health.touch().await;
+        advance(Duration::from_secs(11)).await;
+        settle().await;
+        assert_eq!((bad.calls(), good.calls()), (1, 1));
+        health.check().await;
+        health.request_smart_recovery();
+        advance(Duration::from_secs(30)).await;
+        settle().await;
+        assert_eq!((bad.calls(), good.calls()), (2, 2));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn partial_round_has_a_shared_budget_and_excludes_configuration_failures()
+    {
+        let good = Arc::new(CountProbe {
+            healthy: AtomicBool::new(true),
+            ..Default::default()
+        });
+        let denied = Arc::new(CountProbe {
+            name: Some("denied"),
+            failure: Some(ErrorKind::PermissionDenied),
+            ..Default::default()
+        });
+        let failed = ["a", "b", "c", "d", "e", "f"].map(|name| {
+            Arc::new(CountProbe {
+                name: Some(name),
+                ..Default::default()
+            })
+        });
+        let (health, _) = fixture(false, 90, good.clone());
+        let mut members: Vec<AnyOutboundHandler> =
+            vec![good.clone(), denied.clone()];
+        for member in &failed {
+            members.push(member.clone());
+        }
+        health.update(members).await;
+        health.start();
+        settle().await;
+        health.request_smart_recovery();
+        advance(Duration::from_secs(11)).await;
+        settle().await;
+        let calls = || failed.iter().map(|node| node.calls()).sum::<usize>();
+        assert_eq!(calls(), 10);
+        advance(Duration::from_secs(21)).await;
+        settle().await;
+        assert_eq!(calls(), 10);
+        health.request_smart_recovery();
+        settle().await;
+        assert_eq!(calls(), 14);
+        assert!(failed.iter().all(|node| node.calls() >= 2));
+        assert_eq!((good.calls(), denied.calls()), (1, 1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn partial_recovery_is_cancelled_with_the_provider_revision() {
+        let bad = Arc::new(CountProbe {
+            stall_after_first: true,
+            ..Default::default()
+        });
+        let good = Arc::new(CountProbe {
+            name: Some("other"),
+            healthy: AtomicBool::new(true),
+            ..Default::default()
+        });
+        let (health, _) = fixture(true, 90, bad.clone());
+        health.update(vec![good.clone(), bad.clone()]).await;
+        health.start();
+        health.touch().await;
+        settle().await;
+        health.touch().await;
+        health.request_smart_recovery();
+        advance(Duration::from_secs(11)).await;
+        settle().await;
+        assert_eq!((bad.calls(), good.calls()), (2, 1));
+        assert!(bad.active.try_lock().is_err());
+        health.update(vec![good.clone()]).await;
+        settle().await;
+        assert!(bad.active.try_lock().is_ok());
+        assert_eq!((bad.calls(), good.calls()), (2, 2));
+        advance(Duration::from_secs(100)).await;
+        settle().await;
+        assert_eq!((bad.calls(), good.calls()), (2, 2));
     }
 
     #[tokio::test(start_paused = true)]

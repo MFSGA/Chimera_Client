@@ -242,6 +242,19 @@ impl ProxyManager {
             .collect()
     }
 
+    // Recovery may only recheck a failure for the provider's own URL.
+    // A newer successful check or explicit liveness override takes precedence.
+    async fn needs_recheck(&self, name: &str, target: &Option<String>) -> bool {
+        let states = self.proxy_state.read().await;
+        states.get(name).is_some_and(|s| {
+            s.explicit_alive.is_none()
+                && s.delay_history.get(target).is_some_and(|history| {
+                    history.quality.score(tokio::time::Instant::now()).0
+                        == Some(false)
+                })
+        })
+    }
+
     pub async fn report_alive(&self, name: &str, alive: bool) {
         let mut states = self.proxy_state.write().await;
         let state = states.entry(name.to_owned()).or_default();

@@ -942,3 +942,26 @@ L2 独立审查通过 `176fd0ed`，并指出一个只读预览的兼容性问题
 #### 接口契约与 Rust 文档
 
 更新 [Dashboard 接口契约](dashboard-api-contract.md#passive-diagnostics) 中的目标请求、URL 日志边界、实际与预测选择、故障证据和版本兼容说明。原基线与本分支执行 `cargo doc --offline --locked -p clash-lib --no-deps` 均在 `outbound/manager.rs` 的旧伪字段和 `succinct_set.rs` 的两个裸链接处报错。只订正这三处注释并保留来源后，该命令及 `cargo clippy --offline --locked -p clash-lib --no-default-features --features ring --lib --test connection_chain_tests -- -D warnings`、同命令的 `ring,http_port` 组合、格式和差异检查通过。最终复测还包括默认及全功能的 `direct_udp_integration_tests`、真实回环代理和前述前端交互。
+
+## v0.33.0 · Smart 跨重启学习、网络环境和成员恢复
+
+本轮从干净的 `codex/ai-v033-diagnostics` 的 `441cff0d9dcc7d5e91824a194006496e121c2e54` 开始。本机 `master` 和跟踪的 `origin/master` 均为 `91bd4909976539799e4bc7abf29d97b557936c57`。只读基线为 clash-rs `624b4265c27ed169cc3b5d672284b4da6add5a7b`、meow-rs `058db74f1fd28a305e287fd4d073337ea918ac2f`、Mihomo `95492550edb230dbaf3dc4bfe1ca87b51ede4f7a`。未取远端新版本。范围为本地内核、内嵌诊断和测试，风险 L2。不改桌面项目、依赖、工作流、发布版本、手动选择和系统网络设置。
+
+验收分三步。
+
+1. `Smart → ProxyProvider → HealthCheck → ProxyManager` 只在有实际使用时限频验证个别失败的成员。复用 meow-rs 的按需唤醒方式、现有整组退避、探测授权和生命周期。验证突发合并、冷却、恢复、替换、取消、空闲、手动探测和禁用自动检查。预览不触发网络。
+2. `NetworkObserver → RuntimeComponents → Smart → History` 按实际网络隔离反馈。保留 TCP、UDP、站点、组和节点边界。切网后旧票据无效，回到同一环境时仅使用仍有效且匹配的历史，环境不明时冷启动。沿用现有系统快照，不额外探测公网或采集 SSID。
+3. 复用 clash-rs 的配置、统计窗口、惩罚及后台保存思路。接通 `profile.store-smart-stats`，可独立关闭，不在选路或回包时读写磁盘。验证真实进程重启、过期、损坏、替换、重载、退出、隐私边界和性能。比较开启和关闭时的行为，决策接口给出可核验的恢复证据。
+
+不新增 feature。检查核心最小和默认组合、条件编译的出站协议、`extended-health-check` / `ws`、全功能、CLI 和 Dashboard 契约。macOS arm64、Rust 1.100.1，本轮普通测试限制出站到回环及隔离的本地套接字。基线通过以下命令。
+
+- `cargo test --offline --locked -p clash-lib --lib -- proxy::group::smart:: proxy::group::selector:: app::network:: app::runtime_state:: app::profile:: app::outbound::manager:: app::remote_content_manager:: app::dispatcher::dispatcher_impl::tests::smart --test-threads=3` 通过 260 项。
+- `cargo test --offline --locked -p clash-lib --test connection_chain_tests --test api_probe_tests --test api_reload_tests --test direct_udp_integration_tests -- --test-threads=1` 通过 40 项。
+- `cargo build --offline --locked -p clash-rs` 和 `cargo build --offline --locked --release -p clash-rs --no-default-features --features standard,aws-lc-rs` 通过。
+
+### 1 · 部分节点失效时的恢复
+
+- 新用例 `smart_demand_recovers_only_failed_members_without_delaying_full_checks` 在改动前第 10 秒观测到两台各仅一次检查。改动后坏节点两次，正常节点一次。继续使用时第 30 秒再次只查坏节点，恢复后第 90 秒两台一同按原定时间检查。
+- 对照 meow-rs `crates/meow-proxy/src/group/mod.rs` 的 `DialFailureTracker::wake_probe`、`UsageTracker::touch_user_traffic` 和 clash-rs Smart 的健康过滤。沿用 `Notify::notify_one` 合并真实使用信号，复用本地 `HealthCheck` 的检查器、并发互斥、权限检查和整组退避。不按成员名全局宣判某站点故障，不绕开已知失效状态，不为部分恢复另开任务或扫描订阅。
+- 常规检查产出混合结果时，最多保留 32 个可复查的失败位置，每次串行查最多 4 个。按 10、20、40 秒递增冷却，每轮需新需求，下一次常规检查优先。没有真实需求、探测被关闭、仅预览、嵌套探测、配置失败、已有更新的成功或明确健康覆盖时不追加检查。成员变化、手动全量检查和任务退出使旧请求失效。节点通过后重新参与评分，真实目标失败历史仍按自身窗口衰减。
+- `cargo test --offline --locked -p clash-lib --lib -- app::remote_content_manager:: proxy::group::smart:: proxy::group::selector:: app::outbound::manager:: --test-threads=3` 通过 222 项，`cargo test --offline --locked -p clash-lib --no-default-features --lib -- app::remote_content_manager::healthcheck:: proxy::group::smart:: --test-threads=3` 通过 81 项。`cargo fmt --all -- --check`、`git diff --check` 通过。

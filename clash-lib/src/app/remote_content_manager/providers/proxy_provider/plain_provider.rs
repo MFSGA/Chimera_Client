@@ -96,6 +96,10 @@ impl ProxyProvider for PlainProvider {
         self.hc.touch().await;
     }
 
+    fn request_smart_recovery(&self) {
+        self.hc.request_smart_recovery();
+    }
+
     async fn resume_healthcheck(&self) {
         self.hc.resume();
     }

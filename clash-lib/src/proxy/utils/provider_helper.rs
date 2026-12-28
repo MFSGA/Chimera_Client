@@ -10,11 +10,21 @@ pub async fn get_proxies_from_providers(
     providers: &Vec<ThreadSafeProxyProvider>,
     touch: bool,
 ) -> Vec<AnyOutboundHandler> {
+    collect_proxies::<false>(providers, touch).await
+}
+
+pub(crate) async fn collect_proxies<const SMART: bool>(
+    providers: &[ThreadSafeProxyProvider],
+    touch: bool,
+) -> Vec<AnyOutboundHandler> {
     let mut proxies = Vec::new();
     for provider in providers {
         let p = provider.read().await;
         if touch {
             p.touch().await;
+            if SMART && !crate::app::remote_content_manager::probing() {
+                p.request_smart_recovery();
+            }
         }
         // Providers already return owned vectors. Reuse the first buffer and
         // move subsequent members instead of cloning every Arc a second time.

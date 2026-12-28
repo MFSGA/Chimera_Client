@@ -1,5 +1,5 @@
 //! Smart combines active probes with bounded, per-transport dial feedback.
-//! Site history is bounded and local. No persistence or additional probes.
+//! Real demand can expedite a failed member's existing provider check.
 mod decision;
 pub(crate) mod learning;
 mod penalty;
@@ -26,7 +26,7 @@ use crate::{
         AnyOutboundHandler, ConnectorType, DialWithConnector, HandlerCommonOptions,
         OutboundHandler, OutboundType,
         group::GroupProxyAPIResponse,
-        utils::{RemoteConnector, provider_helper::get_proxies_from_providers},
+        utils::{RemoteConnector, provider_helper::collect_proxies},
     },
     session::{Network, Session},
 };
@@ -85,7 +85,7 @@ impl Handler {
     }
 
     async fn get_proxies(&self, touch: bool) -> Vec<AnyOutboundHandler> {
-        get_proxies_from_providers(&self.providers, touch).await
+        collect_proxies::<true>(&self.providers, touch).await
     }
 
     fn lane(&self, network: Network) -> Arc<Lane> {
