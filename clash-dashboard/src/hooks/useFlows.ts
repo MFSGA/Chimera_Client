@@ -1,4 +1,3 @@
-import { useEffect, useState } from 'react';
 import { useWebSocket } from './useWebSocket';
 import { getWsUrl } from '../lib/api/client';
 
@@ -36,21 +35,6 @@ interface UseFlowsReturn {
 
 export function useFlows(includeClosed = true): UseFlowsReturn {
   const url = getWsUrl(`/ws/flows?interval=5&top=50&include_closed=${includeClosed}`);
-  const { lastMessage, readyState } = useWebSocket<FlowRecord[]>(url);
-
-  const [flowState, setFlowState] = useState<{ url: string; flows: FlowRecord[] }>(() => ({
-    url,
-    flows: [],
-  }));
-
-  useEffect(() => {
-    if (!lastMessage) return;
-    setFlowState({ url, flows: lastMessage });
-  }, [lastMessage, url]);
-
-  useEffect(() => {
-    setFlowState({ url, flows: [] });
-  }, [url]);
-
-  return { flows: flowState.url === url ? flowState.flows : [], readyState };
+  const { lastMessage, readyState } = useWebSocket<FlowRecord[]>(url, { clearOnDisconnect: true });
+  return { flows: readyState === 'OPEN' && Array.isArray(lastMessage) ? lastMessage : [], readyState };
 }

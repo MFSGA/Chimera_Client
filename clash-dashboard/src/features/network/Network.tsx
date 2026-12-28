@@ -1,3 +1,4 @@
+import { useApiSettingsRevision } from '@/hooks/useApiSettingsRevision';
 import { queryKeys } from '@/lib/queryKeys';
 import { useQuery } from '@tanstack/react-query';
 import { AlertTriangle, Clock3, RefreshCw, Route, Wifi } from 'lucide-react';
@@ -10,6 +11,7 @@ import { DecisionsTable, Metric, RecoverySummary, RuntimeComponents } from '@/fe
 import { formatTimestamp, phaseLabel, phaseVariant, samePath } from '@/features/network/networkUtils';
 
 export function Network() {
+  const revision = useApiSettingsRevision();
   const status = useQuery({ queryKey: queryKeys.network.status(), queryFn: getNetworkStatus, refetchInterval: 5000, retry: 0 });
   const paths = useQuery({ queryKey: queryKeys.network.paths(), queryFn: getEffectiveNetworkPaths, refetchInterval: 5000, retry: 0 });
   const decisions = useQuery({ queryKey: queryKeys.network.decisions(), queryFn: getNetworkPathDecisions, refetchInterval: 5000, retry: 0 });
@@ -111,7 +113,7 @@ export function Network() {
             ) : decisions.isError ? (
               <div className="p-4"><ErrorNotice message={decisions.error instanceof Error ? decisions.error.message : 'Could not load path decisions.'} /></div>
             ) : (
-              <DecisionsTable records={decisions.data ?? []} />
+              <DecisionsTable key={revision} records={decisions.data ?? []} />
             )}
           </section>
 

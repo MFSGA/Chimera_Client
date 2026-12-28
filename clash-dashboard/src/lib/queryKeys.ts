@@ -7,6 +7,7 @@ export const queryKeys = {
   version: (apiUrl?: string) => [...controller(apiUrl), 'version'] as const,
   capabilities: (apiUrl?: string) => [...controller(apiUrl), 'capabilities'] as const,
   configs: (apiUrl?: string) => [...controller(apiUrl), 'configs'] as const,
+  dnsHealth: () => [...controller(), 'dns-health'] as const,
   memory: (apiUrl?: string) => [...controller(apiUrl), 'memory'] as const,
   proxies: (apiUrl?: string) => [...controller(apiUrl), 'proxies'] as const,
   proxyProviders: (apiUrl?: string) => [...controller(apiUrl), 'proxy-providers'] as const,

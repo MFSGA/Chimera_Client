@@ -25,3 +25,21 @@ export interface DNSQueryResult {
   AD: boolean;
   CD: boolean;
 }
+
+// Only the fields needed to interpret the passive snapshot.
+export interface DnsHealthGroup {
+  name: string;
+  status: string;
+  upstreams: Array<{
+    status: string;
+    lastSuccessAt: number | null;
+    lastFailureAt: number | null;
+  }>;
+}
+
+export interface DnsHealthSnapshot {
+  enabled: boolean;
+  passive: boolean;
+  status: string;
+  groups: DnsHealthGroup[];
+}

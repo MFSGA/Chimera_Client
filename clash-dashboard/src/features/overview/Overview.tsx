@@ -1,9 +1,13 @@
 import { queryKeys } from '@/lib/queryKeys';
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useMemo } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { getMemory } from '@/lib/api/system';
 import { getConfigs, patchConfigs, reloadConfigs } from '@/lib/api/config';
 import { getWsUrl } from '@/lib/api/client';
+import { Badge } from '@/components/ui/badge';
+import { SummaryPreview } from '@/features/connections/SummaryPreview';
+import { useApiSettingsRevision } from '@/hooks/useApiSettingsRevision';
+import { summarizeTun } from './tunSummary';
 import { useTraffic } from '@/hooks/useTraffic';
 import { TrafficChart } from '@/features/overview/components/TrafficChart';
 import { ProxyGroups } from '@/features/proxies/components/ProxyGroups';
@@ -165,11 +169,41 @@ function EditSection({ title, children }: { title: string; children: React.React
   );
 }
 
+function TunCard({ summary }: { summary: ReturnType<typeof summarizeTun> }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <section aria-label="TUN status" className="liquid-glass-card rounded-2xl p-5 text-[13px] text-(--color-text-secondary)">
+      <div className="flex flex-wrap items-center gap-2">
+        <h2 className="text-[15px] font-semibold text-(--color-text-primary)">TUN status</h2>
+        <Badge variant={summary.label === 'Ready' ? 'green' : 'gray'}>{summary.label}</Badge>
+        <button
+          type="button"
+          aria-expanded={open}
+          onClick={() => setOpen(!open)}
+          className="ml-auto inline-flex items-center gap-1 py-1 font-medium text-[#0071e3] hover:underline"
+        >
+          TUN AI summary <ChevronDown size={14} aria-hidden="true" className={open ? 'rotate-180' : ''} />
+        </button>
+      </div>
+      <p className="mt-1">{summary.evidence}</p>
+      {open && (
+        <>
+          <p className="mt-1">{summary.hint}</p>
+          <SummaryPreview prompt={summary.prompt} />
+        </>
+      )}
+    </section>
+  );
+}
+
 export function Overview() {
   const queryClient = useQueryClient();
   const { history, current } = useTraffic();
   const { data: memory } = useQuery({ queryKey: queryKeys.memory(), queryFn: getMemory, refetchInterval: 5000 });
-  const { data: configs, isLoading: configsLoading } = useQuery({ queryKey: queryKeys.configs(), queryFn: getConfigs, refetchInterval: 10000 });
+  const revision = useApiSettingsRevision();
+  const configQuery = useQuery({ queryKey: queryKeys.configs(), queryFn: getConfigs, refetchInterval: 10000 });
+  const { data: configs, isLoading: configsLoading } = configQuery;
+  const tun = useMemo(() => summarizeTun(configs?.tun), [configs?.tun]);
 
   const modeMutation = useMutation({
     mutationFn: (mode: string) => patchConfigs({ mode }),
@@ -280,6 +314,13 @@ export function Overview() {
         </div>
         <TrafficChart timestamps={history.timestamps} up={history.up} down={history.down} />
       </div>
+
+      {/* Never diagnose from cached data after a failed refresh or during a reload. */}
+      {configQuery.isError || configQuery.failureCount > 0 ? (
+        <p role="status" className="text-[13px] text-(--color-text-secondary)">TUN status unavailable. Could not read the current configuration.</p>
+      ) : cfg && !reloadMutation.isPending && (
+        <TunCard key={`${revision}:${tun.evidence}`} summary={tun} />
+      )}
 
       {/* Mode switcher + expandable proxy groups */}
       {cfg && (
