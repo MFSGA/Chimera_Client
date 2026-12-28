@@ -212,6 +212,26 @@ impl GroupProxyAPIResponse for Handler {
         Handler::get_proxies(self, false).await
     }
 
+    async fn udp_candidates(
+        &self,
+        session: Option<&Session>,
+    ) -> Vec<AnyOutboundHandler> {
+        let members = self.get_proxies(false).await;
+        // Never block rotation on a TCP-only turn. Other strategies have
+        // a deterministic session choice that can be read without writing.
+        let selected = match (&self.strategy, session) {
+            (Strategy::RoundRobin(_), _) => return members,
+            (Strategy::StickySession(sticky), Some(session)) => {
+                sticky.peek(&members, session).await
+            }
+            (Strategy::ConsistentHash(hash), Some(session)) => {
+                hash.select(&members, session).ok()
+            }
+            (_, None) => self.strategy.peek(&members).await,
+        };
+        selected.into_iter().collect()
+    }
+
     async fn get_active_proxy(&self) -> Option<AnyOutboundHandler> {
         None
     }

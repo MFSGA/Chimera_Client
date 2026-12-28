@@ -13,6 +13,7 @@ license = { workspace = true }
 thiserror = "2"
 anyhow = "1"
 arc-swap = "1"
+arrayvec = { version = "0.7", default-features = false }
 libc = "0.2"
 
 # Async

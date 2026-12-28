@@ -27,6 +27,11 @@ pub trait GroupProxyAPIResponse: OutboundHandler {
     /// urltest, it returns the fastest proxy, etc.
     async fn get_active_proxy(&self) -> Option<AnyOutboundHandler>;
 
+    /// Expose the Smart instance when capturing a real connection's choice.
+    fn as_smart(&self) -> Option<&smart::Handler> {
+        None
+    }
+
     /// A relay owns ordered hops, unlike a group choosing a single member.
     fn as_relay(&self) -> Option<&relay::Handler> {
         None
@@ -36,6 +41,15 @@ pub trait GroupProxyAPIResponse: OutboundHandler {
     /// Groups that inherit UDP support from their selected member allow traversal.
     fn permits_udp_selection(&self) -> bool {
         true
+    }
+
+    /// Possible UDP members without consuming a turn or waking providers.
+    /// Session-dependent strategies may narrow this to the actual choice.
+    async fn udp_candidates(
+        &self,
+        _session: Option<&Session>,
+    ) -> Vec<AnyOutboundHandler> {
+        self.get_proxies().await
     }
 
     /// Capture the child used by a new connection, before DNS/path planning.

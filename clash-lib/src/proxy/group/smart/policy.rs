@@ -86,7 +86,7 @@ pub struct Candidate<'a> {
     pub name: &'a str,
     pub alive: bool,
     pub adjusted_delay: Option<Duration>,
-    pub penalty: u8,
+    pub penalty: u32,
 }
 
 /// Choose an eligible candidate in provider order, returning its index.
@@ -162,7 +162,7 @@ mod tests {
         name: &'static str,
         alive: bool,
         delay_ms: Option<u64>,
-        failures: u8,
+        failures: u32,
     ) -> Candidate<'static> {
         Candidate {
             name,

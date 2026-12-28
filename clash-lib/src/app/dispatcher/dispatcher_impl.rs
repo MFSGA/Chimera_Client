@@ -32,6 +32,7 @@ use crate::{
     proxy::{
         AnyInboundDatagram, ClientStream, OutboundType,
         datagram::{UdpPacket, is_fatal_socket_error},
+        group::smart::learning::{Feedback as SmartFeedback, UdpSample},
         utils::ToCanonical,
     },
     session::{Session, SocksAddr, find_process_name},
@@ -1063,6 +1064,7 @@ impl Dispatcher {
             }
         });
         let mut executed_path_id = None;
+        let smart_started = pinned.feedback.start();
         let connect_result = if let Some((selection, _)) = &selected_path {
             match pinned
                 .handler
@@ -1093,6 +1095,7 @@ impl Dispatcher {
                 ))
                 .await
         };
+        let smart_elapsed = smart_started.map(|start| start.elapsed());
         if connect_result.is_ok()
             && selected_path.is_some()
             && let Some(proof) = traffic_proof.as_mut()
@@ -1154,6 +1157,11 @@ impl Dispatcher {
                         "discarded connection completed on a stale network path"
                     );
                     return;
+                }
+                if let Some(elapsed) = smart_elapsed
+                    && current_versions.2 == explain_versions_at_start.2
+                {
+                    pinned.feedback.success(elapsed);
                 }
                 debug!(
                     outbound_name,
@@ -1380,6 +1388,9 @@ impl Dispatcher {
                 }
                 let stale_network =
                     current_versions.2 != explain_versions_at_start.2;
+                if !stale_network && smart_elapsed.is_some() {
+                    pinned.feedback.failure(&err);
+                }
                 let reason = if outbound_name == PROXY_DIRECT {
                     "directDialFailed".to_owned()
                 } else if let Some(failure) = proxy_endpoint_error {
@@ -1497,6 +1508,7 @@ impl Dispatcher {
         // for one source must not end the listener for all other clients.
         let shared_tunnel = sess.typ == crate::session::Type::Tunnel;
         let mut t1 = tokio::spawn(async move {
+            let mut smart_in_use = false;
             let mut pending_retry = None;
             let mut stale_retries = 0;
             loop {
@@ -1750,10 +1762,21 @@ impl Dispatcher {
                         )
                         .await;
                     };
+                // The root pointer is only a lookup hint. The Smart lane
+                // and member identities are checked against live candidates.
+                let root = Arc::as_ptr(&selected.handler).addr();
+                let active = if smart_in_use && is_dynamic_group {
+                    outbound_handle_guard
+                        .smart_choices(sess.source, root, packet_generation)
+                        .await
+                } else {
+                    None
+                };
                 let mut pinned =
                     match crate::proxy::group::selector::PinnedOutbound::capture_for_udp_packet(
                         selected.handler,
                         &sess,
+                        active.as_deref(),
                     )
                     .await
                     {
@@ -2189,6 +2212,15 @@ impl Dispatcher {
                                 };
                                 reporter.capture(kind)
                             });
+                        let smart = pinned
+                            .feedback
+                            .udp_choices()
+                            .map(|choices| (root, choices));
+                        let mut smart_sample = UdpSample::begin(
+                            std::mem::take(&mut pinned.feedback),
+                            &outbound_handle_guard.generation,
+                            packet_generation,
+                        );
                         let connect_result = match path_selection.as_ref() {
                             Some(selection) => {
                                 handler
@@ -2251,6 +2283,10 @@ impl Dispatcher {
                                 }
                                 let stale_network = current_versions.2
                                     != explain_versions_at_start.2;
+                                if !stale_network && let Some(sample) = smart_sample
+                                {
+                                    sample.finish(Some(&err));
+                                }
                                 let reason = if outbound_name == PROXY_DIRECT {
                                     "directUdpDialFailed".to_owned()
                                 } else if let Some(failure) = proxy_endpoint_error {
@@ -2318,6 +2354,9 @@ impl Dispatcher {
                             }
                         };
 
+                        if let Some(sample) = smart_sample.as_mut() {
+                            sample.connected();
+                        }
                         pinned.append_datagram_chain(&outbound_datagram).await;
                         let observed_path_id =
                             outbound_datagram.network_path_ids().first().cloned();
@@ -2463,6 +2502,9 @@ impl Dispatcher {
                                         }
 
                                         if let Err(err) = remote_w.send(packet).await {
+                                            if let Some(sample) = smart_sample.take() {
+                                                sample.finish(Some(&err));
+                                            }
                                             if let Some(proof) = &health_proof {
                                                 proof.failed(err.kind());
                                             }
@@ -2482,6 +2524,12 @@ impl Dispatcher {
 
                                     packet = remote_r.next() => {
                                         let Some(mut packet) = packet else { break };
+                                        if smart_sample.is_some() && !packet.data.is_empty()
+                                            && last_orig_addr.is_some()
+                                            && let Some(sample) = smart_sample.take()
+                                        {
+                                            sample.finish(None);
+                                        }
                                         if let Some(proof) = &traffic_proof { proof.received(packet.data.len()); }
                                         health_proofs.received(
                                             &packet.src_addr,
@@ -2519,6 +2567,7 @@ impl Dispatcher {
                             }
                         });
 
+                        smart_in_use |= smart.is_some();
                         if !outbound_handle_guard
                             .insert(
                                 &outbound_name,
@@ -2526,6 +2575,7 @@ impl Dispatcher {
                                 rw_handle,
                                 remote_sender.clone(),
                                 OutboundUdpSessionState {
+                                    smart,
                                     path_id: path_id.clone(),
                                     tracker: tracker_info.clone(),
                                     generation: packet_generation,
@@ -2903,7 +2953,15 @@ struct TimeoutUdpSessionManager {
     cleaner: Option<JoinHandle<()>>,
 }
 
+// Keep only a weak link to the live socket in the NAT table. No source
+// or destination address enters the Smart group's learning history.
+struct SmartUdpChoice {
+    sender: tokio::sync::mpsc::WeakSender<OutboundDatagramPacket>,
+    choices: Arc<SmartFeedback>,
+}
+
 struct OutboundUdpSessionState {
+    smart: Option<(usize, Arc<SmartFeedback>)>,
     path_id: Option<crate::app::flow::NetworkPathId>,
     tracker: Arc<TrackerInfo>,
     generation: u64,
@@ -2971,6 +3029,15 @@ impl TimeoutUdpSessionManager {
             rw_handle.abort();
             return false;
         }
+        if let Some((root, choices)) = session.smart {
+            map.4.insert(
+                (src_addr, root),
+                SmartUdpChoice {
+                    sender: sender.downgrade(),
+                    choices,
+                },
+            );
+        }
         map.insert(
             outbound_name,
             src_addr,
@@ -2980,6 +3047,20 @@ impl TimeoutUdpSessionManager {
             session.tracker,
         );
         true
+    }
+
+    async fn smart_choices(
+        &self,
+        source: SocketAddr,
+        root: usize,
+        generation: u64,
+    ) -> Option<Arc<SmartFeedback>> {
+        let map = self.map.read().await;
+        if map.1 != generation {
+            return None;
+        }
+        let choice = map.4.get(&(source, root))?;
+        (!choice.sender.upgrade()?.is_closed()).then(|| choice.choices.clone())
     }
 
     async fn get_outbound_sender_mut(
@@ -3084,11 +3165,12 @@ struct OutboundHandleMap(
     u64,
     HashMap<UdpFlowDecisionKey, CachedUdpPathDecision>,
     Option<Vec<(String, String)>>,
+    HashMap<(SocketAddr, usize), SmartUdpChoice>,
 );
 
 impl OutboundHandleMap {
     fn new() -> Self {
-        Self(HashMap::new(), 0, HashMap::new(), None)
+        Self(HashMap::new(), 0, HashMap::new(), None, HashMap::new())
     }
 
     fn observe_global_selector_selection(
@@ -3105,6 +3187,7 @@ impl OutboundHandleMap {
                 value.rw_handle.abort();
             }
             self.2.clear();
+            self.4.clear();
         }
         self.3 = Some(selection_identity);
         changed
@@ -3119,6 +3202,7 @@ impl OutboundHandleMap {
                 value.rw_handle.abort();
             }
             self.2.clear();
+            self.4.clear();
             self.1 = generation;
         }
     }
@@ -3138,6 +3222,7 @@ impl OutboundHandleMap {
             }
             alive
         });
+        self.4.retain(|_, choice| choice.sender.strong_count() != 0);
         (alived, expired)
     }
 
@@ -3545,6 +3630,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn smart_live_udp_choice_expires_with_socket_and_is_scoped_to_source_and_route()
+     {
+        let sessions = super::TimeoutUdpSessionManager::new(Arc::new(
+            std::sync::atomic::AtomicU64::new(0),
+        ));
+        let source = "127.0.0.1:53000".parse().unwrap();
+        let other = "127.0.0.1:53001".parse().unwrap();
+        let (sender, _receiver) = mpsc::channel(1);
+        let choices = Arc::new(super::SmartFeedback::default());
+        assert!(
+            sessions
+                .insert(
+                    "A",
+                    source,
+                    tokio::spawn(pending()),
+                    sender,
+                    super::OutboundUdpSessionState {
+                        smart: Some((1, choices.clone())),
+                        path_id: None,
+                        tracker: Arc::new(super::TrackerInfo::default()),
+                        generation: 0,
+                    }
+                )
+                .await
+        );
+        assert!(Arc::ptr_eq(
+            &sessions.smart_choices(source, 1, 0).await.unwrap(),
+            &choices
+        ));
+        assert!(sessions.smart_choices(other, 1, 0).await.is_none());
+        assert!(sessions.smart_choices(source, 2, 0).await.is_none());
+        assert!(sessions.smart_choices(source, 1, 1).await.is_none());
+        let mut map = sessions.map.write().await;
+        assert_eq!(
+            map.expire_sessions(Instant::now() + UDP_SESSION_IDLE, UDP_SESSION_IDLE),
+            (0, 1)
+        );
+        assert!(map.4.is_empty());
+        drop(map);
+        assert!(sessions.smart_choices(source, 1, 0).await.is_none());
+    }
+
+    #[tokio::test]
     async fn network_change_retires_udp_socket_and_rejects_stale_dial() {
         let generation = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let sessions = super::TimeoutUdpSessionManager::new(generation.clone());
@@ -3559,6 +3687,7 @@ mod tests {
                     tokio::spawn(pending()),
                     sender,
                     super::OutboundUdpSessionState {
+                        smart: None,
                         path_id: None,
                         tracker: tracker.clone(),
                         generation: 0,
@@ -3595,6 +3724,7 @@ mod tests {
                     tokio::spawn(pending()),
                     sender,
                     super::OutboundUdpSessionState {
+                        smart: None,
                         path_id: None,
                         tracker: stale_tracker.clone(),
                         generation: 0,
@@ -3616,6 +3746,7 @@ mod tests {
                     tokio::spawn(pending()),
                     sender,
                     super::OutboundUdpSessionState {
+                        smart: None,
                         path_id: None,
                         tracker: Arc::new(super::TrackerInfo::default()),
                         generation: 1,
@@ -3674,6 +3805,7 @@ mod tests {
                     tokio::spawn(pending()),
                     sender,
                     super::OutboundUdpSessionState {
+                        smart: None,
                         path_id: None,
                         tracker: tracker.clone(),
                         generation: 0,

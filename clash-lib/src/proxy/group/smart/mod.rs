@@ -1,8 +1,11 @@
-//! Smart scores recent probe stability, latency and failures in memory.
-//! Traffic learning, ASN weighting and persistent profiles remain unsupported.
+//! Smart combines active probes with bounded, per-transport dial feedback.
+//! No per-site keys, persistent profiles or additional probes.
+pub(crate) mod learning;
+mod penalty;
 pub mod policy;
+mod stats;
 
-use std::{io, time::Duration};
+use std::{collections::HashSet, io, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use tokio::sync::Mutex;
@@ -21,7 +24,7 @@ use crate::{
         group::GroupProxyAPIResponse,
         utils::{RemoteConnector, provider_helper::get_proxies_from_providers},
     },
-    session::Session,
+    session::{Network, Session},
 };
 
 #[derive(Default)]
@@ -36,7 +39,14 @@ pub struct Handler {
     tolerance: Duration,
     providers: Vec<ThreadSafeProxyProvider>,
     proxy_manager: ProxyManager,
+    tcp: Lane,
+    udp: Lane,
+}
+
+#[derive(Default)]
+struct Lane {
     selected_name: Mutex<Option<String>>,
+    history: Arc<learning::History>,
 }
 
 impl std::fmt::Debug for Handler {
@@ -59,7 +69,8 @@ impl Handler {
             tolerance: Duration::from_millis(tolerance_ms.into()),
             providers,
             proxy_manager,
-            selected_name: Mutex::new(None),
+            tcp: Lane::default(),
+            udp: Lane::default(),
         }
     }
 
@@ -67,31 +78,172 @@ impl Handler {
         get_proxies_from_providers(&self.providers, touch).await
     }
 
-    // API and capability queries preview the same policy without touching lazy
-    // providers or changing the hysteresis baseline for the next connection.
-    async fn select(&self, for_connection: bool) -> Option<AnyOutboundHandler> {
+    fn lane(&self, network: Network) -> &Lane {
+        match network {
+            Network::Tcp => &self.tcp,
+            Network::Udp => &self.udp,
+        }
+    }
+
+    async fn udp_candidate(
+        proxy: &AnyOutboundHandler,
+        session: Option<&Session>,
+    ) -> bool {
+        if proxy.try_as_group_handler().is_none() {
+            return proxy.support_udp().await;
+        }
+        // Look for a possible UDP path without consuming a turn or waking
+        // providers. The actual session still decides for a mixed pool.
+        // A child can lose its last UDP member during an association.
+        let mut pending = vec![(proxy.clone(), 0)];
+        let mut seen = HashSet::new();
+        while let Some((node, depth)) = pending.pop() {
+            let Some(group) = node.try_as_group_handler() else {
+                if node.support_udp().await {
+                    return true;
+                }
+                continue;
+            };
+            if depth >= 16
+                || !group.permits_udp_selection()
+                || !seen.insert(Arc::as_ptr(&node).addr())
+            {
+                continue;
+            }
+            match node.proto() {
+                OutboundType::Selector
+                | OutboundType::Fallback
+                | OutboundType::UrlTest => {
+                    if let Some(child) = group.get_active_proxy().await {
+                        pending.push((child, depth + 1));
+                    }
+                }
+                OutboundType::Smart | OutboundType::LoadBalance => {
+                    let members = group.udp_candidates(session).await;
+                    // A dead UDP node cannot make a TCP-only sibling usable.
+                    // Each child Smart can have a different probe target.
+                    let health = if let Some(smart) = group.as_smart() {
+                        Some(
+                            smart
+                                .proxy_manager
+                                .smart_candidates(
+                                    &members,
+                                    &smart.opts.common_opts.url,
+                                )
+                                .await,
+                        )
+                    } else {
+                        None
+                    };
+                    for (index, member) in members.iter().enumerate() {
+                        if health.as_ref().is_some_and(|states| !states[index].alive)
+                        {
+                            continue;
+                        }
+                        if member.try_as_group_handler().is_some() {
+                            pending.push((member.clone(), depth + 1));
+                        } else if member.support_udp().await {
+                            return true;
+                        }
+                    }
+                }
+                // Relay validates its actual hops only on a cache miss.
+                _ => return true,
+            }
+        }
+        false
+    }
+
+    // A preview can consult live quality, but never seeds hysteresis or
+    // asks a lazy provider for a check.
+    async fn select(
+        &self,
+        network: Network,
+        session: Option<&Session>,
+        active: Option<&learning::Feedback>,
+    ) -> Option<(usize, AnyOutboundHandler)> {
+        let for_connection = session.is_some();
         let proxies = self.get_proxies(for_connection).await;
-        let observations = self
+        let mut observations = self
             .proxy_manager
             .smart_candidates(&proxies, &self.opts.common_opts.url)
             .await;
-        let mut selected_name = self.selected_name.lock().await;
-        let index =
+        let lane = self.lane(network);
+        // Learned latency and other dials' failures only rank new UDP
+        // associations. Still honour health, replacement and UDP opt-outs.
+        if let Some(index) = active.and_then(|choices| {
+            choices.current_member(&lane.history, &proxies, &observations)
+        }) && (proxies.len() == 1
+            || Self::udp_candidate(&proxies[index], session).await)
+        {
+            return Some((index, proxies[index].clone()));
+        }
+        lane.history
+            .adjust(&proxies, &mut observations, self.tolerance);
+        let mut selected_name = lane.selected_name.lock().await;
+        let mut index =
             policy::choose(&observations, selected_name.as_deref(), self.tolerance)?;
+        if network == Network::Udp && proxies.len() > 1 {
+            drop(selected_name);
+            // Only check the winner in the common case. Avoid promoting
+            // a TCP-only fallback when learning downgrades the UDP path.
+            if !Self::udp_candidate(&proxies[index], session).await {
+                observations[index].alive = false;
+                for (proxy, candidate) in proxies.iter().zip(&mut observations) {
+                    if candidate.alive {
+                        candidate.alive = Self::udp_candidate(proxy, session).await;
+                    }
+                }
+                selected_name = lane.selected_name.lock().await;
+                // If there is no usable alternative retain the original
+                // choice so capture reports Unsupported as before.
+                index = policy::choose(
+                    &observations,
+                    selected_name.as_deref(),
+                    self.tolerance,
+                )
+                .unwrap_or(index);
+            } else {
+                selected_name = lane.selected_name.lock().await;
+            }
+        }
         let selected = proxies[index].clone();
-        if for_connection && selected_name.as_deref() != Some(selected.name()) {
+        if for_connection
+            && !crate::app::remote_content_manager::probing()
+            && selected_name.as_deref() != Some(selected.name())
+        {
             *selected_name = Some(selected.name().to_owned());
         }
-        Some(selected)
+        Some((index, selected))
     }
 
-    async fn required_selection(&self) -> io::Result<AnyOutboundHandler> {
-        self.select(true).await.ok_or_else(|| {
-            io::Error::other(format!(
-                "smart group `{}` has no healthy proxies",
-                self.name()
-            ))
-        })
+    async fn required_selection(
+        &self,
+        network: Network,
+        session: &Session,
+        active: Option<&learning::Feedback>,
+    ) -> io::Result<(usize, AnyOutboundHandler)> {
+        self.select(network, Some(session), active)
+            .await
+            .ok_or_else(|| {
+                io::Error::other(format!(
+                    "smart group `{}` has no healthy proxies",
+                    self.name()
+                ))
+            })
+    }
+
+    pub(super) async fn capture(
+        &self,
+        session: &Session,
+        feedback: &mut learning::Feedback,
+        active: Option<&learning::Feedback>,
+    ) -> io::Result<AnyOutboundHandler> {
+        let (index, selected) = self
+            .required_selection(session.network, session, active)
+            .await?;
+        feedback.push(self.lane(session.network).history.ticket(index, &selected));
+        Ok(selected)
     }
 }
 
@@ -111,8 +263,8 @@ impl OutboundHandler for Handler {
         if !self.permits_udp_selection() {
             return false;
         }
-        match self.select(false).await {
-            Some(selected) => selected.support_udp().await,
+        match self.select(Network::Udp, None, None).await {
+            Some((_, selected)) => selected.support_udp().await,
             None => false,
         }
     }
@@ -122,7 +274,8 @@ impl OutboundHandler for Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<BoxedChainedStream> {
-        let selected = self.required_selection().await?;
+        let (_, selected) =
+            self.required_selection(Network::Tcp, sess, None).await?;
         let stream = selected.connect_stream(sess, resolver).await?;
         stream.append_to_chain(self.name()).await;
         Ok(stream)
@@ -139,15 +292,16 @@ impl OutboundHandler for Handler {
                 "Smart UDP disabled",
             ));
         }
-        let selected = self.required_selection().await?;
+        let (_, selected) =
+            self.required_selection(Network::Udp, sess, None).await?;
         let datagram = selected.connect_datagram(sess, resolver).await?;
         datagram.append_to_chain(self.name()).await;
         Ok(datagram)
     }
 
     async fn support_connector(&self) -> ConnectorType {
-        match self.select(false).await {
-            Some(selected) => selected.support_connector().await,
+        match self.select(Network::Tcp, None, None).await {
+            Some((_, selected)) => selected.support_connector().await,
             None => ConnectorType::Tcp,
         }
     }
@@ -158,7 +312,8 @@ impl OutboundHandler for Handler {
         resolver: ThreadSafeDNSResolver,
         connector: &dyn RemoteConnector,
     ) -> io::Result<BoxedChainedStream> {
-        let selected = self.required_selection().await?;
+        let (_, selected) =
+            self.required_selection(Network::Tcp, sess, None).await?;
         let stream = selected
             .connect_stream_with_connector(sess, resolver, connector)
             .await?;
@@ -178,7 +333,8 @@ impl OutboundHandler for Handler {
                 "Smart UDP disabled",
             ));
         }
-        let selected = self.required_selection().await?;
+        let (_, selected) =
+            self.required_selection(Network::Udp, sess, None).await?;
         let datagram = selected
             .connect_datagram_with_connector(sess, resolver, connector)
             .await?;
@@ -193,6 +349,10 @@ impl OutboundHandler for Handler {
 
 #[async_trait]
 impl GroupProxyAPIResponse for Handler {
+    fn as_smart(&self) -> Option<&Handler> {
+        Some(self)
+    }
+
     fn permits_udp_selection(&self) -> bool {
         self.opts.udp
     }
@@ -202,16 +362,20 @@ impl GroupProxyAPIResponse for Handler {
     }
 
     async fn get_active_proxy(&self) -> Option<AnyOutboundHandler> {
-        self.select(false).await
+        self.select(Network::Tcp, None, None)
+            .await
+            .map(|(_, selected)| selected)
     }
 
     async fn select_proxy_for_connection(
         &self,
-        _session: &Session,
+        session: &Session,
     ) -> io::Result<AnyOutboundHandler> {
         // PinnedOutbound checks UDP on the actual leaf after all dynamic
         // choices, avoiding a second selection with a synthetic session.
-        self.required_selection().await
+        self.required_selection(session.network, session, None)
+            .await
+            .map(|(_, selected)| selected)
     }
 
     fn get_latency_test_url(&self) -> Option<String> {
@@ -330,6 +494,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn merged_members_keep_first_identity_and_touch_each_provider_only_on_use()
+    {
+        let empty = provider(&[]);
+        let first = provider(&["a", "a", "b"]);
+        let last = provider(&["b", "c", "a", "d", "d"]);
+        let smart = super::Handler::new(
+            super::HandlerOptions::default(),
+            0,
+            vec![empty.clone(), first.clone(), last.clone()],
+            ProxyManager::new(Arc::new(NoopResolver), None),
+        );
+        for touch in [false, true] {
+            let merged = smart.get_proxies(touch).await;
+            assert_eq!(
+                merged.iter().map(|p| p.name()).collect::<Vec<_>>(),
+                ["a", "b", "c", "d"]
+            );
+            assert!(Arc::ptr_eq(&merged[0], &first.read().await.proxies[0]));
+            assert!(Arc::ptr_eq(&merged[1], &first.read().await.proxies[2]));
+            assert!(Arc::ptr_eq(&merged[2], &last.read().await.proxies[1]));
+            assert!(Arc::ptr_eq(&merged[3], &last.read().await.proxies[3]));
+            for source in [&empty, &first, &last] {
+                assert_eq!(
+                    source.read().await.touches.load(Ordering::Relaxed),
+                    usize::from(touch)
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn preview_preserves_nested_round_robin_turn() {
         let manager = ProxyManager::new(Arc::new(NoopResolver), None);
         let child = Arc::new(loadbalance::Handler::new(
@@ -411,7 +606,7 @@ mod tests {
             smart.support_connector().await,
             crate::proxy::ConnectorType::None
         ));
-        assert!(smart.selected_name.lock().await.is_none());
+        assert!(smart.tcp.selected_name.lock().await.is_none());
         assert_eq!(members.read().await.touches.load(Ordering::Relaxed), 0);
         assert!(manager.delay_history("a").await.is_empty());
 
@@ -420,7 +615,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(chosen.name(), "a");
-        assert_eq!(smart.selected_name.lock().await.as_deref(), Some("a"));
+        assert_eq!(smart.tcp.selected_name.lock().await.as_deref(), Some("a"));
         assert_eq!(members.read().await.touches.load(Ordering::Relaxed), 1);
     }
 

@@ -494,3 +494,115 @@ cargo test --offline --locked -p clash-lib --lib --all-features -- proxy::group:
 现在区分两件事。没有成功结果的已完成检查保留待验证标记，允许转交真实需求。只有整轮明确全败才缩短等待。未发布的 DNS 所有者和无效检查地址仍不能拨号。新增的虚拟时钟测试分别模拟实际拨号返回 `PermissionDenied`、`Unsupported` 和 `InvalidInput`，新需求到达后第 89 秒仍只有一次拨号，第 90 秒才由子组复测并触发父组独立验证。没有通过改变系统权限复现这些错误。
 
 沿用 4A、4B 及第三批验证命令，调度 24、精简 45、扩展 52、默认定向 166、全功能定向 53、集成 25 项均通过。四种回环场景、默认 CLI 构建、全功能 Clippy 和格式检查通过。Cargo 仍报告清单告警。本次无配置、接口、依赖或数据格式变动。整批回退先撤销 4C，再按上一节的顺序处理。
+
+### v0.33.0 · 第五批，Smart 真实连接质量学习
+
+起点为独立工作树 `codex/ai-evolution@f6c540fc`。开工时工作树干净，`master` 和本地 `origin/master` 均为 `91bd4909`。沿用已同步的本地 `ref@b6f4f7bd`、`ref-meow@1e6664b1` 和 `ref-mihomo@95492550`。按 L2 验证，保持配置、Controller 格式和 feature 组合不变。
+
+- 参考 clash-rs 的 `clash-lib/src/proxy/group/smart/{mod,stats,penalty}.rs`，利用实际建连耗时、近期成功比例与可消退的失败惩罚。参考 meow-rs 的组拨号错误过滤和取消处理。以本机组内短期状态为限，不采集站点、IP 或内容，不落盘，不新增探测、模型、后台任务或自动重放。
+- 现有 `OutboundGroupSmart` 经 `OutboundManager` 构造 Smart。真实业务由 Dispatcher 经 `PinnedOutbound` 选定出口后直接拨号。在此归因给 Smart 当时选中的直接成员。保留现有存活门禁、分目标健康检查、手动选择与容差，隔离组实例、同名替换、TCP 和 UDP。避免把测速、预览、旧网络或 UDP 每个包当成新样本。
+- 验收要求为连续失败或持续慢可以让下一条连接改走更优候选，单次抖动不立即切换，旧样本可以过期。比较新旧 CLI 的回环选择与建连开销，复测精简、扩展、默认、全功能及受影响的集成测试。
+
+默认定向基线 166 项和 CLI 构建通过。沙盒内两个 SOCKS5 节点测速都通过，A 更快。原版在 A 连续拒绝业务握手或每次握手延迟约 550 毫秒时，均连续 8 次选 A，提供者历史不变。用这个场景检验后续切换。
+
+#### 5A · 真实连接反馈
+
+每个 Smart 实例的 TCP 和 UDP 各保留最多 32 个近期成员。用选择时的位置和弱引用校验身份。订阅替换了同名节点或成员换了位置时，新成员不会继承旧位置的分数。一次拨号只反馈给实际经过的 Smart 组，各组只看自己的直接候选。只采 Dispatcher 业务路径，未单独展开 Relay 内部每一跳。普通 HTTP、WebSocket 测速、预览和取消不写样本。Controller 的 `now` 预览 TCP，UDP 独立决策。学习不会写入测速历史或把健康检查判死的成员改成可用。
+
+- TCP 记录出口建连耗时。UDP 仅在新关联建立时计时，首个非空回包确认成功，复用包不重复计数。迟于 30 秒的 UDP 结果不采信。已知旧网络代次的结果跳过。慢速 UDP 候选降权时避免把明确不支持 UDP 的节点提到前面。
+- 成功 4 次后取最近 4 次中较快 3 次的均值，忽略单次慢峰。与可用的探测延迟各占一半，继续应用容差。无测速依据时，超过 250 毫秒加容差的慢连接降低优先级。最后一次成功 5 分钟后延迟失效。
+- 最近 8 次有效结果使用 1 字节记录成败。连续 2 次失败，或最近失败至少 2 次、占比至少一半且最近两次有失败时，按失败次数降权。连续 2 次成功或最后一次失败过去 30 秒解除降权。能力、权限、取消、无法归因的普通错误不扣分。超时和不可达只在有实际路径尝试记录时计入，因此部分走系统路由的超时不会计入。SOCKS5 仅为通用服务器失败增加内部错误类型，保留错误种类和显示文本。
+- 复核时发现将所有 `Other` 归为节点失败会误罚策略和目标拒绝。最初回环用例中的 SOCKS5 `0x05` 改为目标拒绝对照，另用 `0x01` 代表服务器故障。修复前两次策略拒绝或目标拒绝都会切换，修复后 8 次均保留 A。HTTP 503 对照同样保留 A。失败请求不重放。
+
+以下离线检查在 macOS arm64、Rust 1.100.1 上分别通过精简 53、扩展 60、默认定向 210、集成 26、全功能定向 61 项（有重叠）。Clippy、格式和默认 CLI 构建通过。Cargo 仍提示清单警告。
+
+```sh
+cargo test --offline --locked -p clash-lib --lib --no-default-features -- proxy::group::smart:: smart_live_ app::remote_content_manager::healthcheck:: static_groups_probe_the_configured_target only_connections_wake_lazy_providers global_only_wakes_the_selected_provider smart_group_parses --test-threads=3
+cargo test --offline --locked -p clash-lib --lib --no-default-features --features port,ring,tls,ws,extended-health-check -- app::remote_content_manager::tests:: proxy::group::smart:: smart_live_ app::remote_content_manager::healthcheck:: static_groups_probe_the_configured_target only_connections_wake_lazy_providers global_only_wakes_the_selected_provider smart_group_parses --test-threads=3
+cargo test --offline --locked -p clash-lib --lib -- proxy::group:: app::dispatcher::dispatcher_impl:: app::remote_content_manager:: proxy::socks:: app::outbound::manager::tests::temporary_udp_relays static_groups_probe_the_configured_target protected_candidate_file_provider_health_check_has_no_precommit_egress smart_group_parses app::api::handlers::probes:: app::api::handlers::diagnostics:: --test-threads=3
+cargo test --offline --locked -p clash-lib --test api_delay_tests --test api_selector_tests --test api_provider_tests --test api_probe_tests --test connection_chain_tests -- --test-threads=1
+cargo test --offline --locked -p clash-lib --lib --all-features -- proxy::group::smart:: smart_live_ app::remote_content_manager::healthcheck:: app::remote_content_manager::tests:: static_groups_probe_the_configured_target only_connections_wake_lazy_providers global_only_wakes_the_selected_provider protected_candidate_file_provider_health_check_has_no_precommit_egress smart_group_parses --test-threads=3
+cargo clippy --offline --locked -p clash-lib --all-targets --all-features -- -D warnings
+cargo fmt --all -- --check
+
+cargo build --offline --locked -p clash-rs
+```
+
+真实 CLI 限制在沙盒回环。TCP 连续两次通用服务器失败后第三次切到 B，A 连续四次慢握手后第五次切到 B。保留手动选项，未增加探测。UDP 第一个关联收到 5 个回包，仍需满 4 个慢关联才在第 5 个新关联切换。连续 2 次通用服务器失败后第 3 个新关联切换。UDP 期间 TCP 预览未变化。
+
+#### 5B · 降低成员合并开销
+
+`4be0cf36` 加入反馈后，选路时仍会重复克隆每个提供者的成员并复制节点名称。共享的 `get_proxies_from_providers` 现复用第一个非空列表，移动后续成员，借用名称去重。只在发现重名时再次遍历。保留首个同名成员、提供者顺序和按需唤醒语义。该函数也供 URLTest、Fallback、LoadBalance、Relay 使用。手动 Selector 使用自己的实现。
+
+用同一份临时 Rust 工作负载，在独立副本注入 `selection_workload`，仅对 clash-lib 设测试优化等级 1。每个节点有四条探测结果，每轮重复 `PinnedOutbound::capture`，5A 和 5B 同时记录一次成功反馈。无网络，每版交错运行 6 次，表中为每版各次批次均耗时 P50 的中位数，单位为微秒。
+
+| 节点数 | 第五批前 | 5A | 5B |
+| ---: | ---: | ---: | ---: |
+| 8 | 3.35 | 3.39 | 2.23 |
+| 64 | 18.76 | 18.81 | 9.46 |
+| 512 | 142.96 | 143.45 | 70.69 |
+
+回环嵌套 Smart 的默认调试版 CLI 每版测 1,000 次串行 HTTP 短连接。第五批前与 5B 的 P50 分别为 690.4 和 689.5 微秒，P95 分别为 722.0 和 723.8 微秒。差异很小。该实验不能说明公网吞吐、并发或发布构建性能。
+
+重跑 5A 全部命令，精简 54、扩展 61、默认定向 211、集成 26、全功能定向 62 项通过，各组有重叠。默认 CLI 构建、Clippy、格式、TCP 和 UDP 回环场景通过。未运行完整 workspace、跨平台、特权 TUN、外网、长时负载或远端 CI。整批回退可依次撤销 5B、5A，无持久状态迁移。下一步优先验证高并发、订阅频繁替换和长时间运行时的资源开销。
+
+#### 5C · UDP 关联复用和嵌套能力检查
+
+独立审查提出的两种情况都在 `fa4fa30d` 上复现。未启用测速时，A 连续 4 次成功但慢，另一个候选是允许 UDP 的手动组，组内选择的 B 只支持 TCP。原实现会选到 B 并返回 `Unsupported`。另一个问题发生在第 4 个慢关联内。第 1 个回包使 A 降权，后续包重新选了 B，回环校验超时。进一步测试发现仅检查子组的 UDP 开关也会选到全是 TCP 的轮询池，或唯一 UDP 成员已被判死的子 Smart。
+
+- 新关联先看首选候选，必要时筛选其余健康成员。只读检查 Selector、Fallback、URLTest 的当前选择。检查子 Smart 时使用它自己的探测目标，跳过已判死的成员。沿组身份去重，深度上限为 16。判断负载均衡池是否存在可能的 UDP 路径时不推进轮询。混合池仍按真实会话选择一次，实际成员不支持 UDP 时保留原错误。Relay 仍由真正建立关联时的路径检查负责。
+- 现有 UDP 会话表为经 Smart 新建的关联保留组成员选择和发送端弱引用。按来源、入口组、网络代次查询，并复核组实例、成员身份和健康。有效期间沿用 Smart 选择，保留手动子组及动态策略原有行为。过期清理、GLOBAL 变更、网络切换会清理相应记录。没有增加定时器，Smart 评分中不存地址。
+- 沙盒 CLI 的第 4 个关联连发 5 个包，修复前回包数为 `[1,1,1,1,0]` 并超时，修复后为 `[1,1,1,5,1]`，第 5 个新关联才切换。原来的首次关联 5 包和连续 2 次失败也通过。双层 Smart 的 16 并发本地短连接共 2,048 次均成功，父子组各 1 次探测。仅覆盖短时回环功能。
+
+沿用 5A 命令，最终精简 58、扩展 65、默认定向 215、集成 26、全功能定向 66 项通过。默认 CLI 构建、Clippy 和格式通过。单独运行 `cargo test --offline --locked -p clash-lib --lib -- proxy::group::smart:: smart_live_ --test-threads=3` 覆盖 30 项。均为定向回归，有重叠。
+
+按 5B 方法重新交错测量，8、64、512 个成员从第五批前的 3.35、19.11、144.22 微秒降到 2.22、9.45、71.14 微秒。每版 1,000 次回环 HTTP 短连接 P50 从 690.8 到 692.3 微秒，P95 从 726.0 到 729.2 微秒。每版 4,000 个复用 UDP 关联的本地回显包 P50 从 59.0 到 59.2 微秒，P95 从 74.1 到 70.7 微秒。端到端中位数相近。未验证长时负载、真实公网、特权网络、跨平台或完整工作区。整批回退顺序为 5C、5B、5A。下一步建议测量高频订阅变化和长期多源 UDP 关联的内存占用。
+
+#### 5D · 关联期间的健康变化与粘性选择
+
+在 `6d55b4d6` 复现两项 `smart_live_udp_rechecks_` 失败。已有 UDP 关联的子 Smart 最后一个可用成员失效，父组仍优先复用该子组。另一个用例中，粘性会话会跳过已判死的 UDP 成员，之前的能力检查却仍把该成员计入。两者都可能在另有可用候选时返回 `Unsupported`。
+
+现在有备选的父组在复用时也检查子组可行性，单成员组沿用最终捕获检查。为组接口添加有默认实现的 `udp_candidates`，粘性会话和一致性哈希使用实际会话只读计算候选。预览不写粘性映射、不消耗轮询次数，混合轮询及 Relay 仍以实际成员为准。没有改动 YAML、Controller 格式或依赖。额外用真实 CLI 做回环验证，子组包含一个 TCP 专用成员和一个 UDP 成员，父组有备用 A。目的地址为 `127.0.0.6` 时两种策略都走 B，换为 `127.0.0.4` 时两者都绕开 TCP 专用成员改选 A。4 个包均回显。
+
+按 5A 和 5C 命令重跑，Smart 专项 32、精简 60、扩展 67、默认定向 217、全功能定向 68、集成 26 项均通过，各组有重叠。默认 CLI 构建、格式和 Clippy 通过。TCP、UDP、跨阈值复用及 16 并发回环复测通过。
+
+最终与第五批前交错对照，512 个成员的选路批次均耗时中位数从 143.91 降至 70.98 微秒。调试版回环 HTTP 每版 1,000 次，P50 从 691.7 到 687.8 微秒，P95 从 726.5 到 731.1 微秒。UDP 单层及双层各 4,000 次回显，P50 分别从 60.3 到 59.2、从 61.8 到 62.7 微秒。双层的父子组各两个候选，复用时增加了子组检查。尚未验证大型深层订阅、高负载或长期运行的开销，其他限制同 5C。整批回退按 5D、5C、5B、5A 顺序。
+
+### v0.33.0 第六批 · Smart 连接趋势与失败惩罚
+
+以干净的 `codex/ai-evolution` 本地 `26905f42` 为基线，`master` 与本机记录的 `origin/master` 均为 `91bd4909`。`ref` 为 `b6f4f7bd`，`ref-meow` 为 `1e6664b1`，`ref-mihomo` 为 `95492550`。对照 clash-rs 的 `proxy/group/smart/{stats,penalty,mod}.rs`，在现有 `PinnedOutbound → Feedback → History → policy::choose` 链路接入统计、趋势、稳定性和可恢复的指数惩罚。沿用第五批对能力错误、预览和探测的排除规则。目标是相同延迟样本按不同顺序能影响真实选路，单次尖峰或一次失败不误切，持续失败让位，恢复后可以重试。保持有界内存，避免选路时全量排序，测量写入反馈和选路的合计成本。此批不引入按域名或 IP 的存储、持久化、额外探测、配置或 API 变更。
+
+#### 实现与上游差异
+
+- 从 clash-rs 移植 `SiteStats`、`ProxyPenalty` 和 8 个配套测试。延迟与成败分别保留最多 10 个样本。成功 4 次后，按原顺序临时去掉一个最高值，复用线性回归斜率和总体标准差。斜率小于 −0.5 毫秒/样本时均值乘 0.9，大于 0.5 时乘 1.1，否则不调整。最后加上标准差的一半。写入成功反馈时计算一次，选路不重跑回归、不排序。沿用探测与实测各半、无探测时 250 毫秒加容差的规则。
+- 上游在延迟和组评分中都使用成功率。这里仅用成功率判断是否启用独立惩罚，避免一次失败或已经解除的惩罚继续影响延迟。连续失败两次，或至少三次有效结果中成功率不高于一半时才计罚。上游增长公式为 `min((p + 1) × 2, 100000)`，成功奖励为乘 0.2，半衰期 10 秒。计罚时四舍五入且至少为 2，保留慢但可用节点优先于频繁失败节点的规则。内部候选惩罚扩为 `u32`，探测记录仍为原有的 `u8`。两次连续成功或距末次失败 30 秒清空惩罚和成败窗口。5 分钟没有成功就停用旧延迟，5 分钟没有反馈则整个成员冷启动。
+- 复用反馈已有的单调时钟，读路径仅衰减惩罚副本。初版两个边界用例失败，已改成空闲时清空两个窗口，衰减保留不足一秒的时间。连续二十个半秒仍累计一个半衰期。meow-rs 的能力错误和本地资源错误排除逻辑沿用第五批。没有迁移上游按站点和目的 IP 双写的状态表，同一成员的单次反馈只记录一次。
+- 用锁文件已有的 `arrayvec 0.7.8` 替代移植初版的两个堆向量，显式加入 `clash-lib` 的直接依赖，关闭该依赖的默认功能。精简构建也会编译该库，锁文件没有新增包或升级版本。仍用原来的 `u16` 毫秒精度，窗口存储内联，每组 TCP、UDP 各最多 32 个成员。满载时覆盖最旧记录，保留成员身份校验。已有的 UDP 关联不因趋势变化迁移。
+
+#### 验证
+
+macOS arm64，Rust 1.100.1。第五批基线 Smart 专项 32 项、默认定向 217 项和 CLI 构建通过。新增的真实选路趋势、等均值抖动和指数衰减三项先在基线失败。最终 Smart 专项 50、精简 86、扩展 93、默认定向 235、五个集成套件 26、全功能定向 94 及 CLI 1 项通过，数量有重叠。默认 CLI 构建、无默认功能 CLI 检查、工作区编译检查、Clippy 和格式通过。Cargo 仍有原有的清单警告。
+
+沿用 5A 的默认定向、集成、Clippy、格式和默认 CLI 构建命令。精简、扩展、全功能均增加负载均衡测试，其余实际执行命令如下。
+
+```sh
+cargo test --offline --locked -p clash-lib --lib -- proxy::group::smart:: smart_live_ --test-threads=3
+cargo test --offline --locked -p clash-lib --lib --no-default-features -- proxy::group::smart:: smart_live_ proxy::group::loadbalance:: app::remote_content_manager::healthcheck:: static_groups_probe_the_configured_target only_connections_wake_lazy_providers global_only_wakes_the_selected_provider smart_group_parses --test-threads=3
+cargo test --offline --locked -p clash-lib --lib --no-default-features --features port,ring,tls,ws,extended-health-check -- app::remote_content_manager::tests:: proxy::group::smart:: smart_live_ proxy::group::loadbalance:: app::remote_content_manager::healthcheck:: static_groups_probe_the_configured_target only_connections_wake_lazy_providers global_only_wakes_the_selected_provider smart_group_parses --test-threads=3
+cargo test --offline --locked -p clash-lib --lib --all-features -- proxy::group::smart:: smart_live_ proxy::group::loadbalance:: app::remote_content_manager::healthcheck:: app::remote_content_manager::tests:: static_groups_probe_the_configured_target only_connections_wake_lazy_providers global_only_wakes_the_selected_provider protected_candidate_file_provider_health_check_has_no_precommit_egress smart_group_parses --test-threads=3
+cargo test --offline --locked -p clash-rs
+cargo check --offline --locked -p clash-rs --no-default-features
+cargo check --offline --locked --workspace
+```
+
+隔离副本以可控整秒时钟运行两份上游原文件和两份本地模块。50,000 次更新的两个滑动窗口、成功率和整秒惩罚变化一致。对照时在两边都剔除一次最高值并单独处理失败，49,996 个预热后的分数一致。该结果仅核对共用计算部分。
+
+用相同的 Dashboard 资源分别执行 `cargo build --offline --locked --release -p clash-rs`，再通过 macOS 沙盒内的本地 SOCKS5 节点实测。TCP 和 UDP 各自对照五种延迟序列。基线五次均经 A，第六批在上升趋势和高抖动时第 5 次改选 B，在下降、稳定和孤立慢峰时保留 A。第 4 个 UDP 关联的 5 个包全部回显。TCP 不读预览也得到相同结果，主动测速每个节点一次。通用握手失败、目标拒绝、策略拒绝、HTTP 503、会话粘性和 16 并发 2,048 次本机短连接复测通过。无额外重放。
+
+#### 性能与容量
+
+- 在隔离副本插入同一个 `PinnedOutbound::capture` 加一次成功反馈的测量用例，使用 `cargo test --offline --locked -p clash-lib --lib --config 'profile.test.package.clash-lib.opt-level=1' -- proxy::group::smart::tests::selection_workload --exact --nocapture`。每个成员预置 4 个测速目标，两版交错各 8 轮，每轮 36 批，去掉前 5 批，取批次平均耗时的中位数。8、64、512 个成员分别由 2.26、9.58、71.87 微秒变为 2.19、9.47、71.09 微秒。64 个成员中有 31 个近期连续失败时由 9.99 变为 9.89 微秒。单独循环替换 64 个成员、每次都要淘汰时，单次反馈由 56.5 变为 60.0 纳秒。
+- 满载 32 个成员，单组、单种协议的记录及其窗口容量从第五批 3,328 字节变为 4,608 字节。移植初版使用两个向量时为 7,744 字节。按本机 `size_of` 和容量计算，不含分配器、锁、弱引用指向的对象及其他运行状态。候选结构仍为 40 字节。本机默认 Release 文件增大 784 字节。
+- Release 回环 HTTP 首轮每版 1,000 次，P95 从 229.4 变为 239.1 微秒。扩大到每版 40 轮共 10,000 次，P50 从 206.5 变为 206.1 微秒，P95 从 228.0 变为 223.7 微秒。UDP 单层及双层各每版 16 轮共 16,000 包，P50 分别从 30.7 变为 32.2、从 31.0 变为 30.5 微秒。轮换两版的测量先后顺序，按整对轮次重采样 5,000 次，三种负载的 P50 和 P95 配对差值中位数的 95% 区间均包含零。没有观察到方向一致的端到端变化。
+
+回退时仅需回退第六批提交，无落盘状态迁移。尚未验证公网、多小时负载、跨平台、特权网络、完整工作区测试或 GitHub CI。下一步按站点与目标 IP 划分学习范围，先固定内存上限，覆盖直连 IP 与站点键相同的单次计数场景。

@@ -64,6 +64,7 @@ pub(crate) struct PinnedOutbound {
     pub(super) selector_chain: Vec<String>,
     selector_selection_identity: Vec<(String, String)>,
     pending_relay_depth: Option<usize>,
+    pub(crate) feedback: super::smart::learning::Feedback,
 }
 
 impl PinnedOutbound {
@@ -79,8 +80,9 @@ impl PinnedOutbound {
     pub(crate) async fn capture_for_udp_packet(
         handler: AnyOutboundHandler,
         session: &Session,
+        active: Option<&super::smart::learning::Feedback>,
     ) -> io::Result<Self> {
-        Self::capture_until_relay(handler, session, 0).await
+        Self::capture_until_relay(handler, session, 0, active).await
     }
 
     pub(crate) fn needs_relay_dial(&self) -> bool {
@@ -111,7 +113,7 @@ impl PinnedOutbound {
         parent_depth: usize,
     ) -> io::Result<Self> {
         let mut pinned =
-            Self::capture_until_relay(handler, session, parent_depth).await?;
+            Self::capture_until_relay(handler, session, parent_depth, None).await?;
         if pinned.needs_relay_dial() {
             pinned.pin_relay_for_dial(session).await?;
         }
@@ -122,12 +124,14 @@ impl PinnedOutbound {
         mut handler: AnyOutboundHandler,
         session: &Session,
         parent_depth: usize,
+        active: Option<&super::smart::learning::Feedback>,
     ) -> io::Result<Self> {
         let mut selector_chain = Vec::new();
         let mut selector_selection_identity = Vec::new();
         let mut track_selector_selections = true;
         let mut visited = Vec::<AnyOutboundHandler>::new();
         let mut check_smart_udp = parent_depth > 0;
+        let mut feedback = super::smart::learning::Feedback::default();
         loop {
             let proto = handler.proto();
             if !matches!(
@@ -154,7 +158,12 @@ impl PinnedOutbound {
                         "selected Smart proxy does not support UDP",
                     ));
                 }
+                // Direct and reject outcomes say nothing about proxy quality.
+                if matches!(proto, OutboundType::Direct | OutboundType::Reject) {
+                    feedback = Default::default();
+                }
                 return Ok(Self {
+                    feedback,
                     handler,
                     selector_chain,
                     selector_selection_identity,
@@ -189,7 +198,11 @@ impl PinnedOutbound {
                     "UDP disabled in Smart group selection",
                 ));
             }
-            let selected = group.select_proxy_for_connection(session).await?;
+            let selected = if let Some(smart) = group.as_smart() {
+                smart.capture(session, &mut feedback, active).await?
+            } else {
+                group.select_proxy_for_connection(session).await?
+            };
             if track_selector_selections && matches!(proto, OutboundType::Selector) {
                 selector_selection_identity
                     .push((handler.name().to_owned(), selected.name().to_owned()));
@@ -1134,6 +1147,358 @@ mod path_selection_tests {
             .unwrap();
         later.append_stream_chain(&stream).await;
         assert_eq!(b.tcp_path_calls.load(Ordering::SeqCst), 1);
+    }
+
+    fn smart_node(name: &str, udp: bool) -> AnyOutboundHandler {
+        use crate::proxy::socks::outbound;
+        Arc::new(outbound::Handler::new(outbound::HandlerOptions {
+            name: name.into(),
+            common_opts: Default::default(),
+            server: "127.0.0.1".into(),
+            port: 0,
+            user: None,
+            password: None,
+            udp,
+            tls_client: None,
+        }))
+    }
+
+    fn learning_group(
+        name: &str,
+        members: Vec<AnyOutboundHandler>,
+        manager: &ProxyManager,
+    ) -> AnyOutboundHandler {
+        use crate::proxy::group::smart;
+        Arc::new(smart::Handler::new(
+            smart::HandlerOptions {
+                name: name.into(),
+                udp: true,
+                ..Default::default()
+            },
+            0,
+            vec![provider_for(members)],
+            manager.clone(),
+        ))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn smart_live_trend_changes_the_next_dial_after_warmup() {
+        let manager = ProxyManager::new(Arc::new(NoopResolver), None);
+        for (name, ms) in [("A", 10), ("B", 22)] {
+            manager
+                .report_delay(name, true, Some(Duration::from_millis(ms)))
+                .await;
+        }
+        let session = Session::default();
+        for (samples, expected) in [
+            ([20, 30, 40, 50], "B"),
+            ([50, 40, 30, 20], "A"),
+            ([30, 30, 30, 30], "A"),
+            ([30, 30, 5000, 30], "A"),
+        ] {
+            let group = learning_group(
+                "smart",
+                vec![smart_node("A", true), smart_node("B", true)],
+                &manager,
+            );
+            for ms in samples {
+                let pinned = PinnedOutbound::capture(group.clone(), &session)
+                    .await
+                    .unwrap();
+                assert_eq!(pinned.handler.name(), "A");
+                pinned.feedback.success(Duration::from_millis(ms));
+            }
+            let next = PinnedOutbound::capture(group, &session).await.unwrap();
+            assert_eq!(next.handler.name(), expected, "{samples:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn smart_live_retries_older_failures_before_recent_ones() {
+        let manager = ProxyManager::new(Arc::new(NoopResolver), None);
+        let group = learning_group(
+            "smart",
+            vec![smart_node("A", true), smart_node("B", true)],
+            &manager,
+        );
+        let session = Session::default();
+        let capture = || PinnedOutbound::capture(group.clone(), &session);
+        // Concurrent dials are all attributed to A, even after it loses.
+        let mut pending = Vec::new();
+        for _ in 0..3 {
+            pending.push(capture().await.unwrap());
+        }
+        for dial in pending {
+            assert_eq!(dial.handler.name(), "A");
+            dial.feedback
+                .failure(&io::ErrorKind::ConnectionReset.into());
+        }
+        tokio::time::advance(Duration::from_secs(20)).await;
+        for _ in 0..2 {
+            let dial = capture().await.unwrap();
+            assert_eq!(dial.handler.name(), "B");
+            dial.feedback
+                .failure(&io::ErrorKind::ConnectionReset.into());
+        }
+        // A has more failures, but its penalty has aged from 14 to 3.5.
+        assert_eq!(capture().await.unwrap().handler.name(), "A");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn smart_live_feedback_is_scoped_to_the_captured_group_and_transport() {
+        let manager = ProxyManager::new(Arc::new(NoopResolver), None);
+        let a = smart_node("A", true);
+        let b = smart_node("B", true);
+        let group = learning_group("smart", vec![a.clone(), b.clone()], &manager);
+        let other = learning_group("other", vec![a, b], &manager);
+        manager
+            .report_delay("A", true, Some(Duration::from_millis(10)))
+            .await;
+        manager
+            .report_delay("B", true, Some(Duration::from_millis(50)))
+            .await;
+        let session = Session::default();
+        let capture = |g| PinnedOutbound::capture(g, &session);
+        let pending = capture(group.clone()).await.unwrap();
+        for _ in 0..2 {
+            let pinned = capture(group.clone()).await.unwrap();
+            assert_eq!(pinned.handler.name(), "A");
+            pinned
+                .feedback
+                .failure(&io::ErrorKind::ConnectionReset.into());
+        }
+        assert_eq!(pending.handler.name(), "A");
+        assert_eq!(capture(group.clone()).await.unwrap().handler.name(), "B");
+        assert_eq!(capture(other).await.unwrap().handler.name(), "A");
+        let udp = Session {
+            network: crate::session::Network::Udp,
+            ..Session::default()
+        };
+        assert_eq!(
+            PinnedOutbound::capture(group.clone(), &udp)
+                .await
+                .unwrap()
+                .handler
+                .name(),
+            "A"
+        );
+        assert!(manager.alive("A").await);
+        assert_eq!(manager.delay_history("A").await.len(), 1);
+        tokio::time::advance(Duration::from_secs(31)).await;
+        assert_eq!(capture(group).await.unwrap().handler.name(), "A");
+    }
+
+    #[tokio::test]
+    async fn smart_live_udp_does_not_promote_a_tcp_only_member() {
+        let manager = ProxyManager::new(Arc::new(NoopResolver), None);
+        let group = learning_group(
+            "smart",
+            vec![smart_node("A", true), smart_node("B", false)],
+            &manager,
+        );
+        manager
+            .report_delay("A", true, Some(Duration::from_millis(10)))
+            .await;
+        manager
+            .report_delay("B", true, Some(Duration::from_millis(20)))
+            .await;
+        let udp = Session {
+            network: crate::session::Network::Udp,
+            ..Session::default()
+        };
+        for _ in 0..6 {
+            let pinned = PinnedOutbound::capture(group.clone(), &udp).await.unwrap();
+            assert_eq!(pinned.handler.name(), "A");
+            pinned.feedback.success(Duration::from_millis(100));
+        }
+    }
+
+    #[tokio::test]
+    async fn smart_live_udp_skips_a_pool_with_no_udp_members() {
+        use crate::proxy::group::loadbalance;
+        let manager = ProxyManager::new(Arc::new(NoopResolver), None);
+        let pool: AnyOutboundHandler = Arc::new(loadbalance::Handler::new(
+            loadbalance::HandlerOptions {
+                name: "pool".into(),
+                udp: true,
+                strategy: LoadBalanceStrategy::RoundRobin,
+                ..Default::default()
+            },
+            vec![provider_for(vec![
+                smart_node("B", false),
+                smart_node("C", false),
+            ])],
+            manager.clone(),
+        ));
+        let manual = Handler::new(
+            HandlerOptions {
+                name: "manual".into(),
+                udp: true,
+                ..Default::default()
+            },
+            vec![provider_for(vec![smart_node("F", false)])],
+            None,
+        )
+        .await;
+        let nested = learning_group(
+            "child",
+            vec![
+                smart_node("D", false),
+                smart_node("E", true),
+                Arc::new(manual),
+            ],
+            &manager,
+        );
+        manager.report_alive("E", false).await;
+        let group = learning_group(
+            "smart",
+            vec![smart_node("A", true), pool, nested],
+            &manager,
+        );
+        let udp = Session {
+            network: crate::session::Network::Udp,
+            ..Session::default()
+        };
+        for _ in 0..6 {
+            let pinned = PinnedOutbound::capture(group.clone(), &udp).await.unwrap();
+            assert_eq!(pinned.handler.name(), "A");
+            pinned.feedback.success(Duration::from_millis(400));
+        }
+        manager.report_alive("E", true).await;
+        let pinned = PinnedOutbound::capture(group, &udp).await.unwrap();
+        assert_eq!(pinned.handler.name(), "E");
+    }
+
+    #[tokio::test]
+    async fn smart_live_udp_rechecks_nested_health_on_reuse() {
+        let manager = ProxyManager::new(Arc::new(NoopResolver), None);
+        let child = learning_group(
+            "child",
+            vec![smart_node("E", true), smart_node("D", false)],
+            &manager,
+        );
+        let parent =
+            learning_group("parent", vec![child, smart_node("A", true)], &manager);
+        let udp = Session {
+            network: crate::session::Network::Udp,
+            ..Session::default()
+        };
+        let first =
+            PinnedOutbound::capture_for_udp_packet(parent.clone(), &udp, None)
+                .await
+                .unwrap();
+        assert_eq!(first.handler.name(), "E");
+        let active = first.feedback.udp_choices();
+        manager.report_alive("E", false).await;
+        let next =
+            PinnedOutbound::capture_for_udp_packet(parent, &udp, active.as_deref())
+                .await
+                .unwrap();
+        assert_eq!(next.handler.name(), "A");
+    }
+
+    #[tokio::test]
+    async fn smart_live_udp_rechecks_sticky_health_without_advancing_rotation() {
+        use crate::proxy::group::loadbalance;
+        let manager = ProxyManager::new(Arc::new(NoopResolver), None);
+        let pool = Arc::new(loadbalance::Handler::new(
+            loadbalance::HandlerOptions {
+                name: "sticky".into(),
+                udp: true,
+                strategy: LoadBalanceStrategy::StickySession,
+                ..Default::default()
+            },
+            vec![provider_for(vec![
+                smart_node("D", false),
+                smart_node("E", true),
+            ])],
+            manager.clone(),
+        ));
+        manager.report_alive("E", false).await;
+        let group =
+            learning_group("smart", vec![smart_node("A", true), pool], &manager);
+        let udp = Session {
+            network: crate::session::Network::Udp,
+            ..Session::default()
+        };
+        for _ in 0..5 {
+            let pinned = PinnedOutbound::capture(group.clone(), &udp).await.unwrap();
+            assert_eq!(pinned.handler.name(), "A");
+            pinned.feedback.success(Duration::from_millis(400));
+        }
+    }
+
+    #[tokio::test]
+    async fn smart_live_udp_keeps_a_healthy_association_across_the_slow_threshold() {
+        let manager = ProxyManager::new(Arc::new(NoopResolver), None);
+        let group = learning_group(
+            "smart",
+            vec![smart_node("A", true), smart_node("B", true)],
+            &manager,
+        );
+        let udp = Session {
+            network: crate::session::Network::Udp,
+            ..Session::default()
+        };
+        let mut active = None;
+        for _ in 0..4 {
+            let pinned =
+                PinnedOutbound::capture_for_udp_packet(group.clone(), &udp, None)
+                    .await
+                    .unwrap();
+            assert_eq!(pinned.handler.name(), "A");
+            active = pinned.feedback.udp_choices();
+            pinned.feedback.success(Duration::from_millis(400));
+        }
+        let next = |previous| {
+            PinnedOutbound::capture_for_udp_packet(group.clone(), &udp, previous)
+        };
+        assert_eq!(next(None).await.unwrap().handler.name(), "B");
+        assert_eq!(next(active.as_deref()).await.unwrap().handler.name(), "A");
+        manager.report_alive("A", false).await;
+        assert_eq!(next(active.as_deref()).await.unwrap().handler.name(), "B");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn smart_live_udp_skips_tcp_only_manual_choice_without_waking_it() {
+        let manager = ProxyManager::new(Arc::new(NoopResolver), None);
+        let source =
+            provider_for(vec![smart_node("B", false), smart_node("C", true)]);
+        let manual = Arc::new(
+            Handler::new(
+                HandlerOptions {
+                    name: "manual".into(),
+                    udp: true,
+                    ..Default::default()
+                },
+                vec![source.clone()],
+                None,
+            )
+            .await,
+        );
+        let group = learning_group(
+            "smart",
+            vec![smart_node("A", true), manual.clone()],
+            &manager,
+        );
+        let udp = Session {
+            network: crate::session::Network::Udp,
+            ..Session::default()
+        };
+        let capture = || PinnedOutbound::capture(group.clone(), &udp);
+        for _ in 0..5 {
+            let pinned = capture().await.unwrap();
+            assert_eq!(pinned.handler.name(), "A");
+            pinned.feedback.success(Duration::from_millis(400));
+        }
+        assert_eq!(source.read().await.touches.load(Ordering::Relaxed), 0);
+        manual.select("C").await.unwrap();
+        assert_eq!(capture().await.unwrap().handler.name(), "C");
+        assert_eq!(source.read().await.touches.load(Ordering::Relaxed), 1);
+        manual.select("B").await.unwrap();
+        tokio::time::advance(Duration::from_secs(301)).await;
+        assert_eq!(capture().await.unwrap().handler.name(), "A");
+        assert_eq!(source.read().await.touches.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test]

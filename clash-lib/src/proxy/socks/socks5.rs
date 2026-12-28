@@ -123,6 +123,9 @@ pub(crate) async fn client_handshake(
         } else {
             "unknown error"
         };
+        if request[1] == response_code::FAILURE {
+            return Err(new_io_error(super::ServerFailure(message)));
+        }
         return Err(new_io_error(format!(
             "SOCKS5 request failed with {message}"
         )));

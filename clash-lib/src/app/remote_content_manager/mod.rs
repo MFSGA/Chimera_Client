@@ -70,7 +70,7 @@ tokio::task_local! {
 }
 
 // A parent group's health check is not user traffic for a nested lazy group.
-fn probing() -> bool {
+pub(crate) fn probing() -> bool {
     PROBING.try_with(|_| ()).is_ok()
 }
 
@@ -209,7 +209,7 @@ impl ProxyManager {
                         .unwrap_or_else(|| s.alive.load(Ordering::Relaxed))
                 }),
                 adjusted_delay,
-                penalty,
+                penalty: u32::from(penalty),
             });
         }
         candidates

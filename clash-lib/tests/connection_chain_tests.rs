@@ -1622,6 +1622,92 @@ async fn socks5_udp_outbound_roundtrip_is_queryable_from_path_explain() {
 
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial]
+async fn smart_learns_only_from_the_pinned_proxy_and_never_replays_a_failed_dial() {
+    let a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_port = available_port();
+    let socks_port = available_port();
+    let temp = tempfile::tempdir().unwrap();
+    let config = format!(
+        r#"allow-lan: false
+bind-address: 127.0.0.1
+socks-port: {socks_port}
+mode: rule
+log-level: error
+mmdb: null
+external-controller: 127.0.0.1:{api_port}
+secret: clash-rs
+proxies:
+  - {{name: A, type: socks5, server: 127.0.0.1, port: {}}}
+  - {{name: B, type: socks5, server: 127.0.0.1, port: {}}}
+proxy-groups:
+  - {{name: SMART, type: smart, interval: 0, proxies: [A, B]}}
+  - {{name: MANUAL, type: select, proxies: [SMART, B]}}
+rules:
+  - MATCH,MANUAL
+"#,
+        a.local_addr().unwrap().port(),
+        b.local_addr().unwrap().port()
+    );
+    let _client = ClashInstance::start(
+        Options {
+            config: Config::Str(config),
+            cwd: Some(temp.path().to_string_lossy().into_owned()),
+            rt: None,
+            log_file: None,
+            config_path: None,
+        },
+        vec![api_port, socks_port],
+    )
+    .unwrap();
+    wait_for_initial_network_recovery(api_port).await;
+    // Explicit policy and destination refusals must not train. Two general
+    // server failures change only the next connection, not the current one.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        for (code, next) in [(2, "A"), (5, "A"), (1, "A"), (1, "B"), (0, "B")] {
+            let (mut client, status) =
+                socks5_connect_with_status(socks_port, api_port).await;
+            assert_eq!(status, 0);
+            let (mut upstream, _) = if code == 0 {
+                b.accept().await
+            } else {
+                a.accept().await
+            }
+            .unwrap();
+            let mut hello = [0; 3];
+            upstream.read_exact(&mut hello).await.unwrap();
+            assert_eq!(hello, [5, 1, 0]);
+            upstream.write_all(&[5, 0]).await.unwrap();
+            let mut request = [0; 10];
+            upstream.read_exact(&mut request).await.unwrap();
+            assert_eq!(&request[..4], &[5, 1, 0, 1]);
+            assert_eq!(&request[8..], &api_port.to_be_bytes());
+            upstream
+                .write_all(&[5, code, 0, 1, 127, 0, 0, 1, 0, 1])
+                .await
+                .unwrap();
+            let mut byte = [0];
+            if code == 0 {
+                upstream.write_all(b"B").await.unwrap();
+                client.read_exact(&mut byte).await.unwrap();
+                assert_eq!(byte, *b"B");
+            } else {
+                assert_eq!(client.read(&mut byte).await.unwrap(), 0);
+            }
+            let proxies = get_api_json(api_port, "/proxies").await;
+            let groups = &proxies["proxies"];
+            assert_eq!(groups["SMART"]["now"], next);
+            assert_eq!(groups["MANUAL"]["now"], "SMART");
+            assert_eq!(groups["A"]["alive"], true);
+            assert_eq!(groups["A"]["history"], serde_json::json!([]));
+        }
+    })
+    .await
+    .expect("unexpected selection or replay");
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[serial_test::serial]
 async fn smart_relay_dials_the_udp_member_checked_during_capture() {
     udp_outbound_roundtrip(true).await;
 }
