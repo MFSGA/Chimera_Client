@@ -20,6 +20,7 @@ export const queryKeys = {
   network: {
     status: (apiUrl?: string) => [...controller(apiUrl), 'network-status'] as const,
     paths: (apiUrl?: string) => [...controller(apiUrl), 'network-effective-paths'] as const,
+    decision: (id: string) => [...controller(), 'network-path-decision', id] as const,
     decisions: (apiUrl?: string) => [...controller(apiUrl), 'network-path-decisions'] as const,
     pathPreference: (apiUrl?: string) => [...controller(apiUrl), 'network-path-preference'] as const,
   },

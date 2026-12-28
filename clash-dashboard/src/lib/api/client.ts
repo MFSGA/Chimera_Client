@@ -9,6 +9,15 @@ export function captureApiSettings(): ApiSettingsSnapshot {
   return { baseUrl: getApiUrl(), secret: getSecret() };
 }
 
+export class ApiError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
 // HTTP client
 export async function request<T>(
   path: string,
@@ -42,7 +51,7 @@ export async function request<T>(
         if (text.trim()) message = text.trim();
       }
     } catch { /* ignore */ }
-    throw new Error(message);
+    throw new ApiError(response.status, message);
   }
 
   if (response.status === 204) {

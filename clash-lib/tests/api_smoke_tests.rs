@@ -366,3 +366,29 @@ async fn tun_readback_tracks_reload_and_failed_controller_replacement() {
         false
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+#[serial_test::serial]
+async fn diagnostic_reads_require_auth_and_distinguish_missing_evidence() {
+    let (_clash, api_port) = start_client();
+    let missing =
+        "/runtime/network/path-decision/00000000-0000-0000-0000-000000000000";
+    for path in [missing, "/dns/health"] {
+        assert_eq!(
+            get(api_port, path, false).await.status(),
+            http::StatusCode::UNAUTHORIZED
+        );
+    }
+    assert_eq!(
+        get(api_port, missing, true).await.status(),
+        http::StatusCode::NOT_FOUND
+    );
+    let response = get(api_port, "/dns/health", true).await;
+    assert_eq!(response.status(), http::StatusCode::OK);
+    assert_eq!(
+        response_json(response).await,
+        serde_json::json!({
+            "enabled": false, "status": "disabled", "passive": true, "groups": []
+        })
+    );
+}

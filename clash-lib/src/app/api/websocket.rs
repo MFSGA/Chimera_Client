@@ -11,28 +11,35 @@ use axum::{
     routing::get,
 };
 use serde_json::json;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 use crate::app::api::{
     AppState,
     handlers::{
-        connection::GetConnectionsQuery, flows::ws_handle as flows_ws_handle,
+        connection::GetConnectionsQuery, flows::ws_handle as flows_ws_handle, logs,
         memory::GetMemoryResponse,
     },
 };
 
-pub fn routes(state: Arc<AppState>) -> Router<Arc<AppState>> {
+pub fn routes(
+    state: Arc<AppState>,
+    shutdown: CancellationToken,
+) -> Router<Arc<AppState>> {
     Router::new()
         .route("/connections", get(connections))
         .route("/traffic", get(traffic))
         .route("/memory", get(memory))
-        .route("/logs", get(log))
+        .route("/logs", get(logs::handle))
         .route("/flows", get(flows_ws_handle))
+        // An upgraded socket can outlive its listener, even after a secret change.
+        .layer(axum::Extension(shutdown))
         .with_state(state)
 }
 
 pub async fn connections(
     ws: WebSocketUpgrade,
+    axum::Extension(shutdown): axum::Extension<CancellationToken>,
     State(state): State<Arc<AppState>>,
     query: Query<GetConnectionsQuery>,
 ) -> impl IntoResponse {
@@ -66,11 +73,16 @@ pub async fn connections(
     };
 
     ws.on_failed_upgrade(|err| warn!("ws upgrade error: {}", err))
-        .on_upgrade(async move |socket| callback(socket).await)
+        .on_upgrade(async move |socket| {
+            // Upgraded sockets outlive the HTTP listener on reload. Retire
+            // this stream with its controller and statistics manager.
+            shutdown.run_until_cancelled(callback(socket)).await;
+        })
 }
 
 pub async fn traffic(
     ws: WebSocketUpgrade,
+    axum::Extension(shutdown): axum::Extension<CancellationToken>,
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
     let callback = async move |mut socket: WebSocket| {
@@ -98,11 +110,14 @@ pub async fn traffic(
     };
 
     ws.on_failed_upgrade(|err| warn!("ws upgrade error: {}", err))
-        .on_upgrade(async move |socket| callback(socket).await)
+        .on_upgrade(async move |socket| {
+            shutdown.run_until_cancelled(callback(socket)).await;
+        })
 }
 
 pub async fn memory(
     ws: WebSocketUpgrade,
+    axum::Extension(shutdown): axum::Extension<CancellationToken>,
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
     let callback = async move |mut socket: WebSocket| {
@@ -139,29 +154,7 @@ pub async fn memory(
     };
 
     ws.on_failed_upgrade(|err| warn!("ws upgrade error: {}", err))
-        .on_upgrade(async move |socket| callback(socket).await)
-}
-
-pub async fn log(
-    ws: WebSocketUpgrade,
-    State(state): State<Arc<AppState>>,
-) -> impl IntoResponse {
-    ws.on_failed_upgrade(|err| warn!("ws upgrade error: {}", err))
-        .on_upgrade(move |mut socket| async move {
-            let mut rx = state.log_source_tx.subscribe();
-            while let Ok(evt) = rx.recv().await {
-                let body = match serde_json::to_string(&evt) {
-                    Ok(body) => body,
-                    Err(err) => {
-                        warn!("failed to serialize log event: {}", err);
-                        continue;
-                    }
-                };
-
-                if let Err(err) = socket.send(Message::Text(body.into())).await {
-                    warn!("ws send error: {}", err);
-                    break;
-                }
-            }
+        .on_upgrade(async move |socket| {
+            shutdown.run_until_cancelled(callback(socket)).await;
         })
 }

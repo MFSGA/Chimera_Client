@@ -1,9 +1,11 @@
-import { useState } from 'react';
+import { Fragment, useState } from 'react';
 import { useMutation } from '@tanstack/react-query';
 import { closeAllConnections, closeConnection } from '@/lib/api/connections';
 import { getWsUrl } from '@/lib/api/client';
+import { ConnectionExplanation } from './ConnectionExplanation';
+import { useApiSettingsRevision } from '@/hooks/useApiSettingsRevision';
 import { useWebSocket } from '@/hooks/useWebSocket';
-import { X, Trash2, Search, ArrowUp, ArrowDown, Activity } from 'lucide-react';
+import { X, Trash2, Search, ArrowUp, ArrowDown, Activity, Route } from 'lucide-react';
 import type { ConnectionsData, Connection } from '@/lib/api/types/connections';
 
 function formatBytes(bytes: number): string {
@@ -32,10 +34,17 @@ function IconBadge({ bg, children }: { bg: string; children: React.ReactNode }) 
 
 export function Connections() {
   const [search, setSearch] = useState('');
+  const revision = useApiSettingsRevision();
+  const [selected, setSelected] = useState<{ id: string; revision: number } | null>(null);
   const wsUrl = getWsUrl('/ws/connections');
-  const { lastMessage } = useWebSocket<ConnectionsData>(wsUrl);
+  const { lastMessage, readyState } = useWebSocket<ConnectionsData>(wsUrl, { clearOnDisconnect: true });
 
   const connections = lastMessage?.connections ?? [];
+  // Never replay a previous selection after a reconnect or controller switch.
+  const expanded = selected?.revision === revision && readyState === 'OPEN' ? selected.id : null;
+  if (selected && (!expanded || !connections.some(conn => conn.id === expanded))) {
+    setSelected(null);
+  }
   const downloadTotal = lastMessage?.downloadTotal ?? 0;
   const uploadTotal = lastMessage?.uploadTotal ?? 0;
 
@@ -119,7 +128,10 @@ export function Connections() {
           aria-label="Filter connections by host, rule, or chain"
           placeholder="Filter by host, rule, chain…"
           value={search}
-          onChange={(e) => setSearch(e.target.value)}
+          onChange={(e) => {
+            setSelected(null);
+            setSearch(e.target.value);
+          }}
           className="w-full pl-10 pr-4 py-2.5 rounded-xl text-[15px] focus:outline-none transition-shadow"
           style={{
             background: 'var(--color-input-bg)',
@@ -155,46 +167,67 @@ export function Connections() {
               </tr>
             ) : (
               filtered.map((conn: Connection) => (
-                <tr
-                  key={conn.id}
-                  className="group transition-colors"
-                  style={{ borderBottom: '1px solid var(--color-separator-subtle)' }}
-                >
-                  <td className="px-4 py-3">
-                    <div className="text-[15px] font-medium truncate" style={{ color: 'var(--color-text-primary)' }}>
-                      {conn.metadata.host || conn.metadata.destinationIP}
-                      {conn.metadata.destinationPort && `:${conn.metadata.destinationPort}`}
-                    </div>
-                    {conn.metadata.process && (
-                      <div className="text-[11px] truncate" style={{ color: 'var(--color-text-tertiary)' }}>{conn.metadata.process}</div>
-                    )}
-                  </td>
-                  <td className="px-4 py-3 text-[12px] truncate" style={{ color: '#0071e3' }}>
-                    {conn.metadata.asn || '—'}
-                  </td>
-                  <td className="px-4 py-3 font-mono whitespace-nowrap text-[13px]" style={{ color: 'var(--color-text-tertiary)' }}>
-                    {conn.metadata.network}/{conn.metadata.type}
-                  </td>
-                  <td className="px-4 py-3 text-[13px] truncate" style={{ color: 'var(--color-text-secondary)' }}>
-                    {conn.rule}{conn.rulePayload && ` (${conn.rulePayload})`}
-                  </td>
-                  <td className="px-4 py-3 text-[13px] truncate" style={{ color: 'var(--color-text-tertiary)' }}>
-                    {conn.chains?.join(' → ')}
-                  </td>
-                  <td className="px-4 py-3 text-right text-[13px] font-mono" style={{ color: '#0071e3' }}>{formatBytes(conn.upload)}</td>
-                  <td className="px-4 py-3 text-right text-[13px] font-mono" style={{ color: '#34c759' }}>{formatBytes(conn.download)}</td>
-                  <td className="px-4 py-3 text-right text-[13px] font-mono" style={{ color: 'var(--color-text-tertiary)' }}>{formatDuration(conn.start)}</td>
-                  <td className="px-4 py-3">
-                    <button
-                      onClick={() => closeOneMutation.mutate(conn.id)}
-                      aria-label={`Close connection to ${conn.metadata.host || conn.id}`}
-                      className="p-1 rounded-lg opacity-0 group-hover:opacity-100 transition-opacity"
-                      style={{ color: '#ff3b30' }}
-                    >
-                      <X size={13} />
-                    </button>
-                  </td>
-                </tr>
+                <Fragment key={conn.id}>
+                  <tr
+                    className="group transition-colors"
+                    style={{ borderBottom: '1px solid var(--color-separator-subtle)' }}
+                  >
+                    <td className="px-4 py-3">
+                      <div className="text-[15px] font-medium truncate" style={{ color: 'var(--color-text-primary)' }}>
+                        {conn.metadata.host || conn.metadata.destinationIP}
+                        {conn.metadata.destinationPort && `:${conn.metadata.destinationPort}`}
+                      </div>
+                      <div className="flex items-center gap-2 text-[11px]">
+                        <button
+                          type="button"
+                          aria-label={`Explain route to ${conn.metadata.host || conn.metadata.destinationIP || conn.id} from port ${conn.metadata.sourcePort}`}
+                          disabled={readyState !== 'OPEN'}
+                          aria-expanded={expanded === conn.id}
+                          onClick={() => setSelected(expanded === conn.id ? null : { id: conn.id, revision })}
+                          className="inline-flex shrink-0 items-center gap-1 py-1 font-medium text-[#0071e3] hover:underline"
+                        >
+                          <Route size={12} aria-hidden="true" />
+                          {expanded === conn.id ? 'Hide route' : 'Explain route'}
+                        </button>
+                        {conn.metadata.process && (
+                          <span className="truncate" style={{ color: 'var(--color-text-tertiary)' }}>{conn.metadata.process}</span>
+                        )}
+                      </div>
+                    </td>
+                    <td className="px-4 py-3 text-[12px] truncate" style={{ color: '#0071e3' }}>
+                      {conn.metadata.asn || '—'}
+                    </td>
+                    <td className="px-4 py-3 font-mono whitespace-nowrap text-[13px]" style={{ color: 'var(--color-text-tertiary)' }}>
+                      {conn.metadata.network}/{conn.metadata.type}
+                    </td>
+                    <td className="px-4 py-3 text-[13px] truncate" style={{ color: 'var(--color-text-secondary)' }}>
+                      {conn.rule}{conn.rulePayload && ` (${conn.rulePayload})`}
+                    </td>
+                    <td className="px-4 py-3 text-[13px] truncate" style={{ color: 'var(--color-text-tertiary)' }}>
+                      {conn.chains?.join(' → ')}
+                    </td>
+                    <td className="px-4 py-3 text-right text-[13px] font-mono" style={{ color: '#0071e3' }}>{formatBytes(conn.upload)}</td>
+                    <td className="px-4 py-3 text-right text-[13px] font-mono" style={{ color: '#34c759' }}>{formatBytes(conn.download)}</td>
+                    <td className="px-4 py-3 text-right text-[13px] font-mono" style={{ color: 'var(--color-text-tertiary)' }}>{formatDuration(conn.start)}</td>
+                    <td className="px-4 py-3">
+                      <button
+                        onClick={() => closeOneMutation.mutate(conn.id)}
+                        aria-label={`Close connection to ${conn.metadata.host || conn.id}`}
+                        className="p-1 rounded-lg opacity-0 group-hover:opacity-100 transition-opacity"
+                        style={{ color: '#ff3b30' }}
+                      >
+                        <X size={13} />
+                      </button>
+                    </td>
+                  </tr>
+                  {expanded === conn.id && (
+                    <tr>
+                      <td colSpan={9} className="p-0" style={{ background: 'var(--color-fill-subtle)' }}>
+                        <ConnectionExplanation id={conn.id} />
+                      </td>
+                    </tr>
+                  )}
+                </Fragment>
               ))
             )}
           </tbody>

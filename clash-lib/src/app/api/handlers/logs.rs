@@ -7,6 +7,7 @@ use axum::{
     response::IntoResponse,
 };
 use serde::Deserialize;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 use crate::{app::api::AppState, config::def::LogLevel};
@@ -17,6 +18,7 @@ pub struct GetLogsQuery {
 }
 
 pub async fn handle(
+    axum::Extension(shutdown): axum::Extension<CancellationToken>,
     State(state): State<Arc<AppState>>,
     q: Query<GetLogsQuery>,
     req: Request<Body>,
@@ -32,10 +34,8 @@ pub async fn handle(
         }
     };
 
-    ws.on_failed_upgrade(|err| {
-        warn!("ws upgrade error: {}", err);
-    })
-    .on_upgrade(move |mut socket| async move {
+    let closing = shutdown.clone();
+    let callback = async move |mut socket: axum::extract::ws::WebSocket| {
         let mut rx = state.log_source_tx.subscribe();
         let level = q.level.unwrap_or(LogLevel::Info);
 
@@ -49,6 +49,10 @@ pub async fn handle(
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             };
 
+            // A busy receiver can process multiple events in one poll.
+            if closing.is_cancelled() {
+                break;
+            }
             if !should_send(event.level, level) {
                 continue;
             }
@@ -66,7 +70,18 @@ pub async fn handle(
                 break;
             }
         }
-    })
+    };
+
+    ws.on_failed_upgrade(|err| warn!("ws upgrade error: {}", err))
+        .on_upgrade(async move |socket| {
+            // Controllers share the log sender. Prefer shutdown if a new
+            // controller's first event arrives before this task resumes.
+            tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => {}
+                _ = callback(socket) => {}
+            }
+        })
 }
 
 fn should_send(event: LogLevel, threshold: LogLevel) -> bool {
