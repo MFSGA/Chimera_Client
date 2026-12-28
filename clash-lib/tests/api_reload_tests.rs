@@ -442,14 +442,20 @@ async fn failed_reload_keeps_existing_runtime_available() {
     std::fs::create_dir_all(&temp_dir).expect("failed to create temp dir");
 
     let initial_config = temp_dir.join("initial.yaml");
-    let invalid_config = temp_dir.join("invalid-interface.yaml");
+    let invalid_config = temp_dir.join("invalid-network.yaml");
     write_config(&initial_config, api_port, socks_port, "global");
     write_config_with_extra(
         &invalid_config,
         api_port,
         socks_port,
         "rule",
-        "interface-name: __chimera_missing_interface__\n",
+        // The runtime interface check is compiled with the TUN backend.
+        // Without it, request a TUN that cannot be started by this build.
+        if cfg!(feature = "tun") {
+            "interface-name: __chimera_missing_interface__\n"
+        } else {
+            "tun: {enable: true}\n"
+        },
     );
 
     let cwd = temp_dir.clone();
@@ -473,7 +479,7 @@ async fn failed_reload_keeps_existing_runtime_available() {
         .method(http::Method::PUT)
         .header(hyper::header::CONTENT_TYPE, "application/json")
         .body(Full::new(Bytes::from(
-            "{\"path\":\"invalid-interface.yaml\"}",
+            "{\"path\":\"invalid-network.yaml\"}",
         )))
         .expect("failed to build PUT request");
     let put_response = send_http_request(configs_url.parse().unwrap(), put_request)
@@ -493,6 +499,9 @@ async fn failed_reload_keeps_existing_runtime_available() {
         .await
         .expect("active API stopped after failed reload");
     assert_eq!(response.status(), http::StatusCode::OK);
+    let body = response.collect().await.unwrap().to_bytes();
+    let config: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(config["mode"], "global");
     wait_port_ready(socks_port);
 
     assert!(clash_lib::shutdown());
