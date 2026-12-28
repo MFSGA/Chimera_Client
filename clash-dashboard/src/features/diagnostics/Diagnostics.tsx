@@ -8,10 +8,13 @@ import { formatBytes } from '@/features/flows/flowModel';
 import { useApiSettingsRevision } from '@/hooks/useApiSettingsRevision';
 import { captureApiSettings } from '@/lib/api/client';
 import { useInitialFlow } from '@/lib/diagnosticLink';
-import { attributeSnapshot, snapshotLifetime } from './attribution';
+import { attributeSnapshot, snapshotLifetime, type Round } from './attribution';
 import { diagnose, type FlowDetail } from './diagnose';
 import { contextNote, labels, sameRuntime, timeline, type Overview } from './overview';
 import { ProbeComparison } from './ProbeComparison';
+import { ReportPreview } from './ReportPreview';
+import { SmartPreview } from './SmartPreview';
+import type { SmartDecision } from './smart';
 import { failure, readDetail, readOverview } from './read';
 
 const time = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit' });
@@ -74,12 +77,16 @@ function Capture({ ticket }: { ticket?: unknown }) {
   const [outdated, setOutdated] = useState(false);
   const [problem, setProblem] = useState<string>();
   const [selection, setSelection] = useState<Selection>();
+  const [rounds, setRounds] = useState<Round[]>([]);
+  const [decision, setDecision] = useState<SmartDecision>();
   const pending = useRef<AbortController | null>(null);
 
   const discard = useCallback((message: string) => {
     pending.current?.abort();
     setSnapshot(undefined);
     setSelection(undefined);
+    setRounds([]);
+    setDecision(undefined);
     setProblem(message);
   }, []);
 
@@ -145,7 +152,10 @@ function Capture({ ticket }: { ticket?: unknown }) {
           <p className="leading-relaxed">{[...assessment.evidence, assessment.next].join(' ')}</p>
           <p className="text-xs">{assessment.limit}</p>
         </section>
-        <ProbeComparison settings={settings} snapshot={snapshot} discard={discard} />
+        <SmartPreview settings={settings} snapshot={snapshot} discard={discard} decision={decision} onDecision={setDecision} />
+        <ProbeComparison settings={settings} snapshot={snapshot} discard={discard} onResults={setRounds} />
+        <ReportPreview key={rounds[0]?.result.requestId ?? 'snapshot'} snapshot={snapshot} rounds={rounds}
+          decision={decision} detail={selection?.detail} />
       </>}
       <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]">
         <section className="liquid-glass-card min-w-0 overflow-hidden rounded-xl">

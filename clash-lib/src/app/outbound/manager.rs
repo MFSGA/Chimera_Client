@@ -266,7 +266,7 @@ impl OutboundManager {
         self.registry.read().await.get(name).cloned()
     }
 
-    /// Read only the names of eligible static leaves. Do not serialize
+    /// Read only the names matching a diagnostic filter. Do not serialize
     /// /proxies, touch a lazy provider or read a group's selected member.
     pub(crate) async fn probe_names(
         &self,

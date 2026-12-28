@@ -2,6 +2,7 @@ import { Button } from '@/components/ui/button';
 import type { Round } from './attribution';
 import { recommend } from './backup';
 import type { Overview } from './overview';
+import { currentMember } from './probeScope';
 
 interface Props {
   snapshot: Overview;
@@ -11,19 +12,22 @@ interface Props {
   prepare: (names: string[]) => void;
 }
 
-export function BackupAdvice({ snapshot, rounds, reference, setReference, prepare }: Props) {
-  const { candidates, reason } = recommend(snapshot, rounds, reference);
+export function BackupAdvice({ snapshot, rounds, reference: selectedReference, setReference, prepare }: Props) {
+  const { candidates, reason } = recommend(snapshot, rounds, selectedReference);
   const { names, result } = rounds[0];
+  const current = currentMember(result);
+  const reference = current === 'DIRECT' ? undefined : current ?? selectedReference;
   const shortlist = reference === undefined ? candidates.slice(0, 2).map(c => c.name)
     : candidates.length ? [reference, candidates[0].name] : [];
 
   return (
     <section aria-label="Backup recommendation" className="min-w-0 space-y-2.5 border-t border-(--color-separator) pt-3">
       <div className="flex flex-wrap items-center justify-between gap-1">
-        <h3 className="font-semibold text-(--color-text-primary)">Backup recommendation</h3>
-        <span className="text-xs">{result.target} · TLS 443</span>
+        <h3 className="font-semibold text-(--color-text-primary)">{current ? 'Backup recommendation' : 'Compared paths'}</h3>
+        <span className="break-all text-xs">{result.target} · {result.serviceId ? 'HTTPS HEAD' : 'TLS 443'}</span>
       </div>
-      {!!names.length && <div role="group" aria-label="Reference proxy" className="flex flex-wrap items-center gap-1.5">
+      {current ? <p className="text-xs">Reference at capture · <bdi className="break-all font-medium text-(--color-text-primary)">{current}</bdi></p>
+        : !!names.length && <div role="group" aria-label="Reference proxy" className="flex flex-wrap items-center gap-1.5">
         <span className="mr-1 text-xs">Reference proxy</span>
         {[undefined, ...names].map(name => (
           <button
@@ -54,7 +58,8 @@ export function BackupAdvice({ snapshot, rounds, reference, setReference, prepar
           ))}
         </ol>
         <p className="text-xs leading-relaxed">
-          Only this round’s TLS passes qualify. Recent consistency comes before median successful check time.
+          {result.chain && 'Only full chains count. '}{result.serviceId
+            ? 'A matching response below HTTP 400 is required.' : 'Only this round’s TLS passes qualify.'} Recent consistency comes before median successful check time.
           {' '}Up to 8 rounds within 2 minutes. No route changes.
         </p>
         {shortlist.length > 0 && shortlist.length < names.length && (

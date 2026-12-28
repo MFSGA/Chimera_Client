@@ -1,5 +1,6 @@
 import { labels, sameRuntime, type Overview } from './overview.ts';
-import { isComparison, nextCheck, type Comparison, type ProbeRequest } from './probe.ts';
+import { copyStep, isComparison, nextCheck, type Comparison, type ProbeRequest } from './probe.ts';
+import { copyScope, sameScope, type Service } from './probeScope.ts';
 
 const windowMs = 120_000;
 export const snapshotLifetime = 300_000;
@@ -11,23 +12,25 @@ export interface Round {
 
 // The controller has its own clock. Compare its timestamps with one another.
 // The page separately expires the whole snapshot on a local timer.
-export function recordRound(snapshot: Overview, history: readonly Round[], sent: ProbeRequest, reply: unknown): Round[] | undefined {
-  if (!sameRuntime(snapshot, sent) || !isComparison(reply, sent)) return;
+export function recordRound(snapshot: Overview, history: readonly Round[], sent: ProbeRequest, reply: unknown, service?: Service): Round[] | undefined {
+  if (!sameRuntime(snapshot, sent) || !isComparison(reply, sent, service)) return;
   const at = reply.startedAtMs;
   if (at < snapshot.capturedAtMs || at - snapshot.capturedAtMs > snapshotLifetime
     || (history.length && at <= history[0].result.startedAtMs)
     || history.some(r => r.result.requestId === reply.requestId)) return;
   const prior = history.slice(0, 7).filter(({ result }) => sameRuntime(snapshot, result)
+    && sameScope(result, sent) && result.serviceId === sent.serviceId
     && result.startedAtMs >= at - windowMs && result.startedAtMs < at);
   // Keep only the known fields. Future controller extensions may carry raw
   // errors or large payloads that do not belong in the in-memory sample.
   const { instanceId, configVersion, policyVersion, networkVersion, target, requestId } = sent;
-  const step = <T extends string>({ status, elapsedMs }: { status: T; elapsedMs: number }) => ({ status, elapsedMs });
   const result: Comparison = {
     schemaVersion: 1, instanceId, configVersion, policyVersion, networkVersion, target, requestId,
-    startedAtMs: at, elapsedMs: reply.elapsedMs, dns: step(reply.dns), direct: step(reply.direct),
-    proxies: reply.proxies.map(p => step(p)),
+    ...copyScope(sent), ...(service && { serviceId: service.id }),
+    startedAtMs: at, elapsedMs: reply.elapsedMs, dns: copyStep(reply.dns), direct: copyStep(reply.direct),
+    proxies: reply.proxies.map(copyStep),
   };
+  if (reply.chainResults) result.chainResults = reply.chainResults.map(({ diagnosis, path }) => ({ diagnosis, path: copyStep(path) }));
   return [{ result, names: [...sent.proxies] }, ...prior];
 }
 
@@ -132,6 +135,7 @@ export function attributeTarget(snapshot: Overview, rounds: readonly Round[]): F
   const evidence: string[] = [];
   const weakDns = ['degraded', 'unavailable'].includes(snapshot.dnsStatus);
   const conflict = (weakDns && local) || (snapshot.dnsStatus === 'healthy' && !local && dns !== 'blocked');
+  if (result.chainResults || result.serviceId) return attributeExtended(snapshot, result);
   if (conflict) evidence.push('Passive DNS and this lookup differ. The resolver, time or cache can differ too.');
   else if (weakDns && !local && dns !== 'blocked') evidence.push('The earlier DNS health snapshot also showed problems.');
   for (const sameHost of [true, false]) {
@@ -163,4 +167,62 @@ export function attributeTarget(snapshot: Overview, rounds: readonly Round[]): F
     'This host may treat exits differently. A failed handshake alone cannot identify a broken node.');
   return finding('Observed', 'TLS succeeded on all tested paths',
     'An earlier connection error or an application problem can still exist.');
+}
+
+export const chainNotes = {
+  reached: 'The full chain verified TLS.',
+  failed: 'This front worked alone. Only another front carried the full chain.',
+  inconclusive: 'The front worked alone. No chain succeeded for comparison.',
+  down: 'Both checks failed. The failing hop is unknown.',
+  skipped: 'The pair was skipped. It provides no reachability evidence.',
+};
+
+function attributeExtended(snapshot: Overview, result: Comparison): Finding {
+  const pairs = result.chainResults;
+  const paths = pairs ? pairs.map(pair => pair.path) : [result.direct, ...result.proxies];
+  const tried = paths.filter(p => p.status !== 'skipped');
+  const verified = tried.filter(p => p.status === 'verified');
+  const codes = verified.flatMap(p => p.http?.statusCode === undefined ? [] : [p.http.statusCode]);
+  const expected = verified.filter(p => p.http?.status === 'matched');
+  const evidence: string[] = [];
+  const limit = 'A TLS failure can include deferred proxy setup. Application recovery requires a separate confirmation.';
+  const finding = (title: string, next: string, level: Finding['level'] = 'Observed'): Finding => ({
+    title, next, evidence, limit, level: unstableNetwork(snapshot) ? 'Uncertain' : level,
+  });
+  if (unstableNetwork(snapshot)) evidence.push('The network was unsettled at capture. Refresh before choosing a backup.');
+  if (pairs) {
+    for (const [i, pair] of pairs.entries()) evidence.push('Pair ' + (i + 1) + ' · ' + chainNotes[pair.diagnosis]);
+  }
+  if (!tried.length) return finding('No public address for this check',
+    'Review the local DNS answer. An address override or Fake-IP range may have prevented the check.', 'Uncertain');
+  if (result.direct.reason === 'directDisabled') evidence.push('This service profile excludes DIRECT.');
+  if (result.dns.status !== 'resolved') evidence.push('Local DNS did not provide a public address. Proxy DNS can differ.');
+  const stage = tried.filter(p => p.status !== 'verified').map(p => p.phase === 'tls' ? 'TLS' : 'dial');
+  if (stage.length) evidence.push('Failed checks by last stage · ' + stage.join(', ') + '.');
+  if (codes.length) evidence.push('HTTP responses · ' + codes.join(', ') + '.');
+  if (result.serviceId && verified.length) {
+    if (codes.some(code => code === 401 || code === 403)) return finding('The service returned an access response',
+      'Check account access and service policy. A 401 or 403 confirms a response but cannot establish sign-in.');
+    if (codes.some(code => code === 429)) return finding('The service reported rate limiting',
+      'Wait for the service limit to reset before repeating the request.');
+    if (codes.some(code => code >= 500)) return finding('A service or gateway returned a server error',
+      'Compare another approved service before attributing the problem to a path.');
+    if (expected.length === tried.length) return finding('All tested paths matched the HTTP profile',
+      'Verify the affected task in the application.');
+    if (!codes.length) return finding('TLS succeeded without a usable HTTP response',
+      'Check the HTTP stage and whether this endpoint supports HEAD.');
+    if (expected.length) return finding('Only some paths matched the HTTP profile',
+      'Compare the same profile again before choosing a standby path.', 'Mixed evidence');
+    return finding('HTTP response outside the expected range',
+      'Check the configured path, status range and any redirect policy. Redirects were not followed.');
+  }
+  if (pairs?.some(p => p.diagnosis === 'failed')) return finding('The complete chain depends on the front',
+    'Recheck the same chain through both fronts before changing the selection.', 'Likely');
+  if (pairs?.some(p => p.diagnosis === 'inconclusive')) return finding('The failing hop is unresolved',
+    'Check the common exit or try a second approved front for comparison.', 'Uncertain');
+  if (!verified.length) return finding('No complete path verified TLS',
+    'Review the failing stages and compare a second target. Shared problems are still possible.', 'Uncertain');
+  if (verified.length < tried.length) return finding('Only some complete paths verified TLS',
+    'Review both the standalone front and the full chain before choosing a backup.', 'Mixed evidence');
+  return finding('The complete chain verified TLS', 'Use an approved service check to verify HTTP separately.');
 }

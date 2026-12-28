@@ -40,6 +40,7 @@ pub fn routes(
     };
     Router::new()
         .route("/", get(get_groups))
+        .route("/smart/list", get(smart_list))
         .nest(
             "/{name}",
             Router::new()
@@ -53,6 +54,53 @@ pub fn routes(
                 .with_state(state.clone()),
         )
         .with_state(state)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ListQuery {
+    instance_id: Uuid,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SmartGroups {
+    schema_version: u8,
+    instance_id: Uuid,
+    groups: Vec<String>,
+    truncated: bool,
+}
+
+// Read only registry names. Building /group would inspect unrelated groups
+// and return every provider member and configured latency URL.
+async fn smart_list(
+    State(state): State<GroupState>,
+    Query(query): Query<ListQuery>,
+) -> Result<impl IntoResponse, StatusCode> {
+    if query.instance_id != state.instance_id {
+        return Err(StatusCode::CONFLICT);
+    }
+    let (groups, truncated) = state
+        .outbound_manager
+        .probe_names(128, |name, proxy| {
+            super::probes::valid_name(name)
+                && !matches!(name, "." | "..")
+                && name == proxy.name()
+                && proxy
+                    .try_as_group_handler()
+                    .and_then(|g| g.as_smart())
+                    .is_some()
+        })
+        .await;
+    Ok((
+        [(CACHE_CONTROL, "no-store")],
+        Json(SmartGroups {
+            schema_version: 1,
+            instance_id: state.instance_id,
+            groups,
+            truncated,
+        }),
+    ))
 }
 
 // Adapted from clash-rs 624b4265 TargetQuery and get_smart_decision.

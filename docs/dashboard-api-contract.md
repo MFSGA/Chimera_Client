@@ -18,11 +18,16 @@ and the Dashboard TypeScript build.
 | Rules and connections | `GET /rules`, `GET /connections` | `Rule[]`, `ConnectionsData`, `Connection` | `api_smoke_tests`, `connection_chain_tests` |
 | Explain route for a selected connection | `GET /runtime/network/path-decision/{flow_id}` | `NetworkPathDecisionRecord` | `connection_chain_tests`, `api_smoke_tests` |
 | Diagnostic snapshot and exact flow | `GET /diagnostics`, `GET /flows/{flow_id}?instanceId={uuid}` | `Overview`, `FlowDetail` in `features/diagnostics` | `api_smoke_tests`, `api_reload_tests`, `connection_chain_tests`, `diagnose.test.mjs`, `diagnostic-overview.test.mjs` |
+| Smart preview | `GET /group/smart/list?instanceId={uuid}`, `GET /group/{name}/decision` | `SmartCatalog`, `SmartDecision` | `api_probe_tests`, `diagnostic-scopes.test.mjs` |
 | On-demand path comparison | `GET` and `POST /diagnostics/probes`, `DELETE /diagnostics/probes/{requestId}` | `ProbeOptions`, `Comparison` | `api_probe_tests`, `diagnostic-probe.test.mjs` (run separately) |
+| Manual groups, full chains and HTTPS profiles | Same comparison routes with optional scope and service | `Selector`, `Chain`, `Service`, `ChainResult` | `api_probe_tests`, `diagnostic-scopes.test.mjs` |
 | DNS lookup | `GET /dns/query` | `DNSQueryResult` | DNS handler tests |
 | Live traffic, connections, logs, and flows | `/ws/traffic`, `/ws/connections`, `/ws/logs`, `/ws/flows` | `TrafficData`, `ConnectionsData`, `LogEntry`, `FlowRecord` | WebSocket contract tests, log WebSocket integration test, logging and flow handler tests |
 
-`ci/test-dashboard-api-contract.sh` runs these focused checks on Linux CI. The
+`ci/test-dashboard-api-contract.sh` runs the base controller checks on Linux CI.
+Run `cargo test -p clash-lib --test api_probe_tests --locked` and the
+Dashboard's `node --experimental-strip-types --test tests/*.test.mjs`
+separately for the full diagnostics contract. The
 Dashboard job runs `pnpm run lint` and `pnpm run build`, which type-check the
 frontend models and their consumers. The HTTP request helper sends bearer
 authentication and accepts either a plain-text error body or JSON with a
@@ -33,9 +38,8 @@ and the plain-text not-found response.
 The contract follows the Controller's existing Clash/Mihomo-compatible wire
 shape. In particular, DNS answer TTL is `TTL`, DNS questions contain `qtype`
 and `qclass`, and connection ports are JSON numbers. Delay responses include
-both `delay` and `overall`. The Dashboard API module no longer exposes a
-`GET /group/{name}` helper because the server only provides the group delay
-route.
+both `delay` and `overall`. Group details, group delay checks and Smart
+previews are separate reads. The preview does not perform a delay check.
 
 When changing a Controller response or Dashboard API method, update the
 matching TypeScript model and add or adjust the focused contract assertion in
@@ -100,24 +104,51 @@ evidence can include IDs, timestamps, byte counts and version numbers.
 The preview uses fixed descriptions of recognized categories. Unknown labels
 and raw errors never become prompt text.
 
+### Smart decision preview
+
+With `smartDecision`, list up to 128 addressable Smart groups with
+`GET /group/smart/list?instanceId={uuid}`. The response contains
+`schemaVersion`, `instanceId`, `groups` and `truncated`. Use normal controller
+authentication. A stale instance returns 409. An older core can return 404.
+
+`GET /group/{name}/decision?instanceId={uuid}&network=udp` predicts the next
+connection using the same scoring and tolerance policy as the group.
+The instance is optional here. The network defaults to `tcp`. An optional
+`host` and `port` (default 443) can refine session-dependent UDP eligibility.
+The Dashboard omits both. These reads never resolve the target or advance
+selection. They cannot reconstruct an existing UDP session or a historical
+decision. Use the exact flow route for that.
+
+The response includes `group`, `network`, nullable `selected` and `previous`,
+`reason`, `toleranceMs`, `total`, `truncated` and at most 128 `candidates`.
+Eligible members are compared by penalty then adjusted delay. The selected
+member, if any, is first. Missing delay samples are null. `recent` describes
+only the bounded real-connection history for that transport. Its penalty
+duration is the remaining window at capture and can end early on recovery.
+Member names and the previous selection are read-only labels. Preserve their
+full identity even if they exceed 256 UTF-8 bytes. The 256-byte limit still
+applies to group names in the catalog and active comparison selections.
+
 ## On-demand path comparison
 
 The `pathProbes` feature in `/capabilities.diagnostics.features` identifies
 the protocol. Availability depends on the running configuration. All three
 routes require a nonblank controller secret and a matching Bearer header,
 including on IPC. Never send the token in a URL. A missing secret disables
-comparisons even if passive reads are allowed. The Dashboard only fetches
-options on **Prepare comparison** and sends a POST on **Run comparison**.
+comparisons even if passive reads are allowed. The Dashboard reads options
+on **Prepare comparison**, on a scope change and to recheck a scoped result.
+It sends a POST only on **Run comparison**.
 
 1. `GET /diagnostics/probes?instanceId={uuid}` returns `schemaVersion` 1,
    `instanceId`, `configVersion`, `policyVersion`, `networkVersion`, `targets`,
    `proxies` and `truncated`. The last two describe a sorted list of up to
    128 eligible static proxy names. This read does no DNS or reachability work.
-2. `POST /diagnostics/probes` accepts an 8 KiB maximum JSON body. Send only
+2. `POST /diagnostics/probes` accepts an 8 KiB maximum JSON body. For the
+   original TLS-only request, send
    the four instance and version fields, a fresh nonzero UUID in `requestId`,
    one `target` from the list and zero to three distinct names in `proxies`.
-   The only targets are `www.gstatic.com` and `www.cloudflare.com` on TLS 443.
-   Custom URLs, ports, IP addresses and free-form DNS questions are unsupported.
+   TLS-only targets are `www.gstatic.com` and `www.cloudflare.com` on port 443.
+   A controller request cannot supply a custom URL, port or IP address.
 3. `DELETE /diagnostics/probes/{requestId}?instanceId={uuid}` returns 204.
    A matching active POST ends with 408. Up to 16 recent cancellations are
    remembered for 20 seconds if DELETE arrives before POST. Do not retry
@@ -126,20 +157,21 @@ options on **Prepare comparison** and sends a POST on **Run comparison**.
 A successful POST returns the context fields, schema version, request ID,
 target, `startedAtMs` (Unix time), `elapsedMs`, `dns`, `direct` and `proxies`.
 Each step has `status` and `elapsedMs`. Proxy steps correspond to the names
-in request order, even if they finish out of order. No addresses, node names
-or raw transport errors are included in the report.
+in request order, even if they finish out of order. Scoped results echo the
+selected group or chain metadata. Only the separate redacted Dashboard report
+is suitable for sharing after review.
 
 | Step | Status values |
 | --- | --- |
 | DNS | `resolved`, `blocked`, `failed`, `noAddress`, `timedOut` |
 | DIRECT or proxy | `verified`, `refused`, `unreachable`, `dialFailed`, `tlsFailed`, `timedOut` |
-| DIRECT without a usable public answer | `skipped` |
+| Path excluded by policy or missing a required public answer | `skipped` with `reason` of `directDisabled`, `chainOnly` or `noPublicAddress` |
 
 DNS uses the direct resolver when configured and can update normal resolver
 caches and health. DIRECT uses one checked public address. A proxy can still
 resolve the domain independently. Local proxy resolution reuses the checked
 address when available. Each path verifies the target name and certificate on
-a fresh TLS handshake. This sends no HTTP request to the target. The target
+a fresh TLS handshake. In the default mode this sends no HTTP request. The target
 can observe the DIRECT public IP. Success establishes TLS reachability only.
 No proxy selection, delay history, production pool reset or AI export is
 requested. The Dashboard keeps results within the current snapshot.
@@ -155,6 +187,56 @@ bodies, 422 for invalid selections, 429 for a busy controller or cooldown
 and 504 for an expired round. A 503 can indicate missing TLS support, a
 resolver that is not ready, or DNS configured with rule-based routing or
 a proxy upstream. The controller does not bypass those DNS policies.
+
+### Optional scopes and service checks
+
+Use only options read from the same instance and version tuple. Refresh
+after 409. Omit optional fields for older controllers.
+
+* `selectorProbes` adds `groups` and `groupsTruncated`. Repeat the options
+  GET with `&group={name}` to obtain an opaque `selector` containing `group`,
+  `current` and `revision`. Echo the object in the POST. The first proxy
+  must be the current selection followed by one or two alternatives. When
+  the current selection is DIRECT, use one to three proxy alternatives and
+  the dedicated `direct` result. A revision includes subscription changes.
+* `chainProbes` adds `chains` and `chainsTruncated`. Repeat the GET with
+  `&chain={name}` to get the exact `chain` object for an existing dialer or
+  2–4 hop Relay. Echo it in place of a top-level selector. Include the
+  current front first in `proxies` and optionally one alternative when the
+  front is a manual group. Each front is checked alone and through all
+  remaining hops. The corresponding `chainResults[i].path` holds the full
+  path, `proxies[i]` the front alone. `diagnosis` reports TLS reachability.
+  A failed chain with a working front is `inconclusive` unless another
+  front carried the same chain, in which case it is `failed`. Other results
+  are `reached`, `down` (both failed) or `skipped`. A failed pair cannot
+  identify the failing hop. No direct control is sent.
+* `serviceChecks` adds `services`. Set `serviceId` and `target` to exactly
+  the chosen `id` and `host`. Review `path`, `allowDirect` and
+  `expectedStatus` first. A disabled direct check requires at least one
+  proxy and excludes DIRECT as a group reference. The core resolves once
+  using its permitted local DNS path, pins a checked public address on all
+  paths, preserves SNI and Host, and sends one credential-free HTTPS HEAD
+  per successful handshake. It does not follow redirects. A restricted,
+  synthetic or missing answer prevents service dials. No profile means no
+  HTTP traffic. The YAML list `diagnostic-targets` replaces built-ins and
+  an empty list disables service checks.
+
+Optional `phase`, `dialMs` and `tlsMs` describe observable stages. Some
+transports defer proxy setup until the TLS exchange. A step can retain
+`status: verified` while `http.status` reports `unexpected`, `failed` or
+`timedOut`. `matched` means the HTTP code met the profile. `http.statusCode`
+is present only for a valid final response. All HTTP steps have `elapsedMs`.
+Only a matching code below 400 can qualify a service standby. Actual use
+of the application requires separate confirmation.
+
+The Dashboard keeps up to eight comparisons for two minutes within the
+snapshot. It rechecks scope before showing recommendations and drops shown
+results when the page becomes hidden. A report includes only the reviewed
+text, with numbered paths and fixed descriptions. For a manual group or
+manual front, the reference and any recommended standby use the same numbers
+as the comparison. An independently selected event may involve a different
+destination. Clipboard and Markdown download require explicit actions.
+The controller receives no user-entered application result.
 
 ## TUN status in GET /configs
 

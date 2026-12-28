@@ -1,5 +1,5 @@
-//! Isolated controller tests. A loopback DNS server returns a non-routable
-//! answer, so even the positive API path never contacts a public target.
+//! Isolated controller tests. The local DNS server returns loopback except
+//! for a chain-only test where both tunnels terminate at our SOCKS fixture.
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -22,6 +22,8 @@ struct Fixture {
     port: u16,
     dns: UdpSocket,
     socks: TcpListener,
+    #[cfg(any(feature = "aws-lc-rs", feature = "ring"))]
+    config: String,
 }
 
 impl Fixture {
@@ -102,7 +104,7 @@ rules:
         let cwd = tempfile::tempdir().unwrap();
         let core = common::ClashInstance::start(
             Options {
-                config: Config::Str(config),
+                config: Config::Str(config.clone()),
                 cwd: Some(cwd.path().to_string_lossy().into_owned()),
                 rt: None,
                 log_file: None,
@@ -117,6 +119,8 @@ rules:
             port,
             dns,
             socks,
+            #[cfg(any(feature = "aws-lc-rs", feature = "ring"))]
+            config,
         }
     }
 
@@ -148,7 +152,7 @@ rules:
         .unwrap();
         let status = response.status();
         if (path.starts_with("/diagnostics/probes")
-            || path.starts_with("/group/smart/decision"))
+            || path.starts_with("/group/smart/"))
             && status.is_success()
         {
             assert_eq!(response.headers()["cache-control"], "no-store");
@@ -212,6 +216,40 @@ async fn smart_decision_is_a_read_only_per_transport_preview() {
     let (status, _) = f.request("GET", endpoint, &Value::Null, false).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     let caps = f.get("/capabilities").await;
+    for feature in [
+        "pathProbes",
+        "smartDecision",
+        "selectorProbes",
+        "serviceChecks",
+        "chainProbes",
+    ] {
+        assert!(
+            caps["diagnostics"]["features"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(feature))
+        );
+    }
+    let catalog = format!(
+        "/group/smart/list?instanceId={}",
+        caps["diagnostics"]["instanceId"].as_str().unwrap()
+    );
+    assert_eq!(
+        f.request("GET", &catalog, &Value::Null, false).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(f.get(&catalog).await["groups"], json!(["smart"]));
+    assert_eq!(
+        f.request(
+            "GET",
+            &format!("/group/smart/list?instanceId={}", Uuid::new_v4()),
+            &Value::Null,
+            true
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
     let old = f.get("/proxies/test-node/history").await;
     let tcp = f.get(endpoint).await;
     assert_eq!(tcp["instanceId"], caps["diagnostics"]["instanceId"]);
@@ -313,15 +351,53 @@ mod with_tls {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     async fn answer_dns(f: &Fixture, msg: op::Message, addr: std::net::SocketAddr) {
+        answer_dns_with(f, msg, addr, Ipv4Addr::LOCALHOST).await;
+    }
+
+    async fn answer_dns_with(
+        f: &Fixture,
+        msg: op::Message,
+        addr: std::net::SocketAddr,
+        address: Ipv4Addr,
+    ) {
         let query = &msg.queries[0];
         let mut reply = op::Message::response(msg.metadata.id, op::OpCode::Query);
         reply.add_query(query.clone());
         reply.add_answer(rr::Record::from_rdata(
             query.name().clone(),
             5,
-            rr::RData::A(rr::rdata::A(Ipv4Addr::LOCALHOST)),
+            rr::RData::A(rr::rdata::A(address)),
         ));
         f.dns.send_to(&reply.to_vec().unwrap(), addr).await.unwrap();
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn legacy_direct_only_request_never_inherits_a_matching_http_profile() {
+        let f = Fixture::new(true, false).await;
+        let mut request = f.selection().await;
+        request["proxies"] = json!([]);
+        let dns = async {
+            let (msg, addr) = f.dns_query().await;
+            answer_dns(&f, msg, addr).await;
+        };
+        let ((status, report), _) = timeout(Duration::from_secs(4), async {
+            tokio::join!(f.post(&request), dns)
+        })
+        .await
+        .unwrap();
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(report["schemaVersion"], 1);
+        assert_eq!(report["target"], request["target"]);
+        assert_eq!(report["requestId"], request["requestId"]);
+        assert_eq!(report["proxies"], json!([]));
+        assert_eq!(report["dns"]["status"], "blocked");
+        assert_eq!(report["direct"]["status"], "skipped");
+        assert_eq!(report["direct"]["reason"], "noPublicAddress");
+        assert!(report["direct"].get("http").is_none());
+        for key in ["selector", "chain", "chainResults", "serviceId"] {
+            assert!(report.get(key).is_none(), "unexpected {key}");
+        }
     }
 
     #[tokio::test]
@@ -468,6 +544,69 @@ mod with_tls {
             StatusCode::ACCEPTED
         );
         assert_eq!(f.post(&request).await.0, StatusCode::CONFLICT);
+        assert!(f.dns.try_recv_from(&mut [0; 16]).is_err());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn rejected_reload_preserves_the_policy_and_successful_reload_invalidates_old_checks()
+     {
+        let f = Fixture::new(true, false).await;
+        let mut before = f.selection().await;
+        let url = format!(
+            "/diagnostics/probes?instanceId={}",
+            before["instanceId"].as_str().unwrap()
+        );
+        let options = f.get(&url).await;
+        let bad = f
+            .config
+            .replace("/generate_204", "/ready?token=secret-probe");
+        let (code, validation) = f
+            .request("POST", "/configs/validate", &json!({"payload":bad}), true)
+            .await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(validation["valid"], false);
+        assert!(!validation.to_string().contains("secret-probe"));
+        assert_eq!(
+            f.request("PUT", "/configs", &json!({"payload":bad}), true)
+                .await
+                .0,
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(f.get(&url).await["services"], options["services"]);
+        let start = f.config.find("diagnostic-targets:").unwrap();
+        let end = f.config.find("secret:").unwrap();
+        let mut replacement = f.config.clone();
+        replacement.replace_range(start..end, "diagnostic-targets: []\n");
+        assert_eq!(
+            f.request("PUT", "/configs", &json!({"payload":replacement}), true)
+                .await
+                .0,
+            StatusCode::NO_CONTENT
+        );
+        common::wait_for_initial_network_recovery(f.port).await;
+        let active = f.selection().await;
+        assert_ne!(active["instanceId"], before["instanceId"]);
+        before["serviceId"] = json!("check");
+        assert_eq!(f.post(&before).await.0, StatusCode::CONFLICT);
+        assert_eq!(
+            f.request("GET", &url, &Value::Null, true).await.0,
+            StatusCode::CONFLICT
+        );
+        let next = f
+            .get(&format!(
+                "/diagnostics/probes?instanceId={}",
+                active["instanceId"].as_str().unwrap()
+            ))
+            .await;
+        assert_eq!(next["services"], json!([]));
+        assert_eq!(next["targets"], options["targets"]);
+        let mut unavailable = active;
+        unavailable["serviceId"] = json!("check");
+        assert_eq!(
+            f.post(&unavailable).await.0,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
         assert!(f.dns.try_recv_from(&mut [0; 16]).is_err());
     }
 
@@ -643,6 +782,59 @@ mod with_tls {
             .await
             .unwrap();
         (host, port)
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn service_pins_one_answer_and_preserves_sni_on_front_and_full_chain() {
+        let f = Fixture::new(true, false).await;
+        let mut request = f.selection().await;
+        let url = format!(
+            "/diagnostics/probes?instanceId={}&chain=both",
+            request["instanceId"].as_str().unwrap()
+        );
+        request["chain"] = f.get(&url).await["chain"].clone();
+        request["serviceId"] = json!("check");
+        // The proxy only decodes the requested address. No connection is
+        // made to it, and both the service and the chain exclude DIRECT.
+        let answer = Ipv4Addr::new(93, 184, 216, 34);
+        let dns = async {
+            let (msg, addr) = f.dns_query().await;
+            answer_dns_with(&f, msg, addr, answer).await;
+        };
+        let serve = async || {
+            let (mut stream, _) = f.socks.accept().await.unwrap();
+            let mut target = socks_request(&mut stream).await;
+            let chained =
+                target == ("127.0.0.1".into(), f.socks.local_addr().unwrap().port());
+            if chained {
+                target = socks_request(&mut stream).await;
+            }
+            assert_eq!(target, (answer.to_string(), 443));
+            let hello = tokio_rustls::LazyConfigAcceptor::new(
+                rustls::server::Acceptor::default(),
+                stream,
+            )
+            .await
+            .unwrap();
+            assert_eq!(hello.client_hello().server_name(), Some("www.gstatic.com"));
+            chained
+        };
+        let ((status, report), _, a, b) = timeout(Duration::from_secs(5), async {
+            tokio::join!(f.post(&request), dns, serve(), serve())
+        })
+        .await
+        .unwrap();
+        assert_ne!(a, b);
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(report["direct"]["reason"], "chainOnly");
+        assert_eq!(report["dns"]["status"], "resolved");
+        for step in [&report["proxies"][0], &report["chainResults"][0]["path"]] {
+            assert_eq!(step["status"], "tlsFailed");
+            assert!(step.get("http").is_none());
+        }
+        assert!(!report.to_string().contains(&answer.to_string()));
+        assert!(f.dns.try_recv_from(&mut [0; 16]).is_err());
     }
 
     #[tokio::test]

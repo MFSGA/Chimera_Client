@@ -221,7 +221,7 @@ struct Options {
     selector: Option<selector::Selector>,
 }
 
-fn valid_name(name: &str) -> bool {
+pub(super) fn valid_name(name: &str) -> bool {
     name.len() <= 256
         && !name.trim().is_empty()
         && !name.chars().any(char::is_control)

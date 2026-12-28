@@ -12,6 +12,14 @@
 
 ### 已经可以在此分支试用
 
+在内置 Dashboard 打开 **Diagnostics**，先看网络、DNS、TUN 快照及近期故障。v0.33.0 开发分支提供以下操作。
+
+1. **Explain Smart** 查看某个 Smart 组对下一条 TCP 或 UDP 连接的选择依据。已有连接的实际出口请查 **Connections → Explain route**。
+2. 控制器需设置非空 `secret`，并在 Dashboard 的 **Settings** 中填入对应凭据。点 **Prepare comparison**，在 **Compare** 中选择手动组或已配置的链，在 **Target** 中选择 TLS 或经批准的 HTTPS HEAD 服务。核对目标、路径及直连提示后点 **Run comparison**。准备和预览不会向目标发包，运行时可以取消。
+3. 查看各阶段结果和同组备用建议。请自行核实原应用能否使用，再在 **Application check** 中记录本轮结果。页面不会切换节点。选择 **Preview report** 检查脱敏内容，再选择复制或 **Download Markdown**。原始页面可能显示本机信息，请只分享核对过的预览。
+
+服务配置示例、兼容性和验证范围见[本轮记录](#v033-diagnostics)，控制器字段见[接口约定](dashboard-api-contract.md#optional-scopes-and-service-checks)。
+
 在 **Connections → Explain route** 查看单条连接和本地检查建议。展开 **AI summary** 核对摘要，点 **Copy for AI** 后自行选择是否粘贴。此步骤不请求模型，不读取剪贴板，不保存问答历史。复制失败时可选中预览手动复制。连接列表和原始解释仍显示本机信息，分享时应只复制预览。
 
 [摘要实现](../clash-dashboard/src/features/connections/routeSummary.ts) 只使用预设措辞。规则仅提取已知类型，忽略匹配值。具名出口不等于最终代理，`implicit MATCH` 也可能来自直连或全局模式。未记录本地路径不意味着断网。连接记录无法证明应用收到响应，UDP 也可能仅建立了关联。配置跨版本或旧决策被丢弃时应先查看新连接。
@@ -690,6 +698,8 @@ cargo check --offline --locked --workspace
 cargo test --offline --locked -p clash-lib --lib --features vmess -- vmess_udp_associations_are_destination_bound proxy::vmess::vmess_impl::datagram:: udp_concurrency_tests:: tunnel_udp_survives --test-threads=3
 ```
 
+<a id="v033-diagnostics"></a>
+
 ## v0.33.0 · 从选路解释到服务验证
 
 按用户要求从干净的 `codex/ai-evolution`（`5171a8e05ca20edcd6264dffd0cc6a8329ea6df4`）新建本地分支 `codex/ai-v033-diagnostics`。本地 master 与 origin/master 均为 `91bd4909`。clash-rs 固定在 `624b4265`，meow-rs 固定在 `058db74f`，ref-mihomo 固定在 `95492550`。三个参考目录仅供阅读。按 L2 处理，保留既有用户配置、选择器状态和只读诊断兼容性。无远端操作、版本升号、桌面端或系统网络修改。
@@ -766,3 +776,44 @@ diagnostic-targets:
 - `cargo test --offline --locked -p clash-lib --lib -- proxy::group:: app::api::handlers::probes:: app::outbound::manager:: --test-threads=3`（122 项）
 - `cargo test --offline --locked -p clash-lib --no-default-features --lib -- config::internal::diagnostics:: app::api::handlers::probes:: --test-threads=3`（13 项）
 - `cargo clippy --offline --locked -p clash-lib --all-targets --all-features -- -D warnings`、`cargo fmt --all -- --check` 和 `git diff --check`。
+
+### 5. Dashboard 诊断、推荐和脱敏报告
+
+在内嵌 Dashboard 的 Diagnostics 页选择 Explain Smart 后才加载分组，`GET /group/smart/list?instanceId=…` 只列至多 128 个名称，不序列化整个 `/group` 或读取其他成员。TCP / UDP 预览说明评分、最近建联、容差、无样本和不可选原因。Prepare comparison 读取候选，只有 Run comparison 才开始主动探测。明确显示目标、路径、是否直连与请求方式，支持取消。旧控制器仍可使用原 TLS 比较。
+
+手动组锁定当前成员，链模式锁定第一跳并单独列出整个链。推荐只接受当前轮完整路径通过的同组备用，服务模式还要求 HTTP 符合预期且低于 400。独立路径只有对照排序，不声明组成员身份。不同配置、策略、网络、目标、服务或组修订不共享推荐样本。比较后重新读取当前拓扑，变更作废。隐藏页面或超过两分钟清理可见结果。业务结果默认待确认，允许用户明确标记本轮使用情况。报告基于固定字段和枚举生成，预览后才能复制或下载 Markdown，不包含原始站点、节点、组名、接口地址、凭据、标识符或时间戳。未调用模型或存储历史报告。
+
+在 clash-dashboard 以 Node 22.23.3 和 pnpm 11.27.0 运行 `node --experimental-strip-types --test tests/*.test.mjs`（66 项）、`pnpm run lint`、`pnpm run build` 全部通过。另以本机 Node 24 验证类型和已有测试。Rust 通过 `cargo test --offline --locked -p clash-lib --test api_probe_tests -- --test-threads=1`（10 项）、`cargo test --offline --locked -p clash-lib --no-default-features --test api_probe_tests -- --test-threads=1`（3 项）、`cargo build --offline --locked -p clash-rs`、格式和 diff 检查。
+
+临时 Chromium 夹具使用实际内嵌页面和随机回环端口的 CLI、DNS、SOCKS5。验证准备前零主动流量、TCP / UDP 预览、手动组、完整链双握手、受限地址跳过 HTTP、选择及历史未改。用模拟控制器响应验证 401 / 204、交叉链归因、手工业务确认、下载与预览逐字一致、取消、修订变化和旧内核。检查亮色桌面、暗色 390px 和 320px 布局。CLI 用临时配置执行 `clash-rs -t -d <临时目录> -c <临时配置>`，有效站点可用，IP、查询和反向状态范围配置被拒绝。未访问真实业务站点。
+
+### 6. 配置切换、旧客户端与交付验证
+
+验证 `/configs/validate` 和 `PUT /configs` 拒绝非法路径并保留旧目标清单。成功重载为 `diagnostic-targets: []` 后，旧实例的读写请求返回 409，新实例仍提供 TLS 清单并拒绝 HTTP 检查。省略新增请求字段时保留旧版行为，站点同名也不会选中 HTTP 配置。另在回环 SOCKS5 夹具中读取前置与完整链的拨号请求及 ClientHello，两者都使用同一 DNS 应答和原主机名，握手中止后都没有 HTTP 数据。没有连接该公共地址。
+
+报告把手动组或手动前置的当前路径和首选备用对应到页面相同的编号，只保留通过次数与检查次数。手动标记业务结果仅对最近一轮有效。单条连接和主动检查可能涉及不同目标，报告会提示这一点。新增报告断言在补齐前两项失败。补齐后按第 5 批命令在 Node 22.23.3 重跑全部 67 项、lint、构建和 Chromium 夹具，通过同组与链路编号、预览和下载一致性检查。
+
+YAML 与原有 TLS 请求兼容。手工构造 Rust 配置结构体时，`config::def::Config` 的新增字段为 `diagnostic_targets: None`，`InternalConfig` 对应字段为 `diagnostic_targets: Default::default()`。现有 YAML 和 `Config::Str`、`Config::File` 调用者无需增加字段。没有改动依赖、构建档位或发布入口。
+
+以下命令通过，各组有重叠。默认组合中协议与用户统计各有一个套件因未启用 Shadowsocks 和 AnyTLS 而没有运行用例，已在同一组全功能命令中分别实际执行 1 项。
+
+- 335 项，`cargo test --offline --locked -p clash-lib --lib -- app::api:: app::outbound::manager:: app::remote_content_manager:: proxy::group:: config::internal::config:: config::internal::diagnostics:: config::internal::convert:: --test-threads=3`。
+- 347 项，`cargo test --offline --locked -p clash-lib --all-features --lib -- app::api:: app::outbound::manager:: app::remote_content_manager:: proxy::group:: config::internal::config:: config::internal::diagnostics:: config::internal::convert:: --test-threads=3`。
+- 76 项，`cargo test --offline --locked -p clash-lib --no-default-features --lib -- proxy::group::smart:: proxy::group::selector:: app::api::handlers::probes:: config::internal::diagnostics:: app::api::handlers::group:: --test-threads=3`。
+- 3 项，`cargo test --offline --locked -p clash-lib --no-default-features --test api_probe_tests -- --test-threads=1`。
+- 78 项，`cargo test --offline --locked -p clash-lib --no-default-features --features ring --lib -- proxy::group::smart:: proxy::group::selector:: app::api::handlers::probes:: config::internal::diagnostics:: app::api::handlers::group:: --test-threads=3`。
+- 13 项，`cargo test --offline --locked -p clash-lib --no-default-features --features ring --test api_probe_tests -- --test-threads=1`。
+- 89 项，`cargo test --offline --locked -p clash-lib --test api_config_view_tests --test api_delay_tests --test api_error_tests --test api_patch_tests --test api_probe_tests --test api_protocol_tests --test api_provider_tests --test api_reload_tests --test api_resource_tests --test api_selector_tests --test api_smoke_tests --test api_tests --test api_user_stats_tests --test connection_chain_tests --test ref_api_compat_tests --test ref_api_config_patch_tests -- --test-threads=1`。
+- 91 项，`cargo test --offline --locked -p clash-lib --all-features --test api_config_view_tests --test api_delay_tests --test api_error_tests --test api_patch_tests --test api_probe_tests --test api_protocol_tests --test api_provider_tests --test api_reload_tests --test api_resource_tests --test api_selector_tests --test api_smoke_tests --test api_tests --test api_user_stats_tests --test connection_chain_tests --test ref_api_compat_tests --test ref_api_config_patch_tests -- --test-threads=1`。
+
+同机通过 `bash ci/test-dashboard-api-contract.sh`（13 组 74 项，与上述部分重叠）、`cargo check --offline --locked -p clash-rs --no-default-features --features ring`、`cargo build --offline --locked -p clash-rs`、`cargo check --offline --locked --workspace`、`cargo clippy --offline --locked -p clash-lib --all-targets --all-features -- -D warnings`、`cargo fmt --all -- --check` 和 `git diff --check`。Cargo 仍有供应商清单继承及既有未使用依赖提示。未运行完整工作区测试、真实公网服务、Windows / Linux、特权 TUN 或 DNS、Docker、长时压力与远端 CI。本轮不调整转发性能，不把此类回环观测外推到用户实际网络。
+
+回退时先移除自定义 `diagnostic-targets`，按第 6 至第 1 批的顺序撤回本轮变更并重建内嵌页面。无持久化数据迁移。合入前仍需按最终 SHA 完成独立复核、维护者批准和适用的 GitHub 检查。
+
+#### 独立复核补充与本机 HTTPS 验证
+
+L2 独立审查通过 `176fd0ed`，并指出一个只读预览的兼容性问题。若成员或最近选择超过 256 字节，原 Dashboard 会拒绝整份预览。Node 22.23.3 运行 `node --experimental-strip-types --test tests/diagnostic-scopes.test.mjs`，修复前新增用例失败。现在只读成员保留完整名称，继续排除空值、控制字符和重复成员。可作为请求参数的组名与探测选项仍限制为 256 字节。按第 5 批命令重新运行 68 项前端测试、lint、构建、CLI 和 Chromium 夹具，均通过。回环控制器实际返回两个前 256 字节相同的名称与一个超长中文名称，TCP 和 UDP 预览可用，320px 视口无横向溢出，探测选项和报告均未出现这些长名称。
+
+按第 6 批签名提交导出临时隔离副本，仅为探测客户端的测试信任库加入临时站点证书。原版二进制按预期拒绝该证书，没有发送 HEAD。隔离副本通过真实浏览器、Controller、回环 DNS、两条 SOCKS5 路径和本机 TLS 服务，验证 SNI、Host、HEAD 请求、401 / 204、两条前置均 204 但只有一条完整链 204、TLS 成功后 HTTP 超时、同时取消两个 HTTP 等待并释放连接、报告脱敏及选择不变。夹具接受中间跳的地址和域名两种 SOCKS5 表示，最终站点严格核对同一个 IPv4 地址。未禁用证书或主机名校验，分支和系统信任库均未加入测试证书。这些结果仅证明隔离互操作。
+
+调度与代理组额外回归通过 `cargo test --offline --locked -p clash-lib --lib -- proxy::group:: app::dispatcher:: app::remote_content_manager:: proxy::socks:: app::outbound::manager::tests::temporary_udp_relays static_groups_probe_the_configured_target protected_candidate_file_provider_health_check_has_no_precommit_egress smart_group_parses app::api::handlers::probes:: app::api::handlers::diagnostics:: --test-threads=3`（276 项）、`cargo test --offline --locked -p clash-lib --lib --all-features -- app::dispatcher:: proxy::group::smart:: proxy::group::selector:: proxy::group::relay:: proxy::vless::xudp:: proxy::anytls::inbound::datagram:: proxy::trojan::datagram:: --test-threads=3`（151 项）。回退时先撤回本次预览兼容修复，再按上节逆序处理。
