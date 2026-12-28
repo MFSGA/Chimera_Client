@@ -232,7 +232,7 @@ CARGO_NET_OFFLINE=true bash ci/test-dashboard-api-contract.sh
 - 36 项前端单测、6 个编译组合、58 项 API 契约测试通过。编译时保留既有清单警告。
 - Chromium 打开真实回环内核的内嵌页面，使用隔离配置及临时令牌。同一目标端口先成功后拒连，按 ID 分别显示正常完成和拒连，仅有一次概览与两次详情读取。
 - Chromium 在拦截外部请求的夹具中回放真实响应。桌面和 390px 宽度下三处入口、17 条记录分页、选中后切换、超时重试、旧实例迟到结果、鉴权失败、404、409、旧内核、空闲与复制预览均通过。未在 Windows、Linux 或真实 TUN 路由验证。
-- 回退时先按逆序撤销两项复核补充，再依次撤销第四至第一批。后续先做用户授权的有限目标对照探测，验证不触碰选择和延迟历史后再讨论恢复动作。本批未增加模型、主动探测或自动修复。
+- 回退时先按逆序撤销五项复核补充，再依次撤销第四至第一批。后续先做用户授权的有限目标对照探测，验证不触碰选择和延迟历史后再讨论恢复动作。本批未增加模型、主动探测或自动修复。
 
 ### 复核补充 · 嵌套自动组
 
@@ -255,3 +255,41 @@ cargo fmt --all -- --check
 重新运行第四批的前端单测、lint、build、默认 CLI 构建和工作区编译，均通过。Chromium 验证三个入口重新加载时只取新概览，401 慢正文也会清空旧概览。真实内核与内嵌页面再次完成同一端口先成功后拒连的回环测试。另在一次正常关闭后连续拒连 261 次，确认路径决策只保留 256 项、概览只给 16 项失败、最早拒连返回 404、正常关闭的生命周期仍可查询。
 
 以修复后的内核再跑相同的 20 轮回环抽样，基线与本批的首字节 p95 中位数为 0.188 和 0.152 ms，下载为 9057 和 9217 MiB/s。概览及详情查询 p95 中位数为 0.070 和 0.067 ms。基线各轮首字节 p95 在 0.148 至 0.393 ms 之间，存在明显波动，不据此宣称提速。此项只覆盖 DIRECT，嵌套自动组以行为测试验证。
+
+### 复核补充 · Smart 下混合 UDP 轮询
+
+在 `ca6c5738` 上用三个名称不同的 SOCKS5 成员复现。第一个禁用 UDP，后两个允许 UDP。Smart 曾在真正轮询前按默认会话预览，导致后续 UDP 请求一直卡在第一个成员。现在由实际选路遍历逐层检查组开关，选择一次并对最终成员检查 UDP 能力，避免根据默认会话预测真实路径。组查询仍不推进轮询。未经过 Smart 的组维持原有选择行为。
+
+修复前相同用例在第二次尝试前仍报告不支持 UDP。修复后交替查看能力和真实选路，顺序为拒绝、B、C、拒绝、B，并验证嵌套 Selector 和 LoadBalance 各自禁用 UDP 时不会放行。测试仅捕获选择，不连接 SOCKS5 测试地址。最初的两个 DIRECT 测试节点同名会被提供者去重，改用具名 SOCKS5 成员后在修复前后重复同一用例。以下依次通过 105、36、16 项，并复跑全功能 Clippy 与格式检查。
+
+```sh
+cargo test --offline --locked -p clash-lib --lib -- proxy::group:: app::outbound:: app::api::handlers::diagnostics:: app::dispatcher::statistics_manager:: app::dns::health:: health_only_observes_real_upstream_exchanges proxy::tun::runner:: app::runtime_state:: --test-threads=2
+cargo test --offline --locked -p clash-lib --lib --no-default-features -- proxy::group:: --test-threads=2
+cargo test --offline --locked -p clash-lib --test api_selector_tests --test connection_chain_tests --test ref_api_compat_tests -- --test-threads=1
+cargo clippy --offline --locked -p clash-lib --all-targets --all-features -- -D warnings
+cargo fmt --all -- --check
+```
+
+### 复核补充 · Smart 经 Relay 使用 UDP
+
+在 `077b62f7` 增加一层 Relay 后，轮询仍会停在禁用 UDP 的成员。现在只在 Smart 选择 UDP 路径时，沿 Relay 原有能力检查范围保留本次已选的各跳，供实际拨号复用。保留 Relay 名称、跳序和连接器判断，嵌套深度限制跨 Relay 生效。普通诊断读取不持有这些选择。
+
+上节的默认和精简单测分别通过 105 和 36 项，其中单跳与双跳均按拒绝、B、C、拒绝的顺序选路。另用回环 SOCKS5 服务与 REJECT 轮询，经单跳 Relay 发送并收回 UDP 数据。发包前后查询 Smart 的 UDP 能力分别为真、假，路径解释保留 Relay 名称。双跳只验证成员和顺序，未做双跳实网互操作。以下两组集成测试分别通过 17、18 项，包含这条回环回归。
+
+```sh
+cargo test --offline --locked -p clash-lib --test api_selector_tests --test connection_chain_tests --test ref_api_compat_tests -- --test-threads=1
+cargo test --offline --locked -p clash-lib --no-default-features --features port,ring --test connection_chain_tests --test api_smoke_tests -- --test-threads=1
+```
+
+### 复核补充 · UDP 会话复用与池索引
+
+在 `da82ba4d` 对同一出口连续捕获 128 次双层 Relay，连接池就绪索引留下 257 项。临时 Relay 的弱引用会保留分配。另一个回环用例在首包后轮到 REJECT，第二包在查找已建立的会话前就被拒绝。
+
+修复后只在新建 Smart 选中的 Relay 关联时捕获各跳，并在检查真实池后再次核对网络代次。就绪检查继续递归遍历各跳，跳过不拥有连接池的临时 Relay 对象。相同用例只记录一个真实出口。同一单跳 SOCKS5 关联连续收发四包，逐次校验内容、地址和轮询位置，均通过。此项核对索引条数，未测进程长期常驻内存。
+
+下列单测分别通过 144 和 41 项。另复跑上节两组集成测试、格式和全功能 Clippy。内嵌页面回环曾有一次等待提示超时。另用快速轮询复现首轮网络观测前发包、观测后才查询时提示变为历史记录的情况。回环脚本改为等待首轮观测后发包，未放宽页面断言。
+
+```sh
+cargo test --offline --locked -p clash-lib --lib -- proxy::group:: app::outbound:: app::dispatcher:: app::api::handlers::diagnostics:: app::dns::health:: health_only_observes_real_upstream_exchanges proxy::tun::runner:: app::runtime_state:: --test-threads=2
+cargo test --offline --locked -p clash-lib --lib --no-default-features -- proxy::group:: app::outbound::manager::tests::temporary_udp_relays app::dispatcher::dispatcher_impl::tests::udp --test-threads=2
+```

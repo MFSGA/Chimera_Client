@@ -328,6 +328,11 @@ impl OutboundManager {
                 if let Some(group) = candidate.try_as_group_handler() {
                     let children = group.get_proxies().await;
                     pending.extend(children);
+                    // A temporary Relay only owns references to the hops
+                    // just enqueued. Never index its per-dial allocation.
+                    if group.as_relay().is_some_and(|relay| relay.is_pinned()) {
+                        continue;
+                    }
                 }
                 handles.push(candidate);
             }
@@ -2102,6 +2107,81 @@ ip: not-an-ip
             pool_network_generation: Mutex::new(None),
             pool_retirement: Mutex::new(PoolRetirementState::default()),
         }
+    }
+
+    #[tokio::test]
+    async fn temporary_udp_relays_do_not_accumulate_in_pool_readiness() {
+        use crate::{
+            app::remote_content_manager::{
+                healthcheck::HealthCheck,
+                providers::proxy_provider::{
+                    ThreadSafeProxyProvider, plain_provider::PlainProvider,
+                },
+            },
+            proxy::{
+                direct,
+                group::{relay, selector::PinnedOutbound, smart},
+            },
+            session::Network,
+        };
+        use tokio::sync::RwLock;
+
+        let manager = isolated_pool_manager(vec![]).await;
+        let provider = |child: AnyOutboundHandler| -> ThreadSafeProxyProvider {
+            Arc::new(RwLock::new(
+                PlainProvider::new(
+                    "local".into(),
+                    vec![child],
+                    HealthCheck::new(
+                        vec![],
+                        "http://example.invalid/health".into(),
+                        0,
+                        true,
+                        manager.proxy_manager.clone(),
+                    ),
+                )
+                .unwrap(),
+            ))
+        };
+        let relay = |name: &str, child| {
+            relay::Handler::new_with_path_source(
+                relay::HandlerOptions {
+                    name: name.into(),
+                    ..Default::default()
+                },
+                vec![provider(child)],
+                Default::default(),
+            )
+        };
+        let leaf: AnyOutboundHandler = Arc::new(direct::Handler::new("DIRECT"));
+        let chain = relay("outer", relay("inner", leaf.clone()));
+        let smart: AnyOutboundHandler = Arc::new(smart::Handler::new(
+            smart::HandlerOptions {
+                name: "smart".into(),
+                udp: true,
+                ..Default::default()
+            },
+            0,
+            vec![provider(chain)],
+            manager.proxy_manager.clone(),
+        ));
+        let session = Session {
+            network: Network::Udp,
+            ..Session::default()
+        };
+        for _ in 0..128 {
+            let selected = PinnedOutbound::capture(smart.clone(), &session)
+                .await
+                .unwrap();
+            manager
+                .ensure_outbound_ready_for_new_flow(&selected.handler)
+                .await
+                .unwrap();
+        }
+        // The leaf was absent from the registry and must still be validated.
+        let state = manager.pool_retirement.lock().await;
+        assert_eq!(state.ready.len(), 1);
+        assert!(state.ready.contains_key(&super::handler_identity(&leaf)));
     }
 
     #[derive(Debug)]

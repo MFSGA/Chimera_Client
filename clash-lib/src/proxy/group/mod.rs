@@ -27,6 +27,17 @@ pub trait GroupProxyAPIResponse: OutboundHandler {
     /// urltest, it returns the fastest proxy, etc.
     async fn get_active_proxy(&self) -> Option<AnyOutboundHandler>;
 
+    /// A relay owns ordered hops, unlike a group choosing a single member.
+    fn as_relay(&self) -> Option<&relay::Handler> {
+        None
+    }
+
+    /// A group-level UDP opt-out, independent of the next member's capabilities.
+    /// Groups that inherit UDP support from their selected member allow traversal.
+    fn permits_udp_selection(&self) -> bool {
+        true
+    }
+
     /// Capture the child used by a new connection, before DNS/path planning.
     /// Selectors override this to retain the provider-touch behavior of a dial.
     async fn select_proxy_for_connection(

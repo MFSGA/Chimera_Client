@@ -61,35 +61,107 @@ impl std::fmt::Debug for Handler {
 /// subsequent captures, never a connection already being planned.
 pub(crate) struct PinnedOutbound {
     pub(crate) handler: AnyOutboundHandler,
-    selector_chain: Vec<String>,
+    pub(super) selector_chain: Vec<String>,
     selector_selection_identity: Vec<(String, String)>,
+    pending_relay_depth: Option<usize>,
 }
 
 impl PinnedOutbound {
     pub(crate) async fn capture(
+        handler: AnyOutboundHandler,
+        session: &Session,
+    ) -> io::Result<Self> {
+        Self::capture_inner(handler, session, 0).await
+    }
+
+    /// Resolve the association key without choosing new hops inside a Relay.
+    /// A cached UDP sender already owns its connection to those hops.
+    pub(crate) async fn capture_for_udp_packet(
+        handler: AnyOutboundHandler,
+        session: &Session,
+    ) -> io::Result<Self> {
+        Self::capture_until_relay(handler, session, 0).await
+    }
+
+    pub(crate) fn needs_relay_dial(&self) -> bool {
+        self.pending_relay_depth.is_some()
+    }
+
+    pub(crate) async fn pin_relay_for_dial(
+        &mut self,
+        session: &Session,
+    ) -> io::Result<()> {
+        if let Some(depth) = self.pending_relay_depth {
+            let relay = self
+                .handler
+                .try_as_group_handler()
+                .and_then(GroupProxyAPIResponse::as_relay)
+                .ok_or_else(|| io::Error::other("missing UDP relay hops"))?;
+            self.handler = Box::pin(relay.pin_udp(session, depth)).await?;
+            self.pending_relay_depth = None;
+        }
+        Ok(())
+    }
+
+    /// Nested captures only occur while validating the UDP hops of a
+    /// Smart-selected relay. Carry the depth limit across relay boundaries.
+    pub(super) async fn capture_inner(
+        handler: AnyOutboundHandler,
+        session: &Session,
+        parent_depth: usize,
+    ) -> io::Result<Self> {
+        let mut pinned =
+            Self::capture_until_relay(handler, session, parent_depth).await?;
+        if pinned.needs_relay_dial() {
+            pinned.pin_relay_for_dial(session).await?;
+        }
+        Ok(pinned)
+    }
+
+    async fn capture_until_relay(
         mut handler: AnyOutboundHandler,
         session: &Session,
+        parent_depth: usize,
     ) -> io::Result<Self> {
         let mut selector_chain = Vec::new();
         let mut selector_selection_identity = Vec::new();
         let mut track_selector_selections = true;
         let mut visited = Vec::<AnyOutboundHandler>::new();
+        let mut check_smart_udp = parent_depth > 0;
         loop {
+            let proto = handler.proto();
             if !matches!(
-                handler.proto(),
+                proto,
                 OutboundType::Selector
                     | OutboundType::Fallback
                     | OutboundType::UrlTest
                     | OutboundType::Smart
                     | OutboundType::LoadBalance
             ) {
+                let mut pending_relay_depth = None;
+                if check_smart_udp && matches!(proto, OutboundType::Relay) {
+                    let depth = parent_depth + visited.len() + 1;
+                    if depth > 16 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "relay chain exceeds maximum depth",
+                        ));
+                    }
+                    pending_relay_depth = Some(depth);
+                } else if check_smart_udp && !handler.support_udp().await {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "selected Smart proxy does not support UDP",
+                    ));
+                }
                 return Ok(Self {
                     handler,
                     selector_chain,
                     selector_selection_identity,
+                    pending_relay_depth,
                 });
             }
-            if visited.len() >= 16
+            if parent_depth + visited.len() >= 16
                 || visited.iter().any(|prior| Arc::ptr_eq(prior, &handler))
             {
                 return Err(io::Error::new(
@@ -103,10 +175,22 @@ impl PinnedOutbound {
                     handler.name()
                 ))
             })?;
-            let selected = group.select_proxy_for_connection(session).await?;
-            if track_selector_selections
-                && matches!(handler.proto(), OutboundType::Selector)
+            // Smart requires a UDP-capable leaf. A capability preview of a
+            // nested group can differ from the actual per-session choice and
+            // would stall round-robin forever on an unsupported member.
+            if matches!(proto, OutboundType::Smart)
+                && session.network == crate::session::Network::Udp
             {
+                check_smart_udp = true;
+            }
+            if check_smart_udp && !group.permits_udp_selection() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "UDP disabled in Smart group selection",
+                ));
+            }
+            let selected = group.select_proxy_for_connection(session).await?;
+            if track_selector_selections && matches!(proto, OutboundType::Selector) {
                 selector_selection_identity
                     .push((handler.name().to_owned(), selected.name().to_owned()));
             } else {
@@ -243,7 +327,7 @@ impl OutboundHandler for Handler {
     }
 
     async fn support_udp(&self) -> bool {
-        if !self.opts.udp {
+        if !self.permits_udp_selection() {
             return false;
         }
         match self.selected_proxy(false).await {
@@ -340,6 +424,10 @@ impl OutboundHandler for Handler {
 
 #[async_trait]
 impl GroupProxyAPIResponse for Handler {
+    fn permits_udp_selection(&self) -> bool {
+        self.opts.udp
+    }
+
     async fn get_proxies(&self) -> Vec<AnyOutboundHandler> {
         get_proxies_from_providers(&self.providers, false).await
     }
@@ -985,6 +1073,132 @@ mod path_selection_tests {
             .unwrap();
         later.append_stream_chain(&stream).await;
         assert_eq!(b.tcp_path_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn smart_udp_checks_the_actual_round_robin_member_once() {
+        use crate::proxy::{
+            group::{loadbalance, relay, smart},
+            socks::outbound,
+        };
+
+        let manager = ProxyManager::new(Arc::new(NoopResolver), None);
+        let wrap = |child: AnyOutboundHandler| -> AnyOutboundHandler {
+            Arc::new(smart::Handler::new(
+                smart::HandlerOptions {
+                    name: "smart".into(),
+                    udp: true,
+                    ..Default::default()
+                },
+                0,
+                vec![provider_for(vec![child])],
+                manager.clone(),
+            ))
+        };
+        let pool = |udp, members| -> AnyOutboundHandler {
+            Arc::new(loadbalance::Handler::new(
+                loadbalance::HandlerOptions {
+                    name: "pool".into(),
+                    udp,
+                    strategy: LoadBalanceStrategy::RoundRobin,
+                    ..Default::default()
+                },
+                vec![provider_for(members)],
+                manager.clone(),
+            ))
+        };
+        let udp = Session {
+            network: crate::session::Network::Udp,
+            ..Session::default()
+        };
+        // Distinct names are required because providers deduplicate by name.
+        // Capturing a member never opens its SOCKS endpoint.
+        let node = |name: &str, udp| -> AnyOutboundHandler {
+            Arc::new(outbound::Handler::new(outbound::HandlerOptions {
+                name: name.into(),
+                common_opts: Default::default(),
+                server: "127.0.0.1".into(),
+                port: 0,
+                user: None,
+                password: None,
+                udp,
+                tls_client: None,
+            }))
+        };
+        let b = node("b", true);
+        let c = node("c", true);
+        let group = wrap(pool(true, vec![node("a", false), b.clone(), c.clone()]));
+        for expected in [None, Some(&b), Some(&c), None, Some(&b)] {
+            assert_eq!(group.support_udp().await, expected.is_some());
+            let selected = PinnedOutbound::capture(group.clone(), &udp).await;
+            if let Some(member) = expected {
+                assert!(Arc::ptr_eq(&selected.unwrap().handler, member));
+            } else {
+                assert_eq!(
+                    selected.err().unwrap().kind(),
+                    io::ErrorKind::Unsupported
+                );
+            }
+        }
+
+        // A Relay may hide a dynamic hop. It must keep its logical name
+        // while checking the exact selected member, even for a single hop.
+        for hops in [1, 2] {
+            let mut members =
+                vec![pool(true, vec![node("a", false), b.clone(), c.clone()])];
+            if hops == 2 {
+                members.push(node("last", true));
+            }
+            let relay = relay::Handler::new_with_path_source(
+                relay::HandlerOptions {
+                    name: "chain".into(),
+                    ..Default::default()
+                },
+                vec![provider_for(members)],
+                Default::default(),
+            );
+            let group = wrap(relay);
+            for expected in [None, Some(&b), Some(&c), None] {
+                assert_eq!(group.support_udp().await, expected.is_some());
+                let selected = PinnedOutbound::capture(group.clone(), &udp).await;
+                if let Some(member) = expected {
+                    let selected = selected.unwrap();
+                    assert_eq!(selected.handler.name(), "chain");
+                    assert!(selected.handler.support_udp().await);
+                    let pinned = selected.handler.try_as_group_handler().unwrap();
+                    for _ in 0..2 {
+                        let members = pinned.get_proxies().await;
+                        assert_eq!(members.len(), hops);
+                        assert!(Arc::ptr_eq(&members[0], member));
+                        if hops == 2 {
+                            assert_eq!(members[1].name(), "last");
+                        }
+                    }
+                } else {
+                    assert_eq!(
+                        selected.err().unwrap().kind(),
+                        io::ErrorKind::Unsupported
+                    );
+                }
+            }
+        }
+
+        let disabled_selector = Arc::new(
+            Handler::new(
+                HandlerOptions {
+                    name: "manual".into(),
+                    udp: false,
+                    ..Default::default()
+                },
+                vec![provider_for(vec![b.clone()])],
+                None,
+            )
+            .await,
+        );
+        for disabled in [pool(false, vec![b]), pool(true, vec![disabled_selector])] {
+            let result = PinnedOutbound::capture(wrap(disabled), &udp).await;
+            assert_eq!(result.err().unwrap().kind(), io::ErrorKind::Unsupported);
+        }
     }
 
     #[tokio::test]

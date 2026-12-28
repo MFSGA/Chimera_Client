@@ -134,7 +134,7 @@ impl OutboundHandler for Handler {
     }
 
     async fn support_udp(&self) -> bool {
-        if !self.opts.udp {
+        if !self.permits_udp_selection() {
             return false;
         }
         let proxies = self.get_proxies(false).await;
@@ -204,6 +204,10 @@ impl OutboundHandler for Handler {
 
 #[async_trait]
 impl GroupProxyAPIResponse for Handler {
+    fn permits_udp_selection(&self) -> bool {
+        self.opts.udp
+    }
+
     async fn get_proxies(&self) -> Vec<AnyOutboundHandler> {
         Handler::get_proxies(self, false).await
     }

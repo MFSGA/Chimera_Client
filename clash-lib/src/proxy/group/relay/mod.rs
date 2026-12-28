@@ -17,7 +17,7 @@ use crate::{
     proxy::{
         AnyOutboundHandler, ConnectorType, DialWithConnector, HandlerCommonOptions,
         OutboundHandler, OutboundType,
-        group::GroupProxyAPIResponse,
+        group::{GroupProxyAPIResponse, selector::PinnedOutbound},
         utils::{
             DirectConnector, NetworkPathSource, ProxyConnector, RemoteConnector,
             provider_helper::get_proxies_from_providers,
@@ -26,15 +26,23 @@ use crate::{
     session::Session,
 };
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct HandlerOptions {
     pub common_opts: HandlerCommonOptions,
     pub name: String,
 }
 
+enum Members {
+    Providers(Vec<ThreadSafeProxyProvider>),
+    Pinned {
+        hops: Vec<AnyOutboundHandler>,
+        last_chain: Vec<String>,
+    },
+}
+
 pub struct Handler {
     opts: HandlerOptions,
-    providers: Vec<ThreadSafeProxyProvider>,
+    members: Members,
     /// Shared path observations let relay's first proxy hop use the same
     /// network-aware connector as ordinary outbound proxies.
     network_path_source: NetworkPathSource,
@@ -57,13 +65,63 @@ impl Handler {
     ) -> AnyOutboundHandler {
         Arc::new(Self {
             opts,
-            providers,
+            members: Members::Providers(providers),
             network_path_source,
         })
     }
 
     async fn get_proxies(&self, touch: bool) -> Vec<AnyOutboundHandler> {
-        get_proxies_from_providers(&self.providers, touch).await
+        match &self.members {
+            Members::Providers(providers) => {
+                get_proxies_from_providers(providers, touch).await
+            }
+            Members::Pinned { hops, .. } => hops.clone(),
+        }
+    }
+
+    /// A per-association view has no pool of its own. Its real hops must
+    /// still be checked, but retaining this view would grow the pool index.
+    pub(crate) fn is_pinned(&self) -> bool {
+        matches!(self.members, Members::Pinned { .. })
+    }
+
+    /// Only used for a Smart UDP selection. Check the same prefix as
+    /// support_udp, retaining the actual choices for the subsequent dial.
+    pub(super) async fn pin_udp(
+        &self,
+        session: &Session,
+        depth: usize,
+    ) -> io::Result<AnyOutboundHandler> {
+        let mut hops = self.get_proxies(true).await;
+        if hops.is_empty() {
+            return Err(new_io_error("no proxy available"));
+        }
+        let mut last_chain = Vec::new();
+        let count = hops.len();
+        for (index, hop) in hops.iter_mut().enumerate() {
+            if matches!(hop.support_connector().await, ConnectorType::All) {
+                break;
+            }
+            let selected =
+                PinnedOutbound::capture_inner(hop.clone(), session, depth).await?;
+            *hop = selected.handler;
+            if index + 1 == count {
+                last_chain = selected.selector_chain;
+            }
+        }
+        Ok(Arc::new(Self {
+            opts: self.opts.clone(),
+            members: Members::Pinned { hops, last_chain },
+            network_path_source: self.network_path_source.clone(),
+        }))
+    }
+
+    async fn append_pinned_chain(&self, datagram: &BoxedChainedDatagram) {
+        if let Members::Pinned { last_chain, .. } = &self.members {
+            for group in last_chain.iter().rev() {
+                datagram.append_to_chain(group).await;
+            }
+        }
     }
 }
 
@@ -157,7 +215,9 @@ impl OutboundHandler for Handler {
             1 => {
                 let proxy = proxies[0].clone();
                 debug!("udp relay `{}` via proxy `{}`", self.name(), proxy.name());
-                proxy.connect_datagram(sess, resolver).await
+                let datagram = proxy.connect_datagram(sess, resolver).await?;
+                self.append_pinned_chain(&datagram).await;
+                Ok(datagram)
             }
             _ => {
                 let mut connector: Box<dyn RemoteConnector> =
@@ -184,6 +244,7 @@ impl OutboundHandler for Handler {
                     )
                     .await?;
 
+                self.append_pinned_chain(&d).await;
                 let paths = d.network_path_ids();
                 let chained =
                     ChainedDatagramWrapper::new_with_network_path_ids(d, paths);
@@ -204,6 +265,10 @@ impl OutboundHandler for Handler {
 
 #[async_trait]
 impl GroupProxyAPIResponse for Handler {
+    fn as_relay(&self) -> Option<&Handler> {
+        Some(self)
+    }
+
     async fn get_proxies(&self) -> Vec<AnyOutboundHandler> {
         Handler::get_proxies(self, false).await
     }

@@ -1617,6 +1617,16 @@ async fn assert_connected_udp_flow_explain(
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial]
 async fn socks5_udp_outbound_roundtrip_is_queryable_from_path_explain() {
+    udp_outbound_roundtrip(false).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[serial_test::serial]
+async fn smart_relay_dials_the_udp_member_checked_during_capture() {
+    udp_outbound_roundtrip(true).await;
+}
+
+async fn udp_outbound_roundtrip(smart_relay: bool) {
     let upstream = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("failed to bind local SOCKS5 UDP upstream");
@@ -1634,6 +1644,27 @@ async fn socks5_udp_outbound_roundtrip_is_queryable_from_path_explain() {
 
     let api_port = available_port();
     let socks_port = available_port();
+    // A second selection during the same dial would choose REJECT.
+    let route = if smart_relay {
+        r#"proxy-groups:
+  - name: pool
+    type: load-balance
+    proxies: [socks5-udp-out, REJECT]
+    url: http://127.0.0.1/
+    interval: 0
+    strategy: round-robin
+  - name: chain
+    type: relay
+    proxies: [pool]
+  - name: SMART
+    type: smart
+    interval: 0
+    proxies: [chain]
+rules:
+  - MATCH,SMART"#
+    } else {
+        "rules: [\"MATCH,socks5-udp-out\"]"
+    };
     let config = format!(
         r#"allow-lan: false
 bind-address: 127.0.0.1
@@ -1651,8 +1682,7 @@ proxies:
     server: 127.0.0.1
     port: {upstream_port}
     udp: true
-rules:
-  - MATCH,socks5-udp-out
+{route}
 "#
     );
     let cwd =
@@ -1670,6 +1700,9 @@ rules:
     .expect("failed to start SOCKS5 UDP Explain integration client");
     wait_for_initial_network_observation(api_port).await;
 
+    if smart_relay {
+        assert_eq!(get_api_json(api_port, "/proxies/SMART").await["udp"], true);
+    }
     // Start bounded fixture waits only after core startup and its initial
     // network snapshot, so slow CI startup cannot expire the local servers.
     let upstream_task = tokio::spawn(async move {
@@ -1725,6 +1758,11 @@ rules:
         {}
     });
 
+    let follow_ups: &[&[u8]] = if smart_relay {
+        &[b"smart-second", b"\x00\xffthird", b"fourth"]
+    } else {
+        &[]
+    };
     let relay_task = tokio::spawn(async move {
         let mut packet = vec![0u8; 65_535];
         let (len, client_addr) = tokio::time::timeout(
@@ -1774,6 +1812,25 @@ rules:
             .send_to(&response, client_addr)
             .await
             .expect("failed to return SOCKS5 UDP response");
+
+        // The same association must keep its source socket and destination.
+        for &payload in follow_ups {
+            let (len, peer) = tokio::time::timeout(
+                Duration::from_secs(10),
+                relay.recv_from(&mut packet),
+            )
+            .await
+            .expect("timed out waiting for a follow-up SOCKS5 UDP datagram")
+            .expect("failed to receive a follow-up SOCKS5 UDP datagram");
+            assert_eq!(peer, client_addr);
+            response.truncate(10);
+            response.extend_from_slice(payload);
+            assert_eq!(&packet[..len], response.as_slice());
+            relay
+                .send_to(&packet[..len], peer)
+                .await
+                .expect("failed to echo a follow-up SOCKS5 UDP datagram");
+        }
     });
 
     let client = tokio::time::timeout(
@@ -1801,9 +1858,31 @@ rules:
     assert_connected_udp_flow_explain(
         api_port,
         target_addr.port(),
-        "socks5-udp-out",
+        if smart_relay {
+            "chain"
+        } else {
+            "socks5-udp-out"
+        },
     )
     .await;
+    if smart_relay {
+        assert_eq!(get_api_json(api_port, "/proxies/SMART").await["udp"], false);
+    }
+
+    // REJECT is next in the pool. Existing traffic must not select it or
+    // advance the cursor back to the UDP-capable SOCKS5 member.
+    for &payload in follow_ups {
+        client
+            .send_ipv4(payload, [127, 0, 0, 1], target_addr.port())
+            .await;
+        let (response, source) =
+            tokio::time::timeout(Duration::from_secs(5), client.recv())
+                .await
+                .expect("timed out waiting for a follow-up SOCKS5 UDP echo");
+        assert_eq!(response, payload);
+        assert_eq!(source, target_addr.to_string());
+        assert_eq!(get_api_json(api_port, "/proxies/SMART").await["udp"], false);
+    }
 
     drop(client);
     relay_task.await.expect("SOCKS5 UDP relay task failed");

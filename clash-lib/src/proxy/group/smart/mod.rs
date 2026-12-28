@@ -121,7 +121,7 @@ impl OutboundHandler for Handler {
     }
 
     async fn support_udp(&self) -> bool {
-        if !self.opts.udp {
+        if !self.permits_udp_selection() {
             return false;
         }
         match self.select(false).await {
@@ -206,6 +206,10 @@ impl OutboundHandler for Handler {
 
 #[async_trait]
 impl GroupProxyAPIResponse for Handler {
+    fn permits_udp_selection(&self) -> bool {
+        self.opts.udp
+    }
+
     async fn get_proxies(&self) -> Vec<AnyOutboundHandler> {
         Handler::get_proxies(self, false).await
     }
@@ -216,24 +220,11 @@ impl GroupProxyAPIResponse for Handler {
 
     async fn select_proxy_for_connection(
         &self,
-        session: &Session,
+        _session: &Session,
     ) -> io::Result<AnyOutboundHandler> {
-        if session.network == crate::session::Network::Udp && !self.opts.udp {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "Smart UDP disabled",
-            ));
-        }
-        let selected = self.required_selection().await?;
-        if session.network == crate::session::Network::Udp
-            && !selected.support_udp().await
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "selected Smart proxy does not support UDP",
-            ));
-        }
-        Ok(selected)
+        // PinnedOutbound checks UDP on the actual leaf after all dynamic
+        // choices, avoiding a second selection with a synthetic session.
+        self.required_selection().await
     }
 
     fn get_latency_test_url(&self) -> Option<String> {

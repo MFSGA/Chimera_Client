@@ -1729,8 +1729,29 @@ impl Dispatcher {
                         | OutboundType::Smart
                         | OutboundType::LoadBalance
                 );
-                let pinned =
-                    match crate::proxy::group::selector::PinnedOutbound::capture(
+                let record_selection_failure =
+                    async |kind: &str, error: &std::io::Error| {
+                        let versions_at_failure = explain_versions_from_status(
+                            network_status.as_ref(),
+                            packet_generation,
+                        )
+                        .await;
+                        store_path_decision(
+                            network_status.as_ref(),
+                            dispatch_failure_record(
+                                explain_flow_id,
+                                explain_versions_at_start,
+                                versions_at_failure,
+                                requested_route.clone(),
+                                &sess.destination,
+                                kind,
+                                error.to_string(),
+                            ),
+                        )
+                        .await;
+                    };
+                let mut pinned =
+                    match crate::proxy::group::selector::PinnedOutbound::capture_for_udp_packet(
                         selected.handler,
                         &sess,
                     )
@@ -1738,24 +1759,7 @@ impl Dispatcher {
                     {
                         Ok(pinned) => pinned,
                         Err(error) => {
-                            let versions_at_failure = explain_versions_from_status(
-                                network_status.as_ref(),
-                                packet_generation,
-                            )
-                            .await;
-                            store_path_decision(
-                                network_status.as_ref(),
-                                dispatch_failure_record(
-                                    explain_flow_id,
-                                    explain_versions_at_start,
-                                    versions_at_failure,
-                                    requested_route.clone(),
-                                    &sess.destination,
-                                    "outboundGroupSelectionFailed",
-                                    error.to_string(),
-                                ),
-                            )
-                            .await;
+                            record_selection_failure("outboundGroupSelectionFailed", &error).await;
                             warn!(requested_outbound = %requested_outbound_name, error = %error, "could not capture selector's outbound for UDP flow");
                             continue;
                         }
@@ -1772,28 +1776,12 @@ impl Dispatcher {
                         );
                     }
                 }
-                if let Err(error) = mgr
-                    .ensure_outbound_ready_for_new_flow(&pinned.handler)
-                    .await
+                if !pinned.needs_relay_dial()
+                    && let Err(error) = mgr
+                        .ensure_outbound_ready_for_new_flow(&pinned.handler)
+                        .await
                 {
-                    let versions_at_failure = explain_versions_from_status(
-                        network_status.as_ref(),
-                        packet_generation,
-                    )
-                    .await;
-                    store_path_decision(
-                        network_status.as_ref(),
-                        dispatch_failure_record(
-                            explain_flow_id,
-                            explain_versions_at_start,
-                            versions_at_failure,
-                            requested_route.clone(),
-                            &sess.destination,
-                            "outboundPoolNotReady",
-                            error.to_string(),
-                        ),
-                    )
-                    .await;
+                    record_selection_failure("outboundPoolNotReady", &error).await;
                     warn!(requested_outbound = %requested_outbound_name, actual_outbound = pinned.handler.name(), error = %error, "outbound pool is not safe for new UDP flow");
                     continue;
                 }
@@ -2152,6 +2140,44 @@ impl Dispatcher {
                             resolved_dest = %sess.destination,
                             "building outbound datagram"
                         );
+                        // The Relay name identifies the association. Only
+                        // a new socket needs a fresh choice of its inner hops.
+                        if pinned.needs_relay_dial() {
+                            if let Err(error) =
+                                pinned.pin_relay_for_dial(&sess).await
+                            {
+                                record_selection_failure(
+                                    "outboundGroupSelectionFailed",
+                                    &error,
+                                )
+                                .await;
+                                warn!(requested_outbound = %requested_outbound_name, error = %error, "could not select UDP relay hops");
+                                continue;
+                            }
+                            if let Err(error) = mgr
+                                .ensure_outbound_ready_for_new_flow(&pinned.handler)
+                                .await
+                            {
+                                record_selection_failure(
+                                    "outboundPoolNotReady",
+                                    &error,
+                                )
+                                .await;
+                                warn!(requested_outbound = %requested_outbound_name, error = %error, "UDP relay pool is not ready");
+                                continue;
+                            }
+                            if !outbound_handle_guard
+                                .generation_is_current(packet_generation)
+                            {
+                                queue_udp_packet_retry(
+                                    packet,
+                                    &mut pending_retry,
+                                    &mut stale_retries,
+                                );
+                                continue;
+                            }
+                        }
+                        let handler = &pinned.handler;
                         let connect_resolver =
                             Self::resolver_for_outbound(&resolver, &outbound_name);
                         let traffic_proof =
