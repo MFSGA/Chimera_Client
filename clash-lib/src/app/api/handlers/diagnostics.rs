@@ -19,6 +19,7 @@ use crate::{
         dispatcher::{FlowLifecycle, RecentClosure, StatisticsManager},
         dns::{DnsHealthStatus, ThreadSafeDNSResolver},
         flow::{PathDecisionRecord, PathExecutionOutcome},
+        router::RulePlanSummary,
         runtime_state::NetworkPhase,
     },
 };
@@ -29,6 +30,7 @@ struct Diagnostics {
     statistics: Arc<StatisticsManager>,
     global: Arc<tokio::sync::Mutex<GlobalState>>,
     resolver: ThreadSafeDNSResolver,
+    routing: RulePlanSummary,
     #[cfg(feature = "tun")]
     tun: crate::proxy::tun::runner::TunRuntime,
 }
@@ -38,6 +40,7 @@ pub fn routes(
     statistics: Arc<StatisticsManager>,
     global: Arc<tokio::sync::Mutex<GlobalState>>,
     resolver: ThreadSafeDNSResolver,
+    routing: RulePlanSummary,
     #[cfg(feature = "tun")] tun: crate::proxy::tun::runner::TunRuntime,
 ) -> Router<Arc<AppState>> {
     Router::new()
@@ -48,6 +51,7 @@ pub fn routes(
             statistics,
             global,
             resolver,
+            routing,
             #[cfg(feature = "tun")]
             tun,
         })
@@ -74,6 +78,7 @@ struct Overview {
     network_version: u64,
     phase: NetworkPhase,
     dns_status: DnsHealthStatus,
+    routing: RulePlanSummary,
     tun_status: &'static str,
     attempts: Vec<FailedAttempt>,
     closures: Vec<RecentClosure>,
@@ -117,6 +122,7 @@ async fn overview(State(state): State<Diagnostics>) -> impl IntoResponse {
             network_version,
             phase,
             dns_status,
+            routing: state.routing,
             tun_status,
             attempts,
             closures,

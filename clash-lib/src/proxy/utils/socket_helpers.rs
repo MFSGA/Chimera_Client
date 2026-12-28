@@ -279,23 +279,33 @@ async fn default_outbound_interface() -> io::Result<Option<OutboundInterface>> {
     Ok(saved)
 }
 
+#[cfg(all(test, feature = "tun", any(target_os = "linux", target_os = "macos")))]
+tokio::task_local! {
+    static INTERFACE_LOOKUPS: std::cell::Cell<usize>;
+}
+
 #[cfg(feature = "tun")]
 async fn effective_interface_for_destination(
     destination: Option<std::net::IpAddr>,
     explicit: Option<&OutboundInterface>,
     #[cfg(target_os = "linux")] so_mark: Option<u32>,
 ) -> std::io::Result<Option<OutboundInterface>> {
-    let default_iface = default_outbound_interface().await?;
-    #[cfg(target_os = "macos")]
-    let default_iface = if destination.is_some_and(|ip| ip.is_ipv6()) {
-        crate::app::net::DEFAULT_OUTBOUND_INTERFACE_V6
-            .read()
-            .await
-            .clone()
-            .or(default_iface)
+    let default_iface = if explicit.is_none() {
+        default_outbound_interface().await?
     } else {
-        default_iface
+        None
     };
+    #[cfg(target_os = "macos")]
+    let default_iface =
+        if explicit.is_none() && destination.is_some_and(|ip| ip.is_ipv6()) {
+            crate::app::net::DEFAULT_OUTBOUND_INTERFACE_V6
+                .read()
+                .await
+                .clone()
+                .or(default_iface)
+        } else {
+            default_iface
+        };
     if explicit.is_none()
         && crate::app::net::OUTBOUND_INTERFACE_UNAVAILABLE
             .load(std::sync::atomic::Ordering::Acquire)
@@ -308,6 +318,12 @@ async fn effective_interface_for_destination(
     let effective_iface = select_effective_iface(explicit, &default_iface).cloned();
     #[cfg(feature = "tun")]
     let effective_iface = if let Some(iface) = effective_iface {
+        #[cfg(all(
+            test,
+            feature = "tun",
+            any(target_os = "linux", target_os = "macos")
+        ))]
+        let _ = INTERFACE_LOOKUPS.try_with(|count| count.set(count.get() + 1));
         Some(
             crate::app::net::get_interface_by_name(&iface.name).ok_or_else(
                 || {
@@ -496,34 +512,15 @@ pub async fn new_protected_tcp_stream(
     iface: Option<&OutboundInterface>,
     #[cfg(target_os = "linux")] so_mark: Option<u32>,
 ) -> std::io::Result<TcpStream> {
-    #[cfg(feature = "tun")]
-    {
-        let effective_iface = effective_interface_for_destination(
-            Some(endpoint.ip()),
-            iface,
-            #[cfg(target_os = "linux")]
-            so_mark,
-        )
-        .await?;
-        return new_tcp_stream(
-            endpoint,
-            effective_iface.as_ref(),
-            #[cfg(target_os = "linux")]
-            so_mark,
-        )
-        .await;
-    }
-
-    #[cfg(not(feature = "tun"))]
-    {
-        new_tcp_stream(
-            endpoint,
-            iface,
-            #[cfg(target_os = "linux")]
-            so_mark,
-        )
-        .await
-    }
+    // The common TCP dialer resolves the effective interface immediately
+    // before socket creation, including automatic TUN routing and validation.
+    new_tcp_stream(
+        endpoint,
+        iface,
+        #[cfg(target_os = "linux")]
+        so_mark,
+    )
+    .await
 }
 
 /// Create a protected TCP socket pinned to one observed interface and source
@@ -534,36 +531,14 @@ pub(crate) async fn new_protected_tcp_stream_with_source(
     source_address: SocketAddr,
     #[cfg(target_os = "linux")] so_mark: Option<u32>,
 ) -> std::io::Result<TcpStream> {
-    #[cfg(feature = "tun")]
-    {
-        let effective_iface = effective_interface_for_destination(
-            Some(endpoint.ip()),
-            Some(iface),
-            #[cfg(target_os = "linux")]
-            so_mark,
-        )
-        .await?;
-        return new_tcp_stream_with_source(
-            endpoint,
-            effective_iface.as_ref(),
-            Some(source_address),
-            #[cfg(target_os = "linux")]
-            so_mark,
-        )
-        .await;
-    }
-
-    #[cfg(not(feature = "tun"))]
-    {
-        new_tcp_stream_with_source(
-            endpoint,
-            Some(iface),
-            Some(source_address),
-            #[cfg(target_os = "linux")]
-            so_mark,
-        )
-        .await
-    }
+    new_tcp_stream_with_source(
+        endpoint,
+        Some(iface),
+        Some(source_address),
+        #[cfg(target_os = "linux")]
+        so_mark,
+    )
+    .await
 }
 
 /// Create a multi-destination UDP socket protected from TUN re-entry.
@@ -1096,6 +1071,56 @@ mod tests {
 
     struct CountingProtector {
         calls: Arc<AtomicUsize>,
+    }
+
+    #[cfg(all(feature = "tun", any(target_os = "linux", target_os = "macos")))]
+    #[tokio::test]
+    async fn protected_tcp_dials_validate_the_interface_once_per_socket() {
+        let mut iface = find_loopback_iface().expect("missing loopback");
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        super::INTERFACE_LOOKUPS
+            .scope(std::cell::Cell::new(0), async {
+                let plain = super::new_protected_tcp_stream(
+                    endpoint,
+                    Some(&iface),
+                    #[cfg(target_os = "linux")]
+                    None,
+                )
+                .await
+                .unwrap();
+                let _ = listener.accept().await.unwrap();
+                assert_eq!(super::INTERFACE_LOOKUPS.with(std::cell::Cell::get), 1);
+                drop(plain);
+                let pinned = super::new_protected_tcp_stream_with_source(
+                    endpoint,
+                    &iface,
+                    (Ipv4Addr::LOCALHOST, 0).into(),
+                    #[cfg(target_os = "linux")]
+                    None,
+                )
+                .await
+                .unwrap();
+                let _ = listener.accept().await.unwrap();
+                assert_eq!(super::INTERFACE_LOOKUPS.with(std::cell::Cell::get), 2);
+                drop(pinned);
+
+                // The next dial still refreshes the interface and fails closed.
+                iface.name = "__chimera_missing__".to_owned();
+                let error = super::new_protected_tcp_stream(
+                    endpoint,
+                    Some(&iface),
+                    #[cfg(target_os = "linux")]
+                    None,
+                )
+                .await
+                .unwrap_err();
+                assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+                assert_eq!(super::INTERFACE_LOOKUPS.with(std::cell::Cell::get), 3);
+            })
+            .await;
     }
 
     #[cfg(feature = "tun")]

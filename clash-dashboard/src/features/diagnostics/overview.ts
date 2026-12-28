@@ -4,6 +4,13 @@ import type { FlowDetail, Versions } from './diagnose.ts';
 interface Attempt { flowId: string; outcome: string; recordedAtMs: number }
 interface Closure { flowId: string; endReason: string; closedAtMs: number }
 
+interface RoutingSummary {
+  ruleCount: number;
+  indexedDomainRules: number;
+  inlineRules: number;
+  unreachableRules: number;
+}
+
 export interface Overview extends Versions {
   schemaVersion: 1;
   instanceId: string;
@@ -11,6 +18,7 @@ export interface Overview extends Versions {
   phase: string;
   dnsStatus: string;
   tunStatus: string;
+  routing?: RoutingSummary;
   attempts: Attempt[];
   closures: Closure[];
 }
@@ -19,12 +27,30 @@ function validTime(value: unknown) {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= 8640000000000000;
 }
 
+function validRouting(value: unknown): value is RoutingSummary {
+  if (!value || typeof value !== 'object') return false;
+  const { ruleCount, indexedDomainRules, inlineRules, unreachableRules } = value as RoutingSummary;
+  return [ruleCount, indexedDomainRules, inlineRules, unreachableRules].every(n => Number.isSafeInteger(n) && n >= 0)
+    && indexedDomainRules + inlineRules + unreachableRules <= ruleCount;
+}
+
+// Optional on older controllers. Never request /rules to fill in missing data.
+export function routingNote(snapshot: Overview) {
+  if (!validRouting(snapshot.routing)) return;
+  const { ruleCount, indexedDomainRules, unreachableRules } = snapshot.routing;
+  const counts = 'Routing rules · ' + ruleCount + ' total · ' + indexedDomainRules + ' indexed by domain';
+  if (!unreachableRules) return counts;
+  const tail = unreachableRules === 1 ? '1 rule follows' : unreachableRules + ' rules follow';
+  return counts + '. ' + tail + ' the first MATCH and cannot run.';
+}
+
 export function isOverview(value: unknown): value is Overview {
   if (!value || typeof value !== 'object') return false;
   const o = value as Partial<Overview>;
   return o.schemaVersion === 1 && isFlowId(o.instanceId) && validTime(o.capturedAtMs)
     && [o.configVersion, o.policyVersion, o.networkVersion].every(v => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0)
     && [o.phase, o.dnsStatus, o.tunStatus].every(v => typeof v === 'string' && v.length > 0)
+    && (o.routing === undefined || validRouting(o.routing))
     && Array.isArray(o.attempts) && o.attempts.length <= 16
     && o.attempts.every(e => isFlowId(e?.flowId) && typeof e.outcome === 'string' && validTime(e.recordedAtMs))
     && Array.isArray(o.closures) && o.closures.length <= 16

@@ -22,10 +22,9 @@ impl RuleMatcher for DomainSuffix {
     fn apply(&self, sess: &session::Session) -> bool {
         match &sess.destination {
             session::SocksAddr::Ip(_) => false,
-            session::SocksAddr::Domain(domain, _) => {
-                domain.ends_with((String::from(".") + self.suffix.as_str()).as_str())
-                    || domain == &self.suffix
-            }
+            session::SocksAddr::Domain(domain, _) => domain
+                .strip_suffix(self.suffix.as_str())
+                .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('.')),
         }
     }
 

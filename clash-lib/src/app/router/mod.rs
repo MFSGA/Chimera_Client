@@ -1,10 +1,13 @@
+mod compiled;
 mod execution;
 #[cfg(test)]
 mod rule_interface_tests;
 pub(crate) mod rules;
+pub(crate) mod udp;
 
 use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
 
+pub(crate) use compiled::RulePlanSummary;
 pub use rules::RuleMatcher;
 use tracing::{error, info};
 
@@ -95,11 +98,21 @@ impl RuleMatcher for InterfaceRule {
 
 pub struct Router {
     execution: execution::RuleExecution,
+    udp_prefix: udp::StaticPrefix,
     rule_providers: HashMap<String, ThreadSafeRuleProvider>,
     deferred_rule_providers: Vec<ThreadSafeRuleProvider>,
 }
 
 pub type ThreadSafeRouter = Arc<Router>;
+
+/// A runtime publishes this pair with its Dispatcher. A flow keeps the
+/// original rule indices, explanation and outbound registry together across
+/// reload. Group membership within that registry remains live.
+pub(crate) struct RoutingSnapshot {
+    pub(crate) router: ThreadSafeRouter,
+    pub(crate) outbound_manager:
+        crate::app::outbound::manager::ThreadSafeOutboundManager,
+}
 
 pub(crate) struct RouterProviderInitOptions {
     pub(crate) country_mmdb: Option<MmdbLookup>,
@@ -276,6 +289,8 @@ impl Router {
         )
         .await?;
 
+        let udp_prefix = udp::StaticPrefix::compile(&rules);
+        let compiled = compiled::CompiledRuleSet::compile(&rules);
         let rules = rules
             .into_iter()
             .map(|r| {
@@ -289,8 +304,10 @@ impl Router {
             .collect::<Result<Vec<_>, _>>()?;
 
         Ok(Self {
-            execution: execution::RuleExecution::new(
+            udp_prefix,
+            execution: execution::RuleExecution::from_compiled(
                 rules,
+                compiled,
                 dns_resolver,
                 country_mmdb,
                 asn_mmdb,
@@ -393,6 +410,10 @@ impl Router {
 
     pub fn get_rule_providers(&self) -> &HashMap<String, ThreadSafeRuleProvider> {
         &self.rule_providers
+    }
+
+    pub(crate) fn rule_plan_summary(&self) -> RulePlanSummary {
+        self.execution.compiled.summary
     }
 
     pub fn get_all_rules(&self) -> Vec<RuleSnapshot> {

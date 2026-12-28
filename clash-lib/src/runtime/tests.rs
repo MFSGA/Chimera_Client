@@ -950,6 +950,8 @@ rules:
     components.control_plane_dns_resolver.publish();
     components.dns_listener.publish();
     components
+        .dispatcher
+        .routing
         .outbound_manager
         .activate_deferred_providers_after_commit();
     tokio::time::timeout(std::time::Duration::from_secs(3), provider_server)
@@ -958,6 +960,8 @@ rules:
         .expect("provider server task panicked");
     assert_eq!(hits.load(Ordering::SeqCst), 1);
     let group = components
+        .dispatcher
+        .routing
         .outbound_manager
         .get_outbound("provider-group")
         .await
@@ -1066,6 +1070,8 @@ rules:
             );
     assert_eq!(hits.load(Ordering::SeqCst), 0);
     let provider = components
+        .dispatcher
+        .routing
         .outbound_manager
         .get_proxy_provider("candidate")
         .expect("candidate provider should remain registered");
@@ -1073,6 +1079,8 @@ rules:
     assert_eq!(cached_proxies.len(), 1);
     assert_eq!(cached_proxies[0].name(), "cached-node");
     let group = components
+        .dispatcher
+        .routing
         .outbound_manager
         .get_outbound("provider-group")
         .await
@@ -1086,6 +1094,8 @@ rules:
     components.control_plane_dns_resolver.publish();
     components.dns_listener.publish();
     components
+        .dispatcher
+        .routing
         .outbound_manager
         .activate_deferred_providers_after_commit();
     tokio::time::timeout(std::time::Duration::from_secs(3), server)
@@ -1299,6 +1309,8 @@ rules:
         .unwrap();
     assert!(
         components
+            .dispatcher
+            .routing
             .outbound_manager
             .get_proxy_provider("unused")
             .is_none()
@@ -1309,10 +1321,12 @@ rules:
     if selector == "rule-set:local" {
         assert!(std::sync::Arc::ptr_eq(
             &dns_rule_sets.get().unwrap()["local"],
-            &components.router.get_rule_providers()["Local"],
+            &components.dispatcher.routing.router.get_rule_providers()["Local"],
         ));
     }
     let group = components
+        .dispatcher
+        .routing
         .outbound_manager
         .get_outbound("provider-group")
         .await
@@ -1320,6 +1334,8 @@ rules:
     let proxies = group.try_as_group_handler().unwrap().get_proxies().await;
     assert_eq!(proxies[0].name(), "local-node");
     let selector = components
+        .dispatcher
+        .routing
         .outbound_manager
         .get_selector_control("provider-group")
         .unwrap();
@@ -1561,7 +1577,11 @@ rules:
     components.dns_resolver.publish();
     components.control_plane_dns_resolver.publish();
     components.dns_listener.publish();
-    components.router.activate_deferred_providers_after_commit();
+    components
+        .dispatcher
+        .routing
+        .router
+        .activate_deferred_providers_after_commit();
     tokio::time::timeout(std::time::Duration::from_secs(3), server)
         .await
         .expect("deferred rule-provider fetch did not start after commit")
@@ -1570,6 +1590,8 @@ rules:
 
     use crate::{Session, session::SocksAddr};
     let provider = components
+        .dispatcher
+        .routing
         .router
         .get_rule_providers()
         .get("candidate-rules")
@@ -1672,7 +1694,11 @@ rules:
     components.dns_resolver.publish();
     components.control_plane_dns_resolver.publish();
     components.dns_listener.publish();
-    components.router.activate_deferred_providers_after_commit();
+    components
+        .dispatcher
+        .routing
+        .router
+        .activate_deferred_providers_after_commit();
     tokio::time::timeout(std::time::Duration::from_secs(4), server)
         .await
         .expect("zero-interval bootstrap retry did not occur")
@@ -1680,6 +1706,8 @@ rules:
     assert_eq!(hits.load(Ordering::SeqCst), 2);
 
     let provider = components
+        .dispatcher
+        .routing
         .router
         .get_rule_providers()
         .get("candidate-rules")
@@ -1765,6 +1793,8 @@ rules:
     .expect("cached protected rule provider should prepare without remote access");
     assert_eq!(hits.load(Ordering::SeqCst), 0);
     let provider = components
+        .dispatcher
+        .routing
         .router
         .get_rule_providers()
         .get("candidate-rules")
@@ -1786,7 +1816,11 @@ rules:
     components.dns_resolver.publish();
     components.control_plane_dns_resolver.publish();
     components.dns_listener.publish();
-    components.router.activate_deferred_providers_after_commit();
+    components
+        .dispatcher
+        .routing
+        .router
+        .activate_deferred_providers_after_commit();
     assert!(
         tokio::time::timeout(std::time::Duration::from_millis(100), &mut server)
             .await
@@ -2116,6 +2150,8 @@ proxy-providers:
             .unwrap();
     assert!(
         components
+            .dispatcher
+            .routing
             .outbound_manager
             .get_proxy_provider("local")
             .is_some(),
@@ -2138,6 +2174,8 @@ proxy-providers:
     components.dns_resolver.publish();
     components.control_plane_dns_resolver.publish();
     components
+        .dispatcher
+        .routing
         .outbound_manager
         .resume_provider_health_checks_after_commit();
     let resumed =

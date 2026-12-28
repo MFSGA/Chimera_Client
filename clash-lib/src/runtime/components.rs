@@ -14,9 +14,7 @@ use crate::{
         dns::{self, ThreadSafeDNSResolver, config::DNSListenAddr},
         inbound::manager::InboundManager,
         logging::LogEvent,
-        outbound::manager::OutboundManager,
         profile,
-        router::Router,
     },
     config,
     runner::Runner,
@@ -49,8 +47,6 @@ pub(super) struct RuntimeComponents {
     pub(super) fake_ip_settings: Option<FakeIpRuntimeSettings>,
     pub(super) dns_resolver: ThreadSafeDNSResolver,
     pub(super) control_plane_dns_resolver: ThreadSafeDNSResolver,
-    pub(super) outbound_manager: Arc<OutboundManager>,
-    pub(super) router: Arc<Router>,
     pub(super) dispatcher: Arc<Dispatcher>,
     pub(super) statistics_manager: Arc<StatisticsManager>,
 
@@ -300,7 +296,11 @@ impl RuntimeComponents {
             self.dns_resolver.reset_transports(),
             async {
                 if path_changed {
-                    self.outbound_manager.reset_connection_pools().await
+                    self.dispatcher
+                        .routing
+                        .outbound_manager
+                        .reset_connection_pools()
+                        .await
                 } else {
                     Ok(0)
                 }
@@ -331,10 +331,10 @@ impl RuntimeComponents {
             global_state,
             self.dns_resolver.clone(),
             self.control_plane_dns_resolver.clone(),
-            self.outbound_manager.clone(),
+            self.dispatcher.routing.outbound_manager.clone(),
             self.statistics_manager.clone(),
             self.cache_store.clone(),
-            self.router.clone(),
+            self.dispatcher.routing.router.clone(),
             cwd.to_string_lossy().to_string(),
             Some(cancellation_token),
             self.dns_listen.clone(),
@@ -442,8 +442,6 @@ impl RuntimeComponents {
             fake_ip_settings: self.fake_ip_settings.clone(),
             dns_resolver: self.dns_resolver.clone(),
             control_plane_dns_resolver: self.control_plane_dns_resolver.clone(),
-            outbound_manager: self.outbound_manager.clone(),
-            router: self.router.clone(),
             dispatcher: self.dispatcher.clone(),
             statistics_manager: self.statistics_manager.clone(),
             #[cfg(feature = "tun")]

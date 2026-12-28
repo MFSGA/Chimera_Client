@@ -133,6 +133,22 @@ where
     Ok(res)
 }
 
+#[allow(dead_code)]
+pub async fn reload_config_payload(port: u16, payload: String) -> http::StatusCode {
+    let url = format!("http://127.0.0.1:{port}/configs");
+    let request = hyper::Request::put(&url)
+        .header(http::header::AUTHORIZATION, "Bearer clash-rs")
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .body(http_body_util::Full::new(bytes::Bytes::from(
+            serde_json::json!({"payload": payload}).to_string(),
+        )))
+        .unwrap();
+    send_http_request(url.parse().unwrap(), request)
+        .await
+        .unwrap()
+        .status()
+}
+
 /// Waits until the runtime has completed a successful recovery for its
 /// current observed network generation.
 #[allow(dead_code)]

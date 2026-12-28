@@ -32,3 +32,33 @@ test('health is separate from event evidence and drops unknown provider text', (
     assert.doesNotMatch(note, /Traffic verified/);
   }
 });
+
+test('the optional rule summary uses only bounded counts and never echoes a rule', async () => {
+  const { routingNote } = await import('../src/features/diagnostics/overview.ts');
+  const { redactedReport } = await import('../src/features/diagnostics/report.ts');
+  const routing = {
+    ruleCount: 104, indexedDomainRules: 100, inlineRules: 1, unreachableRules: 2,
+    payload: 'secret.example', interface: 'private-interface',
+  };
+  const current = { ...snapshot, routing };
+  assert.equal(isOverview(current), true);
+  assert.equal(routingNote(snapshot), undefined);
+  assert.doesNotMatch(redactedReport(snapshot, [], 'unknown'), /Routing rules/);
+  const note = routingNote(current);
+  assert.match(note, /104.*100.*2 rules.*MATCH/);
+  const report = redactedReport(current, [], 'unknown');
+  assert.ok(report.includes(note));
+  assert.doesNotMatch(report, /secret\.example|private-interface/);
+  assert.doesNotMatch(routingNote({ ...snapshot, routing: { ...routing, unreachableRules: 0 } }), /MATCH/);
+  assert.match(routingNote({ ...snapshot, routing: { ...routing, unreachableRules: 1 } }), /1 rule follows/);
+  for (const value of [
+    null, {}, { ...routing, ruleCount: 2 }, { ...routing, indexedDomainRules: -1 },
+    { ...routing, inlineRules: 0.5 }, { ...routing, ruleCount: Number.MAX_SAFE_INTEGER + 1 },
+    { ...routing, unreachableRules: 'secret.example' },
+  ]) {
+    const invalid = { ...snapshot, routing: value };
+    assert.equal(isOverview(invalid), false);
+    assert.equal(routingNote(invalid), undefined);
+    assert.doesNotMatch(redactedReport(invalid, [], 'unknown'), /secret\.example|Routing rules/);
+  }
+});

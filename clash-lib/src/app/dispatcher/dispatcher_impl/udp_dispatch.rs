@@ -14,19 +14,12 @@ use tokio_util::sync::ReusableBoxFuture;
 use tracing::debug;
 
 use super::{OutboundHandleKey, SocksAddr, UdpPacket};
-use crate::proxy::utils::ToCanonical;
+use crate::{app::router::udp::RouteKey, proxy::utils::ToCanonical};
 
 const ROUTING_MAX: usize = 256;
 const ROUTING_QUEUE: usize = 32;
 const MAX_WAITING_BYTES: usize = 4 * 1024 * 1024;
 const SETUP_TIMEOUT: Duration = Duration::from_secs(30);
-
-#[derive(Clone, PartialEq, Eq, Hash)]
-struct RouteKey {
-    src_addr: SocketAddr,
-    dst_addr: SocksAddr,
-    inbound_user: Option<String>,
-}
 
 pub(super) enum Outcome {
     Retry(UdpPacket),

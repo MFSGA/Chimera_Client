@@ -532,6 +532,7 @@ impl Runner for ApiRunner {
                     statistics_manager.clone(),
                     global_state.clone(),
                     dns_resolver.clone(),
+                    router.rule_plan_summary(),
                     #[cfg(feature = "tun")]
                     tun_runtime,
                 ))

@@ -297,10 +297,14 @@ async fn start_with_shutdown_token(
     let (traffic_tx, mut traffic_rx) = mpsc::channel(128);
     let traffic_reporter = network_status.write().await.traffic_reporter(traffic_tx);
     components
+        .dispatcher
+        .routing
         .outbound_manager
         .attach_network_status(network_status.clone())
         .await;
     components
+        .dispatcher
+        .routing
         .outbound_manager
         .attach_traffic_reporter(traffic_reporter.clone())
         .await;
@@ -512,8 +516,8 @@ async fn start_with_shutdown_token(
                         .await
                         {
                             Ok(components) => {
-                                components.outbound_manager.attach_network_status(network_status.clone()).await;
-                                components.outbound_manager.attach_traffic_reporter(traffic_reporter.clone()).await;
+                                components.dispatcher.routing.outbound_manager.attach_network_status(network_status.clone()).await;
+                                components.dispatcher.routing.outbound_manager.attach_traffic_reporter(traffic_reporter.clone()).await;
                                 components.dispatcher.attach_traffic_reporter(traffic_reporter.clone());
                                 components.dispatcher.attach_network_status(network_status.clone());
                                 components
@@ -821,10 +825,10 @@ async fn start_with_shutdown_token(
                     // point. Start their first remote read after publishing
                     // the committed DNS owners.
                     new_components
-                        .outbound_manager
+                        .dispatcher.routing.outbound_manager
                         .activate_deferred_providers_after_commit();
                     new_components
-                        .router
+                        .dispatcher.routing.router
                         .activate_deferred_providers_after_commit();
                     // Only a protected macOS TUN + Fake-IP candidate pauses
                     // its DNS owners *during construction*. It may skip eager
@@ -836,7 +840,7 @@ async fn start_with_shutdown_token(
                         && new_components.dns_resolver.fake_ip_enabled()
                     {
                         new_components
-                            .outbound_manager
+                            .dispatcher.routing.outbound_manager
                             .resume_provider_health_checks_after_commit();
                     }
 

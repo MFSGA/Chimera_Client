@@ -670,7 +670,13 @@ async fn association_does_not_cross_interfaces_or_same_name_replacements() {
         None,
     );
     key.handler = Some(super::udp_dispatch::HandlerId::new(&handler));
-    key.iface = Some(7);
+    let nic = |name: &str, index| {
+        Some(crate::app::flow::InterfaceId {
+            name: name.into(),
+            index,
+        })
+    };
+    key.iface = nic("uplink", 7);
     sessions.insert(
         key.clone(),
         tokio::spawn(std::future::pending()),
@@ -678,9 +684,12 @@ async fn association_does_not_cross_interfaces_or_same_name_replacements() {
         Arc::default(),
     );
     assert!(sessions.lookup(&key).is_some());
-    key.iface = Some(8);
+    key.iface = nic("uplink", 8);
     assert!(sessions.lookup(&key).is_none());
-    key.iface = Some(7);
+    key.iface = nic("replacement", 7);
+    assert!(sessions.lookup(&key).is_none());
+    key.iface = nic("uplink", 7);
+    assert!(sessions.lookup(&key).is_some());
     let replacement: crate::proxy::AnyOutboundHandler = Fixture::new().await.gate;
     key.handler = Some(super::udp_dispatch::HandlerId::new(&replacement));
     assert!(sessions.lookup(&key).is_none());

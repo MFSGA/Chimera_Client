@@ -383,20 +383,7 @@ async fn test_auth_required() {
 async fn tun_readback_tracks_reload_and_failed_controller_replacement() {
     use std::os::{fd::IntoRawFd, unix::net::UnixDatagram};
 
-    async fn reload(port: u16, payload: String) -> http::StatusCode {
-        let url = format!("http://127.0.0.1:{port}/configs");
-        let request = hyper::Request::put(&url)
-            .header(http::header::AUTHORIZATION, "Bearer clash-rs")
-            .header(http::header::CONTENT_TYPE, "application/json")
-            .body(http_body_util::Full::new(Bytes::from(
-                serde_json::json!({"payload": payload}).to_string(),
-            )))
-            .unwrap();
-        send_http_request(url.parse().unwrap(), request)
-            .await
-            .unwrap()
-            .status()
-    }
+    use common::reload_config_payload as reload;
 
     let (api_port, socks_port) = available_ports();
     let config = |port: u16| {
@@ -487,6 +474,12 @@ async fn diagnostic_reads_require_auth_and_distinguish_missing_evidence() {
     assert_eq!(snapshot["schemaVersion"], 1);
     assert_eq!(snapshot["instanceId"], caps["diagnostics"]["instanceId"]);
     assert_eq!(snapshot["dnsStatus"], "disabled");
+    assert_eq!(
+        snapshot["routing"],
+        serde_json::json!({
+            "ruleCount": 1, "indexedDomainRules": 0, "inlineRules": 1, "unreachableRules": 0
+        })
+    );
     assert_eq!(
         snapshot["tunStatus"],
         if cfg!(feature = "tun") {

@@ -209,3 +209,229 @@ RUSTFLAGS="--cfg tokio_unstable --cfg docker_test --cfg throughput_test" cargo t
 
 分别通过 1、34、130 和 11 项，存在重复覆盖。可独立撤回弱网载荷或 Salamander
 改动。若仍有超时，需核对实际收发字节和回执所在阶段。未在本机运行 Docker。
+
+## 5. v0.33.0 转发与规则对齐
+
+2026-12-27 从干净的 `codex/ai-v033-diagnostics`（`8317bfc1`）开始。
+本地 master 与 origin/master 均为 `91bd4909`，独立 AI 分支领先 40 笔。
+只读基线为 clash-rs `624b4265`、meow-rs `058db74f` 和 mihomo `95492550`。
+范围为 L2，沿用本地配置、诊断与 Smart 契约。没有调整 CI、版本、用户配置或系统网络。
+
+按以下顺序验证，再逐项做本地签名提交。
+
+1. `shadowsocks` 出站通过 `ProxySocket` 向现有 UDP Sink 发送。等待刷新时同一包只入队一次，回包保留地址和端口。
+2. 默认转发器的 `common::io` 缓冲在空闲时回收，保留大流量吞吐、半关闭、部分写和自定义容量。
+3. UDP 复用已有套接字与有效路由，规则、选择、网络、策略或映射变化后不得沿用旧决定。
+4. DIRECT 域名解析到回环时保持系统路由，保留强制接口约束、静态 hosts 和真实解析语义。
+5. 路由器在装载阶段准备规则与域名索引，匹配和解释使用一致快照。验证顺序、早停、重载和失败恢复。
+
+以 macOS arm64、Rust 1.100.1 为主，隔离 Cargo 构建目录，dev/test/release 构建时均设置
+`CARGO_PROFILE_<PROFILE>_DEBUG=0`。同机基准为本地 SOCKS5 回环和临时配置，基准结果不外推到公网或其他平台。
+
+### 5.1 Shadowsocks UDP 发送与回包来源
+
+沿用 `shadowsocks 1.25.0`。从 clash-rs 同路径 `proxy/shadowsocks/outbound/datagram.rs`
+移入单锁底层 datagram、等待刷新状态、按报文截断、地址转换、发送序号耗尽保护与慢写测试。
+本地保留 `AnyOutboundDatagram` 与 `Sink/Stream` 接口。只在传输返回完成后清除外层待发包，
+包括发送失败。取消发送后下一次就绪检查先完成待刷新包。测试涵盖地址为域名、IPv4、IPv6 的实际编解码，
+失败恢复、取消、截断、关闭及待刷新时重试。
+
+- `cargo test --locked --offline -p clash-lib --lib -- proxy::shadowsocks:: common::io:: app::router:: app::dispatcher:: proxy::utils::proxy_connector::direct:: app::dns::resolver::enhanced:: --test-threads=3` 基线 387 通过、7 忽略。默认库不启用 shadowsocks。
+- `cargo test --offline --locked -p clash-lib --lib --features shadowsocks -- proxy::shadowsocks:: --test-threads=3` 原有 14 通过，新增的前四项在修复前均失败，修复并增加取消用例后 19 通过。
+- `cargo test --locked --offline -p clash-lib --no-default-features --features shadowsocks --lib -- proxy::shadowsocks::outbound::datagram::tests::` 5 通过。
+- `cargo test --offline --locked -p clash-lib --features shadowsocks --test shadowsocks_integration_tests --test shadowsocks_multiuser_tests -- --test-threads=1` 6 通过，含 SS2022。
+- `cargo build --offline --locked --release -p clash-rs --no-default-features --features standard,aws-lc-rs` 前后均通过。外部回环探针使用独立 meow-rs 本地 AES-128-GCM 服务端，通过 SOCKS5 每个关联发 3 个独立编号报文，每个仅提交一次。每版 48 个关联，目标端首包重复由 43 降至 0，直连对照均为 0。样本不表示生产环境发生率。
+
+补测 clash-rs 同协议服务端。48 个关联里，原版 38 个重复首包，48 个出现来源未指定。修复后两项均为 0，各序号在目标和客户端各收到一次。
+
+### 5.2 TCP 分层缓冲与空闲回收
+
+采用 clash-rs 的 `app/dispatcher/relay/copy.rs` 内分配、回收、慢写尾部压缩与对应测试。
+每个工作线程最多保留一个已清零的备用缓冲。支持 16、32、64 KiB 这三种容量，非标准尺寸仍按指定值独立分配。
+参考 meow-rs 的 `meow-tunnel/src/relay.rs` 和双向扩容测试，仅在未指定容量时对 DIRECT 每个方向独立扩容。
+初始 16 KiB 与池中最小规格一致。累计写出 32 KiB 且旧数据清空后升到 64 KiB。
+其他出站默认 64 KiB，保留 SS2022 完整帧。显式指定的容量固定。沿用本地半关闭、流量统计、Hysteria
+分块读取和 Linux splice 切换逻辑。零容量会明确返回无效输入。
+
+- `cargo test --locked --offline -p clash-lib --lib -- common::io:: --test-threads=3` 21 通过。新增空闲回收测试在原实现上先失败。
+- `cargo test --locked --offline -p clash-lib --no-default-features --lib -- common::io:: --test-threads=2` 21 通过。
+- `cargo test --locked --offline -p clash-lib --lib --features hysteria -- common::io:: app::dispatcher::tracked:: app::dispatcher::dispatcher_impl::tests:: --test-threads=2` 62 通过。
+- `cargo fmt --all -- --check` 与 5.1 相同的 release 构建通过。
+
+将 5.1 加本批的构建与起点 `8317bfc1` 交替运行。用 macOS `proc_pid_rusage` 的物理内存占用增量，
+在 256/512 个独立 SOCKS5 连接均建立 250 ms 后测量，再逐个验证连接仍可用。
+256 条的 8 轮中位数 34.58 → 2.43 MiB，512 条的 4 轮中位数 68.84 → 4.57 MiB。
+每方向预热 8 MiB 后传 512 MiB，逐块核对序号与内容。8 轮下载/上传中位数为
+DIRECT 8473/8861 → 8727/8472 MiB/s，SS 3174/2946 → 3148/2905 MiB/s。
+短连接每轮预热 24 次再测 128 次，DIRECT 首次回包 P95 的跨轮中位数为 235 → 215 µs，
+SS 为 301 → 356 µs。吞吐和延迟存在波动，尤其留意 SS 短连接和 DIRECT 上传。
+
+为区分冷启动和持续负载，再做 12 轮交替复测。每进程先传 96 MiB，每方向再传 1024 MiB，
+短连接每轮测 192 次。取逐轮同负载相对变化的中位数，DIRECT 下载/上传 +0.57%/+0.38%，
+SS 下载/上传 −0.83%/−1.11%。DIRECT 首次回包 P95 128 → 130 µs，SS 202 → 207 µs。
+本机内存收益明确，短连接仍有小幅开销。未对 Linux splice、真机 TUN、跨设备吞吐作实测。
+
+### 5.3 UDP 重复报文的路由复用
+
+从 clash-rs `dispatcher_impl.rs` 复用按入站隔离的 `RouteKey`、1024 项上限、10 秒绝对期限、
+满载回收和测试。只记住当前不可变 Router 内静态规则的首个命中序号。
+构建时按规则类型找出连续的静态前缀，分别处理已有地址与待解析域名。到进程、地理位置、
+规则提供者、组合规则或需查 DNS 的条件就停止。后续规则即使是 MATCH 也不跨越这些条件缓存。
+只有一条简单规则时跳过查表。命中仍保留原始规则解释、地理信息和接口约束。
+
+每包先处理反向映射。源地址、原始目标、用户、逻辑目标及已解析 IP 都要一致。
+运行模式、网络套接字、配置、策略、网络观测与运行代数的变化使旧结果失效。没有缓存
+Smart、Selector 成员或接口。现有的组选择、路径规划、套接字寿命和重试校验仍在每包执行。
+一条真实的 SOCKS5 UDP 会话连续发送编号 1 至 6，动态切换 DIRECT、REJECT 和模式，
+验证 1、2、4、6 抵达，3、5 被拦截，最后恢复。
+
+- `cargo test --locked --offline -p clash-lib --lib -- app::router:: app::dispatcher:: --test-threads=3` 115 通过。
+- `cargo test --locked --offline -p clash-lib --no-default-features --lib -- app::router:: app::dispatcher::dispatcher_impl::udp_concurrency_tests:: --test-threads=2` 67 通过。
+- `cargo test --locked --offline -p clash-lib --test direct_udp_integration_tests --test composite_rule_integration_tests -- --test-threads=1` 5 + 3 通过。
+- `cargo fmt --all -- --check` 和 5.1 的 release 构建通过。
+
+SOCKS5 单目标 UDP，每轮每组新进程，预热 1536 个包后另建关联，发 3072 个带序号的 256 B 报文。
+8 轮交替，中位数如下。规则为 10,000 条不命中的 IP-CIDR,no-resolve 后接 MATCH,DIRECT。
+
+| 构建 | 仅 MATCH 的 P50（µs） | 1 万条 P50（µs） | 1 万条 P95（µs） |
+| --- | ---: | ---: | ---: |
+| 起点 8317bfc1 | 25.90 | 88.54 | 99.06 |
+| 本批 | 25.75 | 25.88 | 33.35 |
+| clash-rs 624b4265 | 25.79 | 25.69 | 32.67 |
+| meow-rs 058db74f | 22.71 | 22.65 | 29.37 |
+
+仅代表相同本机回环工作负载。持续换目标和含动态规则的场景仍可能逐包匹配。
+
+### 5.4 DIRECT 域名回环、接口查询和 hosts
+
+参考 clash-rs 的 `resolve_hosts_target`、`new_tcp_stream` 和 meow-rs 的
+`resolve_hosts_override`，沿用 Chimera 的解析器、单 IP hosts 数据结构、IDNA 规范化、连接竞速与网络策略。
+未指定接口、没有强制路径的回环地址首轮使用受保护的系统套接字，普通地址仍按路径计划拨号。
+每次 TCP 拨号在创建套接字前查一次有效接口，接口消失仍会失败，没有跨连接保存网卡状态。
+解析器的单地址和多地址调用都在真实查询前检查静态 hosts，主解析器与 DIRECT 子解析器共享
+已验证的只读表。独立引导和节点解析器保持隔离。沿用发布状态、重置、地址族、fake-IP 和生命周期限制。
+
+- `cargo test --locked --offline -p clash-lib --lib -- static_hosts_ local_domain_dials_ --test-threads=2` 三项先在原实现失败，修复后通过。
+- `cargo test --locked --offline -p clash-lib --lib -- app::dns::resolver::enhanced:: proxy::direct:: proxy::utils::proxy_connector::direct_connector:: proxy::utils::socket_helpers:: --test-threads=2` 325 通过，7 项现有真实 DNS/DHCP 测试忽略。
+- `cargo test --locked --offline -p clash-lib --no-default-features --lib -- static_hosts_ local_domain_ proxy::utils::proxy_connector::direct_connector:: proxy::utils::socket_helpers:: --test-threads=2` 42 通过。
+- `cargo test --locked --offline -p clash-lib --test dns_config_tests --test dns_legacy_golden_tests --test dns_policy_s01_tests --test dns_policy_s02_tests --test socket_protection_guard_tests --test direct_udp_integration_tests -- --test-threads=1` 112 通过。
+- `cargo fmt --all -- --check` 与 5.1 的 release 构建通过。对带和不带指定源地址的回环拨号分别计数，均仅查询一次接口。未切换真实网卡。
+
+8 轮交替，每进程 24 次预热和 160 次首包测量。不配置静态 hosts 时，隔离的本地 DNS 每进程
+解析一次。域名回环 P50 1589.10 → 215.69 µs，字面 IP 210.52 → 207.25 µs。
+1 万条后缀规则下 P50 1820.92 → 561.96 µs，剩余扫描开销留到 5.5。
+启用 hosts 后每进程查询数从 [1, 1, 1] 降至 [0, 0, 0]，两个参考构建也都是 0。
+关闭 use-hosts 并提供冲突静态地址后，三个新进程均按配置查询一次本地 DNS 且回包正常。
+`redir-host` 仍按原配置契约拒绝，本批未引入新 DNS 模式。
+
+### 5.5 编译规则与轻量诊断
+
+参考 meow-rs 的 `meow-tunnel/src/{rule_ir,match_engine}.rs` 及 `meow-trie/src/trie.rs`，
+移入按最小规则下标匹配的压缩域名树、分段计数和有序执行槽，保留 MIT 声明。
+装载超过 64 条规则时索引可表达的 DOMAIN 和 DOMAIN-SUFFIX。匹配不分配字符串，
+按原字节比较，保留大小写、末尾点及重复项的先后次序。不能索引的模式、规则集、
+正则、进程、地理和组合条件仍走原匹配器。内联端口、网络、CIDR 与 MATCH。
+首次索引命中前的其他条件仍可胜出。首个无条件 MATCH 后的规则仍然校验并原序返回。
+
+采用 clash-rs `app/router/mod.rs` 的 `match_entries` 查询时机。会话已有 IP 或首次延迟
+解析得到 IP 时填充地理元数据。新增测试在修复前因同一地址被查第二次而失败。
+这只约束会话元数据查询。显式 GEOIP 匹配器仍自行评估。缓存命中的 UDP 继续补充本包元数据。
+
+Dispatcher 在一个只读快照内持有路由器和出站管理器。TCP、UDP、控制器和重载恢复从同一快照
+取得这两个对象。组的成员和健康状态仍能动态更新。原匹配器继续提供命中类型、内容、接口及目标。
+通过真实 SOCKS5 回环、HTTP 重载和端口冲突测试，验证切换前、切换后与失败恢复后的
+`/connections`、路径解释、`/rules`、`/proxies` 和 `/diagnostics` 一致。
+
+控制器按[接口约定](dashboard-api-contract.md#passive-diagnostics)返回 4 个预计算计数。
+Dashboard 诊断页和脱敏报告复用同一响应，主机名、接口名和具体规则内容不进入摘要。
+完整 `/rules` 直接序列化有序的结构化快照，省去中间 JSON 树。
+
+同机复测用 8 轮交替顺序，附加规则均在最后的 MATCH 前。TCP 从本地 SOCKS5 建联计至首次
+校验回包，预热 24 次后每轮测 160 次。域名通过隔离的本地 DNS 应答，未启用 hosts。
+单目标 UDP 按 5.3 的 1536 包预热与 3072 包采样方式重新测量。表中为每轮 P50 的中位数，单位 µs。
+
+| 本地回环负载 | 起点 8317bfc1 | 五批合计 | clash-rs 624b4265 | meow-rs 058db74f |
+| --- | ---: | ---: | ---: | ---: |
+| 域名，仅 MATCH | 1587.94 | 216.79 | 221.35 | 210.27 |
+| 域名，1 万条 DOMAIN-SUFFIX | 1823.33 | 218.60 | 271.75 | 229.46 |
+| IP，仅 MATCH | 214.40 | 208.31 | 217.04 | 202.15 |
+| IP，1 万条 IP-CIDR | 356.58 | 295.71 | 465.79 | 394.38 |
+| 重复 UDP，1 万条 IP-CIDR | 87.77 | 25.69 | 25.73 | 22.58 |
+
+以上收益叠加了 5.4 的回环选路优化。新构建仅 MATCH 和加入 1 万条后缀的域名首包耗时接近。
+同一场景 1 万条后缀的空闲物理内存中位数从 9.37 增至 10.17 MiB，需考虑建索引的常驻成本。
+1 万条 CIDR 的 TCP P50 跨轮波动明显。当前逐条检查未聚合的 CIDR，不能据此推断任意 IP 规则都提速。
+
+另用 16 条在用连接与 1 万条后缀加 MATCH，复测鉴权读取。8 轮中 `/rules` 的解析结果、
+顺序与字节数一致，响应为 680,058 B，P50 2638 → 1752 µs。`/diagnostics` 由 255 增至
+349 B，P50 73.5 → 77.6 µs。不同接口的数据量不同，诊断摘要不能代替完整规则明细。
+两个本地 SS 服务端合计 96 个关联，原版 89 个重复首包，clash-rs 服务端的 48 个存在空来源。
+新构建两项都是 0，目标与客户端对 288 个编号均各收到一次，另有 48 个 DIRECT 对照关联通过。
+
+按 5.2 重测，8 轮 256/512 条空闲连接的物理内存增量中位数分别为 34.55 → 2.45 MiB 和
+68.83 → 4.58 MiB。首次 512 组在原版第 4 轮只建立了 482 条，未查明原因，整组剔除。
+探针增加 12 秒建连等待上限，轮间隔从 0.75 秒调至 3.25 秒，两版全部从头重测，逐条收发验证。
+12 轮预热后每方向传输 1 GiB。逐轮配对取中位数，DIRECT 下载/上传 −0.82%/+1.54%，
+SS −1.35%/−0.98%。DIRECT 短连接 P95 跨轮中位数 123.35 → 124.85 µs，SS 193.42 → 198.56 µs。
+这些变化很小，不能视作普遍的吞吐提升。SS 两次复测方向一致，仍需观察回收和清零成本。
+
+#### 本批回归与回退
+
+7 项新规则单测覆盖 1,500 组与独立顺序扫描的对照、1 万个共享后缀键、重复与深层模式、
+延迟解析、进程短路、地理库未命中、接口装饰、不可执行规则和无效引用。回环控制器回归
+另覆盖 70 条与 85 条前置规则间的成功重载和 99 条前置规则的失败恢复。
+
+以下命令使用仓库固定工具链及 5.1 的隔离构建设置，重复覆盖的测试按各命令单独计数。
+库测试和主动诊断用例在 macOS 通过 Cargo runner 的 `sandbox-exec` 限制为回环出站。
+未运行 11 项已标记忽略的测试，包括真实 DNS、DHCP、fake-IP 池和 TUN 路由。
+
+```bash
+cargo fmt --all -- --check
+git diff --check
+cargo build --locked --offline -p clash-rs
+cargo check --locked --offline --workspace
+cargo check --locked --offline -p clash-lib --no-default-features
+cargo clippy --offline --locked -p clash-lib --all-targets --all-features -- -D warnings
+CARGO_NET_OFFLINE=true bash ci/check-feature-profiles.sh
+cargo test --locked --offline -p clash-lib --all-features --lib -- --test-threads=3
+cargo test --locked --offline -p clash-lib --lib -- --test-threads=3
+cargo test --offline --locked -p clash-lib --test api_smoke_tests --test api_resource_tests --test connection_chain_tests --test api_reload_tests -- --test-threads=1
+cargo test --offline --locked -p clash-lib --test api_probe_tests --test ref_api_compat_tests -- --test-threads=1
+cargo test --locked --offline -p clash-lib --no-default-features --lib -- app::router:: app::dispatcher::dispatcher_impl::udp_concurrency_tests:: common::io:: static_hosts_ local_domain_ proxy::utils::proxy_connector::direct_connector:: proxy::utils::socket_helpers:: app::api::handlers::diagnostics:: --test-threads=2
+cargo test --locked --offline -p clash-lib --no-default-features --features shadowsocks --lib -- proxy::shadowsocks::outbound::datagram::tests::
+cargo test --locked --offline -p clash-lib --features shadowsocks --test shadowsocks_integration_tests --test shadowsocks_multiuser_tests -- --test-threads=1
+cargo test --locked --offline -p clash-lib --test dns_config_tests --test dns_legacy_golden_tests --test dns_policy_s01_tests --test dns_policy_s02_tests --test socket_protection_guard_tests --test direct_udp_integration_tests --test composite_rule_integration_tests -- --test-threads=1
+```
+
+编译、格式、Clippy 和 6 个构建档位通过。库全功能 1,726 通过、默认 1,498 通过，每组 11 忽略。
+其余按上列顺序分别通过 38、16、138、5、6、115 项。使用 Node 22.23.3、pnpm 11.27.0，
+在 `clash-dashboard` 运行 `node --experimental-strip-types --test tests/*.test.mjs` 通过 69 项，
+`pnpm run lint` 和 `pnpm run build` 通过。Chromium 以实际内嵌页面检查 10,002 条规则，
+1360 px 和 320 px 的预览和下载只发起一次概览读取，没有请求全量表或产生横向溢出。
+另以旧响应和错误计数验证向后兼容和拒绝路径。
+
+五批均无持久化格式迁移。可逆序撤回，优先撤回第五批并重建 Dashboard，避免留下依赖新字段的测试。
+未做 Linux splice、Windows Service、特权 TUN、物理网卡切换、真实公网或跨机吞吐验证。
+后续优先用相同工作负载在 Linux、Windows 复测，覆盖弱网和频繁换目标，继续观察 SS 尾延迟。
+
+### 5.6 独立复核补充验证
+
+复核基线为 `88f053f5`。以下检查仍在独立 AI 分支使用上面相同的本地回环环境与参考版本。
+
+#### UDP 路径与关联的身份
+
+复现了 Direct 切到 Rule 后规则索引正确更新、路径缓存仍能命中旧计划的情况。
+沿用已求得的规则下标、版本及实际目标，路径命中还需匹配接口名称与编号。
+即使域名和地址族不变，实际目标切到另一个 IP 或回环也会重新规划。可复用 UDP 关联仍按路径和
+出站能力共享，显式网卡须名称及编号同时匹配。未给所有关联增加按目标拆分的限制。
+
+```sh
+cargo test --locked --offline -p clash-lib --lib -- app::router:: app::dispatcher:: --test-threads=3
+cargo test --locked --offline -p clash-lib --test direct_udp_integration_tests --test composite_rule_integration_tests -- --test-threads=1
+cargo test --locked --offline -p clash-lib --no-default-features --lib -- app::router:: app::dispatcher::dispatcher_impl::udp_concurrency_tests:: udp_path_cache_tracks_mode_rule_interface_and_real_endpoint --test-threads=3
+cargo clippy --offline --locked -p clash-lib --all-targets --all-features -- -D warnings
+```
+
+按顺序通过 123、8、75 项及 Clippy。对动态规则和网卡变化使用确定性用例，未切换真实网卡。
+SS 来源验证范围为正常回显、地址编解码和首包计数。保留了既有的未匹配域名回复回退逻辑，
+尚未保证多目标并发时能还原任意无对应关系的来源。

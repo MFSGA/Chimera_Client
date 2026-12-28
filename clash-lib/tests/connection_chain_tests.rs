@@ -2115,3 +2115,125 @@ rules:
     assert_eq!(detail, failure);
     drop(client);
 }
+
+#[tokio::test(flavor = "current_thread")]
+#[serial_test::serial]
+async fn compiled_routing_and_explanations_follow_the_committed_reload_only() {
+    async fn verify(api: u16, socks: u16, group: &str, padding: usize) {
+        let diagnostics = get_api_json(api, "/diagnostics").await;
+        assert_eq!(
+            diagnostics["routing"],
+            serde_json::json!({
+                "ruleCount": padding + 4, "indexedDomainRules": padding + 2,
+                "inlineRules": 1, "unreachableRules": 1
+            })
+        );
+        let rules = get_api_json(api, "/rules").await;
+        let list = rules["rules"].as_array().unwrap();
+        assert_eq!(list.len(), padding + 4);
+        assert_eq!(
+            list[padding],
+            serde_json::json!({
+                "type": "DomainSuffix", "payload": "loop.test", "proxy": group
+            })
+        );
+        assert_eq!(list[padding + 1]["proxy"], "REJECT");
+        assert_eq!(list[padding + 3]["payload"], "unreachable.invalid");
+        let proxies = get_api_json(api, "/proxies").await;
+        for name in ["before-reload", "after-reload", "not-committed"] {
+            assert_eq!(proxies["proxies"].get(name).is_some(), name == group);
+        }
+
+        // A real SOCKS connection proves the indexed suffix outranks the
+        // exact REJECT and resolves to the group from the same generation.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::time::timeout(Duration::from_secs(6), async {
+            let (mut client, status) =
+                socks5_connect_domain_with_status(socks, "loop.test", port).await;
+            assert_eq!(status, 0);
+            let (mut peer, _) = listener.accept().await.unwrap();
+            client.write_all(b"ok").await.unwrap();
+            let mut buf = [0; 2];
+            peer.read_exact(&mut buf).await.unwrap();
+            assert_eq!(&buf, b"ok");
+            let connection = first_connection(api).await;
+            assert_eq!(connection["rule"], "DomainSuffix");
+            assert_eq!(connection["rulePayload"], "loop.test");
+            assert_eq!(connection["chains"], serde_json::json!(["DIRECT", group]));
+            let id = connection["id"].as_str().unwrap();
+            let decision =
+                get_api_json(api, &format!("/runtime/network/path-decision/{id}"))
+                    .await;
+            assert_eq!(decision["route"]["rule"], "DomainSuffix loop.test");
+            assert_eq!(decision["route"]["outbound"], group);
+            assert_eq!(decision["outcome"], "connected");
+        })
+        .await
+        .expect("indexed route did not reach the local target");
+    }
+
+    let cwd = tempfile::tempdir().unwrap();
+    let api_listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
+    let api = api_listener.local_addr().unwrap().port();
+    let socks = available_port();
+    let dns = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let ns = dns.local_addr().unwrap().port();
+    let config = |controller: u16, group: &str, padding: usize| {
+        let filler: String = (0..padding)
+            .map(|n| format!("  - DOMAIN,unused{n}.invalid,REJECT\n"))
+            .collect();
+        format!(
+            r#"allow-lan: false
+bind-address: 127.0.0.1
+socks-port: {socks}
+mode: rule
+log-level: error
+mmdb: null
+external-controller: 127.0.0.1:{controller}
+secret: clash-rs
+dns:
+  enable: true
+  use-hosts: true
+  ipv6: false
+  nameserver: ["udp://127.0.0.1:{ns}"]
+  default-nameserver: ["127.0.0.1"]
+hosts:
+  loop.test: 127.0.0.1
+proxy-groups:
+  - {{name: {group}, type: select, proxies: [DIRECT]}}
+rules:
+{filler}  - DOMAIN-SUFFIX,loop.test,{group}
+  - DOMAIN,loop.test,REJECT
+  - MATCH,REJECT
+  - DOMAIN,unreachable.invalid,DIRECT
+"#
+        )
+    };
+    drop(api_listener);
+    let _clash = ClashInstance::start(
+        Options {
+            config: Config::Str(config(api, "before-reload", 70)),
+            cwd: Some(cwd.path().to_string_lossy().into_owned()),
+            rt: None,
+            log_file: None,
+            config_path: None,
+        },
+        vec![api, socks],
+    )
+    .unwrap();
+    wait_for_initial_network_recovery(api).await;
+    verify(api, socks, "before-reload", 70).await;
+    assert_eq!(
+        common::reload_config_payload(api, config(api, "after-reload", 85)).await,
+        http::StatusCode::NO_CONTENT
+    );
+    verify(api, socks, "after-reload", 85).await;
+    let blocked = StdTcpListener::bind("127.0.0.1:0").unwrap();
+    let failed = config(blocked.local_addr().unwrap().port(), "not-committed", 99);
+    assert_eq!(
+        common::reload_config_payload(api, failed).await,
+        http::StatusCode::INTERNAL_SERVER_ERROR
+    );
+    verify(api, socks, "after-reload", 85).await;
+}

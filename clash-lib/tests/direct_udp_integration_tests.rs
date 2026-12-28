@@ -534,3 +534,92 @@ async fn network_recovery_replaces_udp_socket_without_restarting_inbound() {
     assert_eq!(status["failures"], 0);
     echo_task.abort();
 }
+
+#[tokio::test(flavor = "current_thread")]
+#[serial_test::serial]
+async fn cached_udp_rule_uses_the_live_selector_and_run_mode() {
+    use bytes::Bytes;
+    use http_body_util::Full;
+
+    let api_port = available_port();
+    let socks_port = available_port();
+    let config = format!(
+        r#"allow-lan: false
+bind-address: 127.0.0.1
+socks-port: {socks_port}
+mode: rule
+log-level: error
+mmdb: null
+external-controller: 127.0.0.1:{api_port}
+secret: clash-rs
+proxy-groups:
+  - name: live
+    type: select
+    proxies: [DIRECT, REJECT]
+rules:
+  - NETWORK,TCP,REJECT
+  - IP-CIDR,127.0.0.0/8,live,no-resolve
+  - MATCH,REJECT
+"#
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let _clash = ClashInstance::start(
+        Options {
+            config: Config::Str(config),
+            cwd: Some(dir.path().to_string_lossy().into_owned()),
+            rt: None,
+            log_file: None,
+            config_path: None,
+        },
+        vec![api_port, socks_port],
+    )
+    .unwrap();
+    wait_for_initial_network_recovery(api_port).await;
+
+    let update = async |path: &str, payload: &'static str| {
+        let uri: hyper::Uri = format!("http://127.0.0.1:{api_port}{path}")
+            .parse()
+            .unwrap();
+        let request = hyper::Request::put(uri.clone())
+            .header("Authorization", "Bearer clash-rs")
+            .header("Content-Type", "application/json")
+            .body(Full::new(Bytes::from_static(payload.as_bytes())))
+            .unwrap();
+        let response = common::send_http_request(uri, request).await.unwrap();
+        assert!(
+            response.status().is_success(),
+            "{path}: {}",
+            response.status()
+        );
+    };
+    let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let port = target.local_addr().unwrap().port();
+    let client = Socks5UdpSession::connect(socks_port).await;
+    let probe = async |seq: u8, delivered: bool| {
+        client.send_ipv4(&[seq], [127, 0, 0, 1], port).await;
+        let mut buf = [0; 8];
+        let limit = if delivered {
+            Duration::from_secs(3)
+        } else {
+            Duration::from_millis(250)
+        };
+        let received = tokio::time::timeout(limit, target.recv_from(&mut buf)).await;
+        if delivered {
+            let (n, _) = received.unwrap().unwrap();
+            assert_eq!(&buf[..n], &[seq]);
+        } else {
+            assert!(received.is_err(), "packet {seq} reused the old route");
+        }
+    };
+    update("/proxies/live", r#"{"name":"DIRECT"}"#).await;
+    probe(1, true).await;
+    probe(2, true).await;
+    update("/proxies/live", r#"{"name":"REJECT"}"#).await;
+    probe(3, false).await;
+    update("/configs/mode", r#"{"mode":"direct"}"#).await;
+    probe(4, true).await;
+    update("/configs/mode", r#"{"mode":"rule"}"#).await;
+    probe(5, false).await;
+    update("/proxies/live", r#"{"name":"DIRECT"}"#).await;
+    probe(6, true).await;
+}

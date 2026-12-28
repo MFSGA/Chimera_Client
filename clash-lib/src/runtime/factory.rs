@@ -564,8 +564,8 @@ pub(super) async fn create_components_with_cache_store(
 
     debug!("initializing dispatcher");
     let dispatcher = Arc::new(Dispatcher::new_with_process_mode(
-        outbound_manager.clone(),
-        router.clone(),
+        outbound_manager,
+        router,
         dns_resolver.clone(),
         config.general.mode,
         config.general.find_process_mode,
@@ -625,8 +625,6 @@ pub(super) async fn create_components_with_cache_store(
         fake_ip_settings,
         dns_resolver,
         control_plane_dns_resolver,
-        outbound_manager,
-        router,
         dispatcher,
         statistics_manager,
         inbound_manager,

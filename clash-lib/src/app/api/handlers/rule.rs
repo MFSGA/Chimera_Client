@@ -1,8 +1,11 @@
-use std::{collections::HashMap, sync::Arc};
+use std::sync::Arc;
 
 use axum::{Json, Router, extract::State, routing::get};
 
-use crate::app::{api::AppState, router::ThreadSafeRouter};
+use crate::app::{
+    api::AppState,
+    router::{RuleSnapshot, ThreadSafeRouter},
+};
 
 #[derive(Clone)]
 struct RuleState {
@@ -15,11 +18,15 @@ pub fn routes(router: ThreadSafeRouter) -> Router<Arc<AppState>> {
         .with_state(RuleState { router })
 }
 
-async fn get_rules(
-    State(state): State<RuleState>,
-) -> Json<HashMap<&'static str, serde_json::Value>> {
-    let rules = state.router.get_all_rules();
-    let mut response = HashMap::new();
-    response.insert("rules", serde_json::to_value(rules).unwrap_or_default());
-    Json(response)
+#[derive(serde::Serialize)]
+struct RulesResponse {
+    rules: Vec<RuleSnapshot>,
+}
+
+async fn get_rules(State(state): State<RuleState>) -> Json<RulesResponse> {
+    // Serialize the immutable router's snapshot directly. Keep the complete
+    // original order (including duplicates and the tail after MATCH).
+    Json(RulesResponse {
+        rules: state.router.get_all_rules(),
+    })
 }

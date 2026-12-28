@@ -176,43 +176,8 @@ impl DirectConnector {
             .into_iter()
             .map(|ip| SocketAddr::new(ip, port))
             .collect::<Vec<_>>();
-        let max_path_count = endpoints
-            .iter()
-            .map(|endpoint| {
-                selection
-                    .candidates_for_family(AddressFamily::from(endpoint.ip()))
-                    .len()
-            })
-            .max()
-            .unwrap_or_default();
-        let mut planned_attempts = Vec::new();
-
-        // Build rounds across resolved addresses so a long list in one family
-        // cannot consume the attempt budget before the other family is tried.
-        for path_index in 0..max_path_count {
-            for endpoint in &endpoints {
-                let family = AddressFamily::from(endpoint.ip());
-                if let Some(path) =
-                    selection.candidates_for_family(family).get(path_index)
-                {
-                    planned_attempts.push(DirectStreamAttempt {
-                        endpoint: *endpoint,
-                        path: Some(path.clone()),
-                    });
-                }
-            }
-        }
-        if !selection.required {
-            // Preferences may fall back to the operating system route after
-            // observed, locally bindable paths have failed.
-            if let Some(endpoint) = endpoints.first() {
-                planned_attempts.push(DirectStreamAttempt {
-                    endpoint: *endpoint,
-                    path: None,
-                });
-            }
-        }
-        planned_attempts.truncate(DIRECT_TCP_ATTEMPT_LIMIT);
+        let planned_attempts =
+            build_direct_stream_attempts(&endpoints, selection, iface);
         if planned_attempts.is_empty() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::NetworkUnreachable,
@@ -220,8 +185,9 @@ impl DirectConnector {
             ));
         }
 
-        let first_family = AddressFamily::from(endpoints[0].ip());
-        let ambiguous_first_family = selection.for_family(first_family).is_none()
+        let first_family = AddressFamily::from(planned_attempts[0].endpoint.ip());
+        let ambiguous_first_family = planned_attempts[0].path.is_some()
+            && selection.for_family(first_family).is_none()
             && selection.candidates_for_family(first_family).len() > 1;
         let initial_count = if ambiguous_first_family {
             DIRECT_TCP_PARALLEL_LIMIT
@@ -436,6 +402,71 @@ fn push_direct_stream_attempt(
         }
         .boxed(),
     );
+}
+
+/// A name can resolve to both local and remote addresses. Preserve the
+/// interleaved endpoint order and give an unpinned loopback its system route
+/// in the first round, without consuming physical path attempts first.
+fn build_direct_stream_attempts(
+    endpoints: &[SocketAddr],
+    selection: &DirectPathSelection,
+    iface: Option<&OutboundInterface>,
+) -> Vec<DirectStreamAttempt> {
+    let allow_system = !selection.required && iface.is_none();
+    let local =
+        |addr: &SocketAddr| allow_system && addr.ip().to_canonical().is_loopback();
+    let first = endpoints.first();
+    // With no usable observed routes keep the resolver's first answer first,
+    // even when a later answer is a loopback in another family.
+    let system_only = allow_system
+        && endpoints.iter().all(|addr| {
+            local(addr)
+                || selection
+                    .candidates_for_family(AddressFamily::from(addr.ip()))
+                    .is_empty()
+        });
+    let mut attempts = Vec::with_capacity(DIRECT_TCP_ATTEMPT_LIMIT);
+    for round in 0..DIRECT_TCP_ATTEMPT_LIMIT {
+        let before = attempts.len();
+        for endpoint in endpoints {
+            let path = if local(endpoint) || (system_only && first == Some(endpoint))
+            {
+                if round != 0 {
+                    continue;
+                }
+                None
+            } else if let Some(path) = selection
+                .candidates_for_family(AddressFamily::from(endpoint.ip()))
+                .get(round)
+            {
+                Some(path.clone())
+            } else {
+                continue;
+            };
+            attempts.push(DirectStreamAttempt {
+                endpoint: *endpoint,
+                path,
+            });
+            if attempts.len() == DIRECT_TCP_ATTEMPT_LIMIT {
+                return attempts;
+            }
+        }
+        if attempts.len() == before {
+            break;
+        }
+    }
+    // Keep the existing preference fallback, without dialing a loopback twice.
+    if !system_only
+        && !selection.required
+        && let Some(endpoint) =
+            first.filter(|addr| !addr.ip().to_canonical().is_loopback())
+    {
+        attempts.push(DirectStreamAttempt {
+            endpoint: *endpoint,
+            path: None,
+        });
+    }
+    attempts
 }
 
 fn build_proxy_endpoint_attempts(
@@ -2792,6 +2823,107 @@ mod tests {
             scope_id: None,
             gateway: None,
         }
+    }
+
+    #[test]
+    fn local_domain_plan_separates_addresses_and_preserves_required_paths() {
+        let v4: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let v6: SocketAddr = "[::1]:443".parse().unwrap();
+        let remote: SocketAddr = "203.0.113.7:443".parse().unwrap();
+        let mapped: SocketAddr = "[::ffff:127.0.0.2]:443".parse().unwrap();
+        let path = observed_path("wan", 4, "192.0.2.2".parse().unwrap(), 7);
+        let mut selection = super::DirectPathSelection {
+            ipv4: Some(path.clone()),
+            ipv6: Some(observed_path("wan", 4, "2001:db8::2".parse().unwrap(), 7)),
+            ..Default::default()
+        };
+        let mixed =
+            super::build_direct_stream_attempts(&[v6, remote, v4], &selection, None);
+        assert_eq!(mixed.len(), 3);
+        assert_eq!(mixed[0].endpoint, v6);
+        assert!(mixed[0].path.is_none());
+        assert_eq!(mixed[1].endpoint, remote);
+        assert_eq!(mixed[1].path.as_ref().unwrap().id, path.id);
+        assert_eq!(mixed[2].endpoint, v4);
+        assert!(mixed[2].path.is_none());
+
+        let local = super::build_direct_stream_attempts(&[mapped], &selection, None);
+        assert_eq!(local.len(), 1);
+        assert!(local[0].path.is_none());
+        let normal =
+            super::build_direct_stream_attempts(&[remote], &selection, None);
+        assert_eq!(normal.len(), 2);
+        assert!(normal[0].path.is_some());
+        assert!(normal[1].path.is_none());
+        let no_paths = super::build_direct_stream_attempts(
+            &[remote, v6],
+            &Default::default(),
+            None,
+        );
+        assert_eq!(no_paths[0].endpoint, remote);
+
+        let iface = outbound_interface("wan", 4);
+        let pinned =
+            super::build_direct_stream_attempts(&[v4], &selection, Some(&iface));
+        assert_eq!(pinned.len(), 1);
+        assert_eq!(pinned[0].path.as_ref().unwrap().id, path.id);
+        selection.required = true;
+        let hard = super::build_direct_stream_attempts(&[v4, v6], &selection, None);
+        assert_eq!(hard.len(), 2);
+        assert!(hard.iter().all(|attempt| attempt.path.is_some()));
+        selection.ipv6 = None;
+        assert!(
+            super::build_direct_stream_attempts(&[v6], &selection, None).is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn local_domain_dials_system_route_with_three_physical_candidates() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut resolver = MockClashResolver::new();
+        resolver
+            .expect_resolve_all()
+            .once()
+            .with(
+                mockall::predicate::eq("loop.test"),
+                mockall::predicate::eq(false),
+            )
+            .returning(|_, _| Ok(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]));
+        let selection = super::DirectPathSelection {
+            ipv4_candidates: (1..=3)
+                .map(|n| {
+                    observed_path(
+                        "__chimera_missing__",
+                        n,
+                        "192.0.2.241".parse().unwrap(),
+                        7,
+                    )
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let (mut stream, path) = DirectConnector::new()
+            .connect_stream_with_path_selection_result(
+                Arc::new(resolver),
+                "loop.test",
+                port,
+                None,
+                &selection,
+                #[cfg(target_os = "linux")]
+                None,
+            )
+            .await
+            .expect(
+                "an unpinned local endpoint must not consume physical path attempts",
+            );
+        assert!(path.is_none());
+        let (mut peer, addr) = listener.accept().await.unwrap();
+        assert!(addr.ip().is_loopback());
+        stream.write_all(b"loop").await.unwrap();
+        let mut received = [0u8; 4];
+        peer.read_exact(&mut received).await.unwrap();
+        assert_eq!(&received, b"loop");
     }
 
     #[test]

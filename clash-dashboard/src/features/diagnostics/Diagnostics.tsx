@@ -10,7 +10,7 @@ import { captureApiSettings } from '@/lib/api/client';
 import { useInitialFlow } from '@/lib/diagnosticLink';
 import { attributeSnapshot, snapshotLifetime, type Round } from './attribution';
 import { diagnose, type FlowDetail } from './diagnose';
-import { contextNote, labels, sameRuntime, timeline, type Overview } from './overview';
+import { contextNote, labels, routingNote, sameRuntime, timeline, type Overview } from './overview';
 import { ProbeComparison } from './ProbeComparison';
 import { ReportPreview } from './ReportPreview';
 import { SmartPreview } from './SmartPreview';
@@ -127,6 +127,7 @@ function Capture({ ticket }: { ticket?: unknown }) {
   if (problem) return <p role="alert" className="liquid-glass-card flex items-center gap-2 rounded-xl p-5"><AlertCircle size={16} /> {problem}</p>;
   if (!snapshot || !assessment) return <p role="status">Reading the controller…</p>;
   const status = labels(snapshot);
+  const routing = routingNote(snapshot);
   const events = timeline(snapshot);
   return (
     <>
@@ -151,6 +152,7 @@ function Capture({ ticket }: { ticket?: unknown }) {
           </div>
           <p className="leading-relaxed">{[...assessment.evidence, assessment.next].join(' ')}</p>
           <p className="text-xs">{assessment.limit}</p>
+          {routing && <p className="border-t border-(--color-border) pt-2 text-xs">{routing}</p>}
         </section>
         <SmartPreview settings={settings} snapshot={snapshot} discard={discard} decision={decision} onDecision={setDecision} />
         <ProbeComparison settings={settings} snapshot={snapshot} discard={discard} onResults={setRounds} />

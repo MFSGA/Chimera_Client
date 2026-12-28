@@ -1,3 +1,5 @@
+// UDP transport and send-state handling adapted from clash-rs 624b4265,
+// clash-lib/src/proxy/shadowsocks/outbound/datagram.rs (Apache-2.0).
 use std::{
     io,
     net::SocketAddr,
@@ -6,11 +8,7 @@ use std::{
     task::{Context, Poll},
 };
 
-use bytes::BytesMut;
-use futures::{
-    Sink, SinkExt, Stream, StreamExt, ready,
-    stream::{SplitSink, SplitStream},
-};
+use futures::{Sink, SinkExt, Stream, StreamExt, ready};
 use shadowsocks::{
     ProxySocket,
     relay::udprelay::{
@@ -18,10 +16,9 @@ use shadowsocks::{
     },
 };
 use tokio::io::ReadBuf;
-use tracing::{debug, error, instrument};
+use tracing::{debug, instrument};
 
 use crate::{
-    common::errors::new_io_error,
     proxy::{AnyOutboundDatagram, datagram::UdpPacket},
     session::SocksAddr,
 };
@@ -34,7 +31,7 @@ pub struct OutboundDatagramShadowsocks<S> {
     remote_addr: SocketAddr,
 
     // for Sink
-    flushed: bool,
+    exhausted: bool,
     pkt: Option<UdpPacket>,
 
     // for Stream
@@ -50,7 +47,7 @@ impl<S> OutboundDatagramShadowsocks<S> {
 
         Self {
             inner,
-            flushed: true,
+            exhausted: false,
             pkt: None,
             remote_addr,
             buf: vec![0u8; 65535],
@@ -70,87 +67,54 @@ where
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Result<(), Self::Error>> {
-        if !self.flushed {
-            match self.poll_flush(cx)? {
-                Poll::Ready(()) => {}
-                Poll::Pending => return Poll::Pending,
-            }
-        }
-
-        Poll::Ready(Ok(()))
+        self.poll_flush(cx)
     }
 
     fn start_send(self: Pin<&mut Self>, item: UdpPacket) -> Result<(), Self::Error> {
-        let pin = self.get_mut();
-        pin.pkt = Some(item);
-        pin.flushed = false;
+        let this = self.get_mut();
+        if this.exhausted {
+            return Err(packet_id_closed());
+        }
+        this.pkt = Some(item);
         Ok(())
     }
 
     #[instrument(skip(self, cx))]
     fn poll_flush(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Result<(), Self::Error>> {
-        if self.flushed {
+        let this = self.get_mut();
+        if this.exhausted {
+            return Poll::Ready(Err(packet_id_closed()));
+        }
+        let Some(pkt) = &this.pkt else {
             return Poll::Ready(Ok(()));
+        };
+        let addr = (pkt.dst_addr.host(), pkt.dst_addr.port()).into();
+        let result = ready!(this.inner.poll_send_to_with_ctrl(
+            this.remote_addr,
+            &addr,
+            &this.ss_control,
+            &pkt.data,
+            cx
+        ));
+        // Like clash-rs, retire both the staged packet and its id even if
+        // the transport reported a failure after taking the datagram.
+        let expected = pkt.data.len();
+        this.pkt = None;
+        if !advance_packet_id(&mut this.ss_control) {
+            this.exhausted = true;
+            return Poll::Ready(Err(packet_id_closed()));
         }
-
-        let Self {
-            ref mut inner,
-            ref mut pkt,
-            ref remote_addr,
-            ref mut flushed,
-
-            ref mut ss_control,
-            ..
-        } = *self;
-
-        let pkt_container = pkt;
-
-        if let Some(pkt) = pkt_container {
-            let data = pkt.data.as_ref();
-            let addr: shadowsocks::relay::Address =
-                (pkt.dst_addr.host(), pkt.dst_addr.port()).into();
-
-            let n = ready!(inner.poll_send_to_with_ctrl(
-                *remote_addr,
-                &addr,
-                ss_control,
-                data,
-                cx
-            ))?;
-
-            debug!(
-                "send udp packet to remote ss server, len: {}, remote_addr: {}, \
-                 dst_addr: {}",
-                n, remote_addr, addr
-            );
-
-            ss_control.packet_id = match ss_control.packet_id.checked_add(1) {
-                Some(id) => id,
-                None => {
-                    error!("packet_id overflow, closing socket");
-                    return Poll::Ready(Err(io::Error::other("packet_id overflow")));
-                }
-            };
-
-            let wrote_all = n == data.len();
-            *pkt_container = None;
-            *flushed = true;
-
-            let res = if wrote_all {
-                Ok(())
-            } else {
-                Err(new_io_error(format!(
-                    "failed to write entire datagram, written: {n}"
-                )))
-            };
-            Poll::Ready(res)
-        } else {
-            debug!("no udp packet to send");
-            Poll::Ready(Err(io::Error::other("no packet to send")))
+        let written = result?;
+        if written != expected {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                format!("incomplete datagram: {written} of {expected} bytes"),
+            )));
         }
+        Poll::Ready(Ok(()))
     }
 
     fn poll_close(
@@ -189,7 +153,10 @@ where
                 data: buf.filled()[..n].to_vec(),
                 src_addr: match src {
                     shadowsocks::relay::Address::SocketAddress(a) => a.into(),
-                    _ => SocksAddr::any_ipv4(),
+                    shadowsocks::relay::Address::DomainNameAddress(host, port) => {
+                        SocksAddr::try_from((host, port))
+                            .unwrap_or_else(|_| SocksAddr::any_ipv4())
+                    }
                 },
                 dst_addr: SocksAddr::any_ipv4(),
                 inbound_user: None,
@@ -199,25 +166,72 @@ where
     }
 }
 
+/// Move to the next packet id; `false` once the ids are used up. Reusing one
+/// would repeat a (session_id, packet_id) nonce, so the session must end.
+fn advance_packet_id(ctrl: &mut UdpSocketControlData) -> bool {
+    match ctrl.packet_id.checked_add(1) {
+        Some(id) => {
+            ctrl.packet_id = id;
+            true
+        }
+        None => false,
+    }
+}
+
+fn packet_id_closed() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::BrokenPipe,
+        "shadowsocks UDP packet id exhausted",
+    )
+}
+
+fn unsupported() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        "connected send/recv on shadowsocks udp io",
+    )
+}
+
 /// Shadowsocks UDP I/O that ProxySocket required
+///
+/// `ProxySocket` drives this through `&self`, so the datagram sits behind a
+/// mutex. The dispatcher already serialises access to the outer datagram, so
+/// the lock is uncontended and only held within one poll call. The datagram
+/// is not `split()`: `SplitSink` buffers a packet in its own slot and only
+/// polls the inner sink's readiness on flush, which hides errors and can
+/// resend a packet we already gave up on.
 pub(crate) struct ShadowsocksUdpIo {
-    w: Mutex<SplitSink<AnyOutboundDatagram, UdpPacket>>,
-    r: Mutex<(SplitStream<AnyOutboundDatagram>, BytesMut)>,
+    inner: Mutex<UdpIoInner>,
+}
+
+struct UdpIoInner {
+    datagram: AnyOutboundDatagram,
+    /// A packet was handed to the datagram but its flush returned `Pending`.
+    ///
+    /// `ProxySocket::poll_send_to_with_ctrl` re-encrypts the payload and
+    /// calls `poll_send_to` again after `Pending`. Without this flag the
+    /// retry would queue a second copy of the same datagram.
+    flush_pending: bool,
 }
 
 impl ShadowsocksUdpIo {
-    pub fn new(inner: AnyOutboundDatagram) -> Self {
-        let (w, r) = inner.split();
+    pub fn new(datagram: AnyOutboundDatagram) -> Self {
         Self {
-            w: Mutex::new(w),
-            r: Mutex::new((r, BytesMut::new())),
+            inner: Mutex::new(UdpIoInner {
+                datagram,
+                flush_pending: false,
+            }),
         }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, UdpIoInner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
 impl DatagramSend for ShadowsocksUdpIo {
     fn poll_send(&self, _: &mut Context<'_>, _: &[u8]) -> Poll<io::Result<usize>> {
-        Poll::Ready(Err(new_io_error("not supported for shadowsocks udp io")))
+        Poll::Ready(Err(unsupported()))
     }
 
     fn poll_send_to(
@@ -226,27 +240,35 @@ impl DatagramSend for ShadowsocksUdpIo {
         buf: &[u8],
         target: std::net::SocketAddr,
     ) -> Poll<io::Result<usize>> {
-        let mut w = self.w.lock().unwrap();
-        match w.start_send_unpin(UdpPacket {
-            data: buf.to_vec(),
-            src_addr: SocksAddr::any_ipv4(),
-            dst_addr: target.into(),
-            inbound_user: None,
-        }) {
-            Ok(_) => {}
-            Err(e) => return Poll::Ready(Err(new_io_error(e.to_string()))),
+        let mut g = self.lock();
+        let w = &mut *g;
+
+        if !w.flush_pending {
+            ready!(w.datagram.poll_ready_unpin(cx))?;
+            w.datagram.start_send_unpin(UdpPacket {
+                data: buf.to_vec(),
+                src_addr: SocksAddr::any_ipv4(),
+                dst_addr: target.into(),
+                inbound_user: None,
+            })?;
+            w.flush_pending = true;
         }
-        match w.poll_flush_unpin(cx) {
-            Poll::Ready(Ok(())) => Poll::Ready(Ok(buf.len())),
-            Poll::Ready(Err(e)) => Poll::Ready(Err(new_io_error(e.to_string()))),
-            Poll::Pending => Poll::Pending,
-        }
+
+        let res = ready!(w.datagram.poll_flush_unpin(cx));
+        w.flush_pending = false;
+        Poll::Ready(res.map(|_| buf.len()))
     }
 
     fn poll_send_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let mut w = self.w.lock().unwrap();
-        w.poll_ready_unpin(cx)
-            .map_err(|e| new_io_error(e.to_string()))
+        let mut g = self.lock();
+        let w = &mut *g;
+        // Not ready while a previous datagram is still being flushed.
+        if w.flush_pending {
+            let res = ready!(w.datagram.poll_flush_unpin(cx));
+            w.flush_pending = false;
+            res?;
+        }
+        w.datagram.poll_ready_unpin(cx)
     }
 }
 
@@ -256,28 +278,19 @@ impl DatagramReceive for ShadowsocksUdpIo {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        let mut g = self.r.lock().unwrap();
-        let (r, remained) = &mut *g;
-
-        if !remained.is_empty() {
-            let to_consume = buf.remaining().min(remained.len());
-            let consume = remained.split_to(to_consume);
-            buf.put_slice(&consume);
-            Poll::Ready(Ok(()))
-        } else {
-            match r.poll_next_unpin(cx) {
-                Poll::Ready(Some(pkt)) => {
-                    let to_consume = buf.remaining().min(pkt.data.len());
-                    let consume = pkt.data[..to_consume].to_vec();
-                    buf.put_slice(&consume);
-                    if to_consume < pkt.data.len() {
-                        remained.extend_from_slice(&pkt.data[to_consume..]);
-                    }
-                    Poll::Ready(Ok(()))
-                }
-                Poll::Pending => Poll::Pending,
-                Poll::Ready(None) => Poll::Ready(Ok(())),
+        match ready!(self.lock().datagram.poll_next_unpin(cx)) {
+            Some(pkt) => {
+                // One datagram per call. If it doesn't fit, the tail is
+                // dropped, like a UDP socket truncates; handing it back later
+                // as a separate datagram would only fail to decrypt.
+                let n = buf.remaining().min(pkt.data.len());
+                buf.put_slice(&pkt.data[..n]);
+                Poll::Ready(Ok(()))
             }
+            None => Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "shadowsocks udp transport closed",
+            ))),
         }
     }
 
@@ -286,10 +299,13 @@ impl DatagramReceive for ShadowsocksUdpIo {
         _: &mut Context<'_>,
         _: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<std::net::SocketAddr>> {
-        Poll::Ready(Err(new_io_error("not supported for shadowsocks udp io")))
+        Poll::Ready(Err(unsupported()))
     }
 
     fn poll_recv_ready(&self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
         Poll::Ready(Ok(()))
     }
 }
+
+#[cfg(test)]
+mod tests;

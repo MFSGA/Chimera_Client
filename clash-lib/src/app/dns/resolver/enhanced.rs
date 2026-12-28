@@ -117,7 +117,7 @@ pub struct EnhancedResolver {
     ipv6: Arc<AtomicBool>,
     dns_ipv6: bool,
     health: Arc<DnsHealthTracker>,
-    hosts: Option<trie::StringTrie<net::IpAddr>>,
+    hosts: Option<Arc<trie::StringTrie<net::IpAddr>>>,
     main: Vec<ThreadSafeDNSClient>,
 
     fallback: Option<Vec<ThreadSafeDNSClient>>,
@@ -807,6 +807,9 @@ impl EnhancedResolver {
             (Some(Arc::new(domains)), None)
         };
 
+        // DIRECT and the main resolver use the same validated overrides.
+        // Bootstrap and dedicated node resolvers keep their isolated settings.
+        let hosts = cfg.hosts.map(Arc::new);
         let direct_resolver = if let Some(direct_nameserver) = cfg.direct_nameserver
         {
             let clients = make_clients(
@@ -824,7 +827,7 @@ impl EnhancedResolver {
                 },
             )
             .await?;
-            let direct = Self::direct_with_optional_ipv6_policy(
+            let mut direct = Self::direct_with_optional_ipv6_policy(
                 clients,
                 main.clone(),
                 ipv6_policy.clone(),
@@ -832,6 +835,7 @@ impl EnhancedResolver {
                 cfg.direct_nameserver_follow_policy,
                 policy.clone(),
             );
+            direct.hosts.clone_from(&hosts);
             let direct = if cfg.direct_nameserver_follow_policy {
                 direct.with_shared_policy_segments(
                     policy_segments.clone(),
@@ -889,7 +893,7 @@ impl EnhancedResolver {
             dns_ipv6,
             health: health.clone(),
             main,
-            hosts: cfg.hosts,
+            hosts,
             fallback: if !cfg.fallback.is_empty() {
                 Some(
                     make_clients(
@@ -1042,6 +1046,33 @@ impl EnhancedResolver {
         message: &op::Message,
     ) -> anyhow::Result<op::Message> {
         upstream::exchange(clients, message, false).await
+    }
+
+    /// As in clash-rs 624b4265 resolve_hosts_target, consult hosts before
+    /// fake-IP and real DNS alike. Chimera has a single IP per selector.
+    fn hosts_address(&self, host: &str) -> anyhow::Result<Option<net::IpAddr>> {
+        let Some(hosts) = &self.hosts else {
+            return Ok(None);
+        };
+        let host = host.strip_suffix('.').unwrap_or(host);
+        let normalized;
+        let name =
+            if host.is_ascii() && !host.bytes().any(|b| b.is_ascii_uppercase()) {
+                host
+            } else {
+                let Some(ascii) =
+                    crate::app::dns::config::normalize_dns_domain_pattern(host)
+                else {
+                    return Ok(None);
+                };
+                normalized = ascii;
+                normalized.as_str()
+            };
+        let ip = hosts.search(name).and_then(|node| node.get_data()).copied();
+        if ip.is_some() {
+            self.ensure_transport_dispatch_ready()?;
+        }
+        Ok(ip)
     }
 
     /// guaranteed to return at least 1 IP address when Ok
@@ -1280,6 +1311,15 @@ impl ClashResolver for EnhancedResolver {
         if enhanced {
             return Ok(self.resolve(host, true).await?.into_iter().collect());
         }
+        if let Some(ip) = self.hosts_address(host)? {
+            if ip.is_ipv6() && !self.ipv6.load(Relaxed) {
+                return Err(Error::DNSError(format!(
+                    "IPv6 is disabled and hostname `{host}` has no IPv4 address"
+                ))
+                .into());
+            }
+            return Ok(vec![ip]);
+        }
 
         let ipv4 = self.lookup_ip(host, rr::RecordType::A);
         let ipv6_enabled = self.ipv6.load(Relaxed);
@@ -1351,16 +1391,11 @@ impl ClashResolver for EnhancedResolver {
             };
         }
 
-        if enhanced
-            && let Some(hosts) = &self.hosts
-            && let Some(v) = hosts.search(host)
-        {
-            return Ok(v.get_data().and_then(|v| match v {
-                net::IpAddr::V4(v4) => Some(*v4),
-                // A hosts override with only an IPv6 address has no A
-                // record; it must not panic a release=abort process.
+        if let Some(ip) = self.hosts_address(host)? {
+            return Ok(match ip {
+                net::IpAddr::V4(v4) => Some(v4),
                 net::IpAddr::V6(_) => None,
-            }));
+            });
         }
 
         if enhanced && self.fake_ip_enabled() {
@@ -1394,7 +1429,7 @@ impl ClashResolver for EnhancedResolver {
     async fn resolve_v6(
         &self,
         host: &str,
-        enhanced: bool,
+        _enhanced: bool,
     ) -> anyhow::Result<Option<net::Ipv6Addr>> {
         self.ensure_not_retired()?;
         if !self.ipv6.load(Relaxed) {
@@ -1407,14 +1442,11 @@ impl ClashResolver for EnhancedResolver {
             });
         }
 
-        if enhanced
-            && let Some(hosts) = &self.hosts
-            && let Some(v) = hosts.search(host)
-        {
-            return Ok(v.get_data().and_then(|v| match v {
-                net::IpAddr::V6(v6) => Some(*v6),
+        if let Some(ip) = self.hosts_address(host)? {
+            return Ok(match ip {
+                net::IpAddr::V6(v6) => Some(v6),
                 net::IpAddr::V4(_) => None,
-            }));
+            });
         }
 
         match self.lookup_ip(host, rr::RecordType::AAAA).await {
@@ -1799,7 +1831,7 @@ mod tests {
     };
     use hickory_resolver::{ResponseCache, TtlConfig};
     use std::{
-        net::Ipv4Addr,
+        net::{IpAddr, Ipv4Addr},
         sync::{
             Arc, OnceLock,
             atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -2466,12 +2498,136 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn static_hosts_apply_to_real_dials_and_skip_fake_ip_allocation() {
+        let mut resolver = EnhancedResolver::from_clients(vec![], true);
+        resolver.hosts = Some(Arc::new(
+            Config::parse_hosts(&std::collections::HashMap::from([
+                ("loop.test".to_owned(), "127.0.0.1".to_owned()),
+                ("+.bücher.test".to_owned(), "2001:db8::19".to_owned()),
+            ]))
+            .unwrap(),
+        ));
+        let v4: IpAddr = "127.0.0.1".parse().unwrap();
+        let v6: IpAddr = "2001:db8::19".parse().unwrap();
+        for enhanced in [false, true] {
+            for host in ["loop.test", "LoOp.TeSt."] {
+                assert_eq!(
+                    resolver.resolve_all(host, enhanced).await.unwrap(),
+                    vec![v4]
+                );
+                assert_eq!(
+                    resolver.resolve(host, enhanced).await.unwrap(),
+                    Some(v4)
+                );
+                assert_eq!(
+                    resolver.resolve_v4(host, enhanced).await.unwrap(),
+                    Some(Ipv4Addr::LOCALHOST)
+                );
+                assert_eq!(resolver.resolve_v6(host, enhanced).await.unwrap(), None);
+            }
+            for host in ["bücher.test", "a.XN--BCHER-KVA.test."] {
+                assert_eq!(
+                    resolver.resolve_all(host, enhanced).await.unwrap(),
+                    vec![v6]
+                );
+                assert_eq!(resolver.resolve_v4(host, enhanced).await.unwrap(), None);
+                assert_eq!(
+                    resolver
+                        .resolve_v6(host, enhanced)
+                        .await
+                        .unwrap()
+                        .map(IpAddr::from),
+                    Some(v6)
+                );
+            }
+        }
+        resolver.set_ipv6(false);
+        let error = resolver
+            .resolve_all("bücher.test", false)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("IPv6 is disabled"));
+        resolver.retire();
+        assert!(resolver.resolve_all("loop.test", false).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn static_hosts_reach_direct_nameserver_and_respect_its_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::app::profile::ThreadSafeCacheFile::new(
+            dir.path().join("cache.db").to_str().unwrap(),
+            false,
+        );
+        let endpoint = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let server = NameServer {
+            net: DNSNetMode::Udp,
+            host: url::Host::Ipv4(Ipv4Addr::LOCALHOST),
+            port: endpoint.local_addr().unwrap().port(),
+            interface: None,
+            proxy: None,
+            doh_path: None,
+        };
+        let config = Config {
+            enable: true,
+            enhance_mode: crate::config::def::DNSMode::FakeIp,
+            fake_ip_range: "198.18.0.0/16".parse().unwrap(),
+            hosts: Some(
+                Config::parse_hosts(&std::collections::HashMap::from([(
+                    "mapped.test".to_owned(),
+                    "127.0.0.1".to_owned(),
+                )]))
+                .unwrap(),
+            ),
+            nameserver: vec![server.clone()],
+            default_nameserver: vec![server.clone()],
+            direct_nameserver: Some(vec![server]),
+            ..Config::default()
+        };
+        let resolver = EnhancedResolver::new(
+            config,
+            store,
+            None,
+            Arc::new(RwLock::new(std::collections::HashMap::new())),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(resolver.fake_ip_enabled());
+        let direct = resolver.direct_resolver().unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            direct.resolve_all("MaPpEd.test.", false),
+        )
+        .await
+        .expect("hosts lookup used upstream DNS")
+        .unwrap();
+        assert_eq!(result, vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+        assert_eq!(
+            resolver.resolve("mapped.test", true).await.unwrap(),
+            Some(result[0])
+        );
+        assert_eq!(resolver.fake_ip_for_host("mapped.test").await, None);
+        resolver.pause_publication();
+        assert!(direct.resolve_all("mapped.test", false).await.is_err());
+        resolver.publish();
+        resolver.invalidate_transports();
+        direct.reset_transports().await.unwrap();
+        assert!(direct.resolve_all("mapped.test", false).await.is_err());
+        assert_eq!(
+            endpoint.try_recv_from(&mut [0; 64]).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[tokio::test]
     async fn hosts_with_other_address_family_return_no_result() {
         let mut hosts = crate::common::trie::StringTrie::new();
         hosts.insert("v6-only.test", Arc::new("2001:db8::1".parse().unwrap()));
         hosts.insert("v4-only.test", Arc::new("192.0.2.1".parse().unwrap()));
         let mut resolver = EnhancedResolver::from_clients(vec![], true);
-        resolver.hosts = Some(hosts);
+        resolver.hosts = Some(Arc::new(hosts));
         assert_eq!(
             resolver.resolve_v4("v6-only.test", true).await.unwrap(),
             None

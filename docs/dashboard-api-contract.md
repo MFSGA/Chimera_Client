@@ -83,6 +83,17 @@ passive DNS status, TUN task readiness and two bounded event lists. Each list
 holds up to 16 entries. A discarded attempt and a closure may share an ID.
 The lists cover different retention windows and cannot establish an error rate.
 
+`GET /diagnostics` can include a `routing` summary prepared at config load.
+`ruleCount` includes the complete ordered list. `indexedDomainRules` counts
+entries handled by the domain index, including duplicate patterns.
+`inlineRules` counts directly evaluated CIDR, port, network and MATCH entries.
+`unreachableRules` counts entries after the first unconditional MATCH.
+These three counts are disjoint. Other predicates still use the normal
+matchers. None of these counts measures traffic or explains a specific flow.
+The page and redacted report use only validated counts and omit the note on
+older controllers. They never request the full `/rules` list as a fallback.
+Explicit reads of `/rules` still return every rule in its original position.
+
 The detail route checks an optional instance UUID and requires one flow UUID.
 Its lifecycle and decision can expire independently. A 404 means neither is
 available at lookup time, including a possible handoff to closed history.

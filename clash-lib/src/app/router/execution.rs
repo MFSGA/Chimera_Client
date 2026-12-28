@@ -6,13 +6,14 @@
 
 use tracing::{info, trace};
 
-use super::{RuleMatcher, RuleSnapshot};
+use super::{RuleMatcher, RuleSnapshot, compiled::CompiledRuleSet};
 use crate::{Session, app::dns::ThreadSafeDNSResolver, common::mmdb::MmdbLookup};
 
 const MATCH: &str = "MATCH";
 
 pub(super) struct RuleExecution {
-    rules: Vec<Box<dyn RuleMatcher>>,
+    rules: Box<[Box<dyn RuleMatcher>]>,
+    pub(super) compiled: CompiledRuleSet,
     dns_resolver: ThreadSafeDNSResolver,
     // Kept aligned with clash-rs matcher flow.
     country_mmdb: Option<MmdbLookup>,
@@ -20,14 +21,28 @@ pub(super) struct RuleExecution {
 }
 
 impl RuleExecution {
-    pub(super) fn new(
+    #[cfg(test)]
+    fn new(
         rules: Vec<Box<dyn RuleMatcher>>,
         dns_resolver: ThreadSafeDNSResolver,
         country_mmdb: Option<MmdbLookup>,
         asn_mmdb: Option<MmdbLookup>,
     ) -> Self {
+        let compiled = CompiledRuleSet::linear(rules.len());
+        Self::from_compiled(rules, compiled, dns_resolver, country_mmdb, asn_mmdb)
+    }
+
+    pub(super) fn from_compiled(
+        rules: Vec<Box<dyn RuleMatcher>>,
+        compiled: CompiledRuleSet,
+        dns_resolver: ThreadSafeDNSResolver,
+        country_mmdb: Option<MmdbLookup>,
+        asn_mmdb: Option<MmdbLookup>,
+    ) -> Self {
+        debug_assert_eq!(rules.len(), compiled.summary.rule_count);
         Self {
-            rules,
+            rules: rules.into_boxed_slice(),
+            compiled,
             dns_resolver,
             country_mmdb,
             asn_mmdb,
@@ -60,74 +75,108 @@ impl RuleExecution {
         sess: &mut Session,
         find_process: &mut (dyn FnMut(&mut Session) + Send),
     ) -> (&str, Option<&Box<dyn RuleMatcher>>) {
+        let index = self.match_index_with_process(sess, find_process).await;
+        self.route_at(index, sess).await
+    }
+
+    pub(super) async fn match_index_with_process(
+        &self,
+        sess: &mut Session,
+        find_process: &mut (dyn FnMut(&mut Session) + Send),
+    ) -> Option<usize> {
+        if self.rules.is_empty() {
+            return None;
+        }
+        // As in clash-rs 624b4265 match_entries, enrich once for the
+        // initial address or when lazy DNS supplies it. A missing MMDB row
+        // must not repeat the lookup for every unrelated predicate.
+        self.populate_geo(sess);
         let mut ip_resolution_attempted = sess.resolved_ip.is_some();
 
-        for rule in &self.rules {
-            let mut matched = rule.evaluate_for_route_with_process(
+        // The minimum indexed match proves that only earlier, non-indexed
+        // predicates can still win. Evaluate those in order, including lazy
+        // DNS and process lookups. A miss skips only trie-owned predicates.
+        let hit = self.compiled.domain_hit(sess);
+        let stop = hit.unwrap_or(self.rules.len());
+        for slot in &self.compiled.slots {
+            let index = slot.rule_index;
+            if index >= stop {
+                break;
+            }
+            let mut matched = slot.evaluate(
+                &self.rules,
                 sess,
                 !ip_resolution_attempted,
                 find_process,
             );
             if matched.is_none() {
-                if sess.destination.is_domain() && !ip_resolution_attempted {
+                if !ip_resolution_attempted
+                    && let Some(domain) = sess.destination.domain()
+                {
                     ip_resolution_attempted = true;
-                    if let Ok(Some(ip)) = self
-                        .dns_resolver
-                        .resolve(sess.destination.domain().unwrap(), false)
-                        .await
+                    if let Ok(Some(ip)) =
+                        self.dns_resolver.resolve(domain, false).await
                     {
                         sess.resolved_ip = Some(ip);
+                        self.populate_geo(sess);
                     }
                 }
-                matched =
-                    rule.evaluate_for_route_with_process(sess, false, find_process);
-            }
-
-            if let Some(ip) = sess.resolved_ip.or(sess.destination.ip()) {
-                Self::populate_geo_for_ip(
-                    ip,
-                    &self.country_mmdb,
-                    &self.asn_mmdb,
-                    sess,
-                );
+                matched = slot.evaluate(&self.rules, sess, false, find_process);
             }
 
             if matched.unwrap_or(false) {
-                let process = sess.process_name.as_deref().unwrap_or("<unknown>");
-                if let Some(host) = sess.destination.domain()
-                    && self.dns_resolver.fake_ip_enabled()
-                {
-                    match self.dns_resolver.fake_ip_for_host(host).await {
-                        Some(fake_ip) => info!(
-                            "matched {} process={} fake_ip={} reused=true to target {}[{}]",
-                            &sess,
-                            process,
-                            fake_ip,
-                            rule.target(),
-                            rule.type_name()
-                        ),
-                        None => info!(
-                            "matched {} process={} fake_ip=<none> reused=false to target {}[{}]",
-                            &sess,
-                            process,
-                            rule.target(),
-                            rule.type_name()
-                        ),
-                    }
-                } else {
-                    info!(
-                        "matched {} process={} to target {}[{}]",
-                        &sess,
-                        process,
-                        rule.target(),
-                        rule.type_name()
-                    );
-                }
-                return (rule.target(), Some(rule));
+                return Some(index);
             }
         }
+        hit
+    }
 
-        (MATCH, None)
+    pub(super) fn populate_geo(&self, sess: &mut Session) {
+        if let Some(ip) = sess.resolved_ip.or(sess.destination.ip()) {
+            Self::populate_geo_for_ip(ip, &self.country_mmdb, &self.asn_mmdb, sess);
+        }
+    }
+
+    pub(super) async fn route_at(
+        &self,
+        index: Option<usize>,
+        sess: &Session,
+    ) -> (&str, Option<&Box<dyn RuleMatcher>>) {
+        let Some(index) = index else {
+            return (MATCH, None);
+        };
+        let rule = &self.rules[index];
+        let process = sess.process_name.as_deref().unwrap_or("<unknown>");
+        if let Some(host) = sess.destination.domain()
+            && self.dns_resolver.fake_ip_enabled()
+        {
+            match self.dns_resolver.fake_ip_for_host(host).await {
+                Some(fake_ip) => info!(
+                    "matched {} process={} fake_ip={} reused=true to target {}[{}]",
+                    &sess,
+                    process,
+                    fake_ip,
+                    rule.target(),
+                    rule.type_name()
+                ),
+                None => info!(
+                    "matched {} process={} fake_ip=<none> reused=false to target {}[{}]",
+                    &sess,
+                    process,
+                    rule.target(),
+                    rule.type_name()
+                ),
+            }
+        } else {
+            info!(
+                "matched {} process={} to target {}[{}]",
+                &sess,
+                process,
+                rule.target(),
+                rule.type_name()
+            );
+        }
+        (rule.target(), Some(rule))
     }
 
     /// Look up country code and ASN for an IP address.

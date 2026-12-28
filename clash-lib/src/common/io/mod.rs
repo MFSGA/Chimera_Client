@@ -12,6 +12,10 @@ use bytes::{Bytes, BytesMut};
 use futures::ready;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
+mod buffer;
+use buffer::CopyBuffer;
+pub(crate) use buffer::{DEFAULT_BUFFER_SIZE, RelayBufferSize};
+
 #[cfg(all(target_os = "linux", feature = "zero_copy"))]
 mod splice;
 #[cfg(all(target_os = "linux", feature = "zero_copy"))]
@@ -86,129 +90,6 @@ pub enum ShutdownMode {
 
 fn allows_zero_copy_for_shutdown_mode(shutdown_mode: ShutdownMode) -> bool {
     shutdown_mode == ShutdownMode::HalfClose
-}
-
-#[derive(Debug)]
-pub struct CopyBuffer {
-    read_done: bool,
-    need_flush: bool,
-    pos: usize,
-    cap: usize,
-    amt: u64,
-    buf: Box<[u8]>,
-}
-
-impl CopyBuffer {
-    #[allow(unused)]
-    pub fn new() -> Self {
-        Self {
-            read_done: false,
-            need_flush: false,
-            pos: 0,
-            cap: 0,
-            amt: 0,
-            buf: vec![0; 2 * 1024].into_boxed_slice(),
-        }
-    }
-
-    pub fn new_with_capacity(size: usize) -> Result<Self, std::io::Error> {
-        let mut buf = Vec::new();
-        buf.try_reserve(size)
-            .map_err(|e| std::io::Error::other(format!("new buffer failed: {e}")))?;
-        buf.resize(size, 0);
-        Ok(Self {
-            read_done: false,
-            need_flush: false,
-            pos: 0,
-            cap: 0,
-            amt: 0,
-            buf: buf.into_boxed_slice(),
-        })
-    }
-
-    pub fn amount_transferred(&self) -> u64 {
-        self.amt
-    }
-
-    fn is_drained_and_open(&self) -> bool {
-        self.pos == self.cap && !self.read_done
-    }
-
-    pub fn poll_copy<R, W>(
-        &mut self,
-        cx: &mut Context<'_>,
-        mut reader: Pin<&mut R>,
-        mut writer: Pin<&mut W>,
-    ) -> Poll<io::Result<u64>>
-    where
-        R: AsyncRead + ?Sized,
-        W: AsyncWrite + ?Sized,
-    {
-        loop {
-            // If our buffer is empty, then we need to read some data to
-            // continue.
-            if self.pos == self.cap && !self.read_done {
-                let me = &mut *self;
-                let mut buf = ReadBuf::new(&mut me.buf);
-
-                match reader.as_mut().poll_read(cx, &mut buf) {
-                    Poll::Ready(Ok(_)) => (),
-                    Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
-                    Poll::Pending => {
-                        // Try flushing when the reader has no progress to avoid
-                        // deadlock when the reader
-                        // depends on buffered writer.
-                        if self.need_flush {
-                            ready!(writer.as_mut().poll_flush(cx))?;
-                            self.need_flush = false;
-                        }
-
-                        return Poll::Pending;
-                    }
-                }
-
-                let n = buf.filled().len();
-                if n == 0 {
-                    self.read_done = true;
-                } else {
-                    self.pos = 0;
-                    self.cap = n;
-                }
-            }
-
-            // If our buffer has some data, let's write it out!
-            while self.pos < self.cap {
-                let me = &mut *self;
-                let i =
-                    ready!(writer.as_mut().poll_write(cx, &me.buf[me.pos..me.cap]))?;
-                if i == 0 {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::WriteZero,
-                        "write zero byte into writer",
-                    )));
-                } else {
-                    self.pos += i;
-                    self.amt += i as u64;
-                    self.need_flush = true;
-                }
-            }
-
-            // If pos larger than cap, this loop will never stop.
-            // In particular, user's wrong poll_write implementation returning
-            // incorrect written length may lead to thread blocking.
-            debug_assert!(
-                self.pos <= self.cap,
-                "writer returned length larger than input slice"
-            );
-
-            // If we've written all the data and we've seen EOF, flush out the
-            // data and finish the transfer.
-            if self.pos == self.cap && self.read_done {
-                ready!(writer.as_mut().poll_flush(cx))?;
-                return Poll::Ready(Ok(self.amt));
-            }
-        }
-    }
 }
 
 const OWNED_CHUNK_BATCH_SIZE: usize = 512;
@@ -662,17 +543,18 @@ where
 pub async fn copy_bidirectional_with_report(
     a: Box<dyn ClientStream>,
     b: &mut TrackedStream,
-    size: usize,
+    size: impl Into<RelayBufferSize>,
     a_to_b_timeout_duration: Duration,
     b_to_a_timeout_duration: Duration,
     shutdown_mode: ShutdownMode,
 ) -> Result<BidirectionalCopyReport, CopyBidirectionalError> {
+    let size = size.into();
     #[cfg(feature = "hysteria")]
     if b.supports_owned_chunk_read() {
         return copy_bidirectional_with_report_owned_chunks(
             a,
             b,
-            size,
+            size.limit(),
             a_to_b_timeout_duration,
             b_to_a_timeout_duration,
             shutdown_mode,
@@ -715,11 +597,12 @@ pub(crate) async fn copy_bidirectional_with_report_copy(
 async fn copy_bidirectional_with_report_standard(
     mut a: Box<dyn ClientStream>,
     b: &mut TrackedStream,
-    size: usize,
+    size: impl Into<RelayBufferSize>,
     a_to_b_timeout_duration: Duration,
     b_to_a_timeout_duration: Duration,
     shutdown_mode: ShutdownMode,
 ) -> Result<BidirectionalCopyReport, CopyBidirectionalError> {
+    let size = size.into();
     // Linux splice is only available when both ends are raw TCP streams.
     #[cfg(all(target_os = "linux", feature = "zero_copy"))]
     {
@@ -968,7 +851,7 @@ where
 async fn copy_buf_bidirectional_with_report<A, B>(
     a: &mut A,
     b: &mut B,
-    size: usize,
+    size: impl Into<RelayBufferSize>,
     a_to_b_timeout_duration: Duration,
     b_to_a_timeout_duration: Duration,
     shutdown_mode: ShutdownMode,
@@ -1005,7 +888,7 @@ where
 async fn copy_buf_bidirectional_with_probe<A, B>(
     a: &mut A,
     b: &mut B,
-    size: usize,
+    size: impl Into<RelayBufferSize>,
     a_to_b_timeout_duration: Duration,
     b_to_a_timeout_duration: Duration,
     shutdown_mode: ShutdownMode,
@@ -1015,6 +898,7 @@ where
     A: AsyncRead + AsyncWrite + Unpin + ?Sized,
     B: AsyncRead + AsyncWrite + Unpin + ?Sized,
 {
+    let size = size.into();
     let CopyBidirectionalHooks {
         splice_probe,
         owned_chunk_reader,
@@ -1024,17 +908,13 @@ where
             OwnedChunkCopyBuffer::new(),
         )))
     } else {
-        TransferState::Running(CopyBufferState::Buffered(
-            CopyBuffer::new_with_capacity(size)?,
-        ))
+        TransferState::Running(CopyBufferState::Buffered(size.allocate()?))
     };
 
     CopyBidirectional {
         a,
         b,
-        a_to_b: TransferState::Running(CopyBufferState::Buffered(
-            CopyBuffer::new_with_capacity(size)?,
-        )),
+        a_to_b: TransferState::Running(CopyBufferState::Buffered(size.allocate()?)),
         b_to_a,
         a_to_b_count: 0,
         b_to_a_count: 0,
@@ -1533,8 +1413,10 @@ mod tests {
         let (mut a, _a_peer) = duplex(16);
         let (mut b, mut b_peer) = duplex(16);
         let mut upload = CopyBuffer::new_with_capacity(8).unwrap();
-        upload.buf[..4].copy_from_slice(b"data");
-        upload.cap = 4;
+        let mut data = &b"data"[..];
+        std::future::poll_fn(|cx| upload.poll_fill(cx, Pin::new(&mut data)))
+            .await
+            .unwrap();
         let copy = CopyBidirectional {
             a: &mut a,
             b: &mut b,

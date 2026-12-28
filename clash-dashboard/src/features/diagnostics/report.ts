@@ -1,7 +1,7 @@
 import { attributeSnapshot, attributeTarget, type Round } from './attribution.ts';
 import { recommend } from './backup.ts';
 import { diagnose, type FlowDetail } from './diagnose.ts';
-import { labels, sameRuntime, type Overview } from './overview.ts';
+import { labels, routingNote, sameRuntime, type Overview } from './overview.ts';
 import { statusLabels, type Comparison, type Path } from './probe.ts';
 import { decisionText, type SmartDecision } from './smart.ts';
 
@@ -32,6 +32,8 @@ export function redactedReport(snapshot: Overview, rounds: readonly Round[], app
     '- ' + finding.title + ' · ' + finding.level,
     ...finding.evidence.map(fact => '- ' + fact),
     '- ' + finding.limit];
+  const routing = routingNote(snapshot);
+  if (routing) lines.push('- ' + routing);
   if (detail && sameRuntime(snapshot, detail)) {
     const flow = diagnose(detail);
     lines.push('', '## Selected event', '- ' + flow.title,

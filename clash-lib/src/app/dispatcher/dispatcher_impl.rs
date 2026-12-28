@@ -26,9 +26,9 @@ use crate::{
         dns::{ClashResolver, ThreadSafeDNSResolver},
         outbound::manager::ThreadSafeOutboundManager,
         path_policy::compile_path_plan,
-        router::ThreadSafeRouter,
+        router::{RoutingSnapshot, ThreadSafeRouter},
     },
-    common::io::ShutdownMode,
+    common::io::{DEFAULT_BUFFER_SIZE, RelayBufferSize, ShutdownMode},
     config::{
         def::{FindProcessMode, RunMode},
         internal::proxy::{PROXY_DIRECT, PROXY_GLOBAL},
@@ -42,10 +42,6 @@ use crate::{
     session::{Session, SocksAddr, find_process_name},
 };
 
-// SS2022 (AEAD-2022) MAX_PACKET_SIZE is 0xFFFF (65535 bytes). A smaller
-// relay buffer forces full packets into multiple encrypted chunks and increases
-// encrypt/decrypt overhead.
-const DEFAULT_BUFFER_SIZE: usize = 64 * 1024;
 const UDP_SESSION_IDLE: Duration = Duration::from_secs(10);
 const UDP_STALE_PACKET_MAX_RETRIES: usize = 3;
 const ROUTE_NOT_EVALUATED: &str = "notEvaluated";
@@ -312,15 +308,14 @@ fn should_track_global_selector(mode: RunMode, outbound_type: OutboundType) -> b
 }
 
 pub struct Dispatcher {
-    outbound_manager: ThreadSafeOutboundManager,
+    pub(crate) routing: Arc<RoutingSnapshot>,
     resolver: ThreadSafeDNSResolver,
     manager: Arc<StatisticsManager>,
-    tcp_buffer_size: usize,
+    tcp_buffer_size: Option<usize>,
     proxy_resolve_local: bool,
     mode: Arc<RwLock<RuntimeModeState>>,
     configured_mode: RunMode,
     find_process_mode: FindProcessMode,
-    router: ThreadSafeRouter,
     network_generation: Arc<AtomicU64>,
     traffic_reporter: OnceLock<crate::app::runtime_state::TrafficReporter>,
     network_status: OnceLock<Arc<RwLock<crate::app::network::NetworkStatus>>>,
@@ -329,15 +324,18 @@ pub struct Dispatcher {
 struct RuntimeModeState {
     effective: RunMode,
     override_mode: Option<RunMode>,
+    revision: u64,
 }
 
 impl RuntimeModeState {
     fn apply_override(&mut self, mode: RunMode) {
+        self.revision = self.revision.wrapping_add(1);
         self.effective = mode;
         self.override_mode = Some(mode);
     }
 
     fn clear_override(&mut self, configured_mode: RunMode) {
+        self.revision = self.revision.wrapping_add(1);
         self.effective = configured_mode;
         self.override_mode = None;
     }
@@ -394,18 +392,21 @@ impl Dispatcher {
         proxy_resolve_local: bool,
     ) -> Self {
         Self {
-            outbound_manager,
+            routing: Arc::new(RoutingSnapshot {
+                router,
+                outbound_manager,
+            }),
             resolver,
             manager: statistics_manager,
-            tcp_buffer_size: tcp_buffer_size.unwrap_or(DEFAULT_BUFFER_SIZE),
+            tcp_buffer_size,
             proxy_resolve_local,
             mode: Arc::new(RwLock::new(RuntimeModeState {
                 effective: mode,
                 override_mode: None,
+                revision: 0,
             })),
             configured_mode: mode,
             find_process_mode,
-            router,
             network_generation: Arc::new(AtomicU64::new(0)),
             traffic_reporter: OnceLock::new(),
             network_status: OnceLock::new(),
@@ -634,7 +635,7 @@ impl Dispatcher {
     }
 
     pub fn tcp_buffer_size(&self) -> usize {
-        self.tcp_buffer_size
+        self.tcp_buffer_size.unwrap_or(DEFAULT_BUFFER_SIZE)
     }
 
     /// Retire reusable UDP sockets bound to a previous network.
@@ -837,7 +838,8 @@ impl Dispatcher {
             (Some(name), _) => (name, None),
             (None, RunMode::Global) => (PROXY_GLOBAL, None),
             (None, RunMode::Rule) => {
-                self.router
+                self.routing
+                    .router
                     .match_route_with_process(&mut sess, &mut find_process)
                     .await
             }
@@ -874,11 +876,11 @@ impl Dispatcher {
 
         debug!("dispatching {} to {}[{}]", sess, outbound_name, mode);
 
-        let mgr = self.outbound_manager.clone();
-        let selected = match select_outbound_for_flow(outbound_name, |name| {
-            let mgr = mgr.clone();
-            async move { mgr.get_outbound_for_new_flow(&name).await }
-        })
+        let mgr = &self.routing.outbound_manager;
+        let selected = match select_outbound_for_flow(
+            outbound_name,
+            |name| async move { mgr.get_outbound_for_new_flow(&name).await },
+        )
         .await
         {
             Ok(Some(selected)) => selected,
@@ -1258,7 +1260,14 @@ impl Dispatcher {
                 let copy_result = crate::common::io::copy_bidirectional_with_report(
                     lhs,
                     &mut rhs,
-                    self.tcp_buffer_size,
+                    // Keep full SS2022 frames and explicit user capacities intact.
+                    if self.tcp_buffer_size.is_none()
+                        && outbound_name == PROXY_DIRECT
+                    {
+                        RelayBufferSize::Adaptive
+                    } else {
+                        RelayBufferSize::Fixed(self.tcp_buffer_size())
+                    },
                     Duration::from_secs(10),
                     Duration::from_secs(10),
                     shutdown_mode,
@@ -1474,8 +1483,7 @@ impl Dispatcher {
         let outbound_handle_guard =
             TimeoutUdpSessionManager::new(self.network_generation.clone());
 
-        let router = self.router.clone();
-        let outbound_manager = self.outbound_manager.clone();
+        let routing = self.routing.clone();
         let resolver = self.resolver.clone();
         let find_process_mode = self.find_process_mode;
         let mode = self.mode.clone();
@@ -1512,7 +1520,9 @@ impl Dispatcher {
         // for one source must not end the listener for all other clients.
         let shared_tunnel = sess.typ == crate::session::Type::Tunnel;
         let mut t1 = tokio::spawn(async move {
+            use crate::app::router::udp::{RouteVersions, UdpRoutes};
             use udp_dispatch::{Association, Outcome};
+            let routes = UdpRoutes::new(&routing.router);
             let smart_in_use = std::sync::atomic::AtomicBool::new(false);
             let dispatch = async |packet: UdpPacket,
                                   source: SocketAddr,
@@ -1585,7 +1595,10 @@ impl Dispatcher {
                 sess.source = source;
                 sess.destination = dest;
                 sess.inbound_user = packet.inbound_user.clone();
-                let mode = mode.read().await.effective;
+                let (mode, mode_revision) = {
+                    let mode = mode.read().await;
+                    (mode.effective, mode.revision)
+                };
                 let process_destination = orig_dest.clone().try_into_socket_addr();
                 let mut process_lookup_attempted = false;
                 let mut find_process = |sess: &mut Session| {
@@ -1607,16 +1620,27 @@ impl Dispatcher {
                     find_process(&mut sess);
                 }
 
-                let (outbound_name, rule) = match (fixed_outbound.as_deref(), mode) {
-                    (Some(name), _) => (name, None),
-                    (None, RunMode::Global) => (PROXY_GLOBAL, None),
-                    (None, RunMode::Rule) => {
-                        router
-                            .match_route_with_process(&mut sess, &mut find_process)
-                            .await
-                    }
-                    (None, RunMode::Direct) => (PROXY_DIRECT, None),
+                let route_versions = RouteVersions {
+                    mode: mode_revision,
+                    sockets: packet_generation,
+                    decision: explain_versions_at_start,
                 };
+                let (outbound_name, rule, rule_index) =
+                    match (fixed_outbound.as_deref(), mode) {
+                        (Some(name), _) => (name, None, None),
+                        (None, RunMode::Global) => (PROXY_GLOBAL, None, None),
+                        (None, RunMode::Rule) => {
+                            routes
+                                .match_route(
+                                    &mut sess,
+                                    &orig_dest,
+                                    route_versions,
+                                    &mut find_process,
+                                )
+                                .await
+                        }
+                        (None, RunMode::Direct) => (PROXY_DIRECT, None, None),
+                    };
 
                 // Reused sockets already have a flow ID. Only allocate an
                 // Explain record for setup or a failed routing decision.
@@ -1658,7 +1682,7 @@ impl Dispatcher {
                 }
 
                 let requested_outbound_name = outbound_name;
-                let mgr = &outbound_manager;
+                let mgr = &routing.outbound_manager;
                 let selected = match select_outbound_for_flow(
                     requested_outbound_name,
                     |name| async move { mgr.get_outbound_for_new_flow(&name).await },
@@ -1885,24 +1909,23 @@ impl Dispatcher {
                 // A literal or resolved DIRECT target supplies the family for
                 // this UDP destination. Fake-IP is never used as a network
                 // destination or family hint.
-                let target_family = if outbound_name == PROXY_DIRECT {
-                    if let Some(target) = resolved_direct_target {
-                        Some(crate::app::flow::AddressFamily::from(target.ip()))
-                    } else {
+                let direct_target = if outbound_name == PROXY_DIRECT {
+                    resolved_direct_target.or_else(|| {
                         match (&orig_dest, &sess.destination) {
                             (SocksAddr::Ip(original), SocksAddr::Ip(logical))
                                 if original.ip() == logical.ip() =>
                             {
-                                Some(crate::app::flow::AddressFamily::from(
-                                    original.ip(),
-                                ))
+                                Some(*logical)
                             }
                             _ => None,
                         }
-                    }
+                    })
                 } else {
                     None
                 };
+                let target_family = direct_target.map(|target| {
+                    crate::app::flow::AddressFamily::from(target.ip())
+                });
                 let (network_version, policy_generation) = udp_path_cache_versions(
                     network_status.as_ref(),
                     packet_generation,
@@ -1911,20 +1934,15 @@ impl Dispatcher {
                 let mut path_selection = None;
                 let mut path_failure = None;
                 let mut path_decision_cache_hit = false;
-                if let Some(family) = target_family {
-                    let decision_key = UdpFlowDecisionKey {
-                        outbound_name: outbound_name.clone(),
-                        inbound: sess.typ,
-                        source,
-                        process_name: sess.process_name.clone(),
-                        inbound_user: sess.inbound_user.clone(),
-                        original_destination: orig_dest.clone(),
-                        logical_destination: sess.destination.clone(),
-                        target_family: Some(family),
-                        session_generation: packet_generation,
-                        network_version,
-                        policy_generation,
-                    };
+                if let Some(target) = direct_target {
+                    let decision_key = UdpFlowDecisionKey::direct(
+                        &sess,
+                        &orig_dest,
+                        target,
+                        route_versions,
+                        rule_index,
+                        (network_version, policy_generation),
+                    );
                     if let Some(cached) =
                         outbound_handle_guard.get_flow_decision(&decision_key).await
                     {
@@ -1937,7 +1955,7 @@ impl Dispatcher {
                             &outbound_name,
                             rule.as_ref().map(|matcher| matcher.as_ref()),
                             &connect_sess,
-                            Some(family),
+                            target_family,
                         )
                         .await
                         {
@@ -2133,7 +2151,7 @@ impl Dispatcher {
                     outbound_name: outbound_name.clone(),
                     src_addr: source,
                     path_id: path_id.clone(),
-                    iface: connect_sess.iface.as_ref().map(|iface| iface.index),
+                    iface: udp_interface(&connect_sess),
                     destination: pinned
                         .handler
                         .single_udp_destination()
@@ -3155,7 +3173,7 @@ struct OutboundHandleKey {
     outbound_name: String,
     src_addr: SocketAddr,
     path_id: Option<crate::app::flow::NetworkPathId>,
-    iface: Option<u32>,
+    iface: Option<crate::app::flow::InterfaceId>,
     destination: Option<SocksAddr>,
     handler: Option<udp_dispatch::HandlerId>,
 }
@@ -3182,21 +3200,58 @@ impl OutboundHandleKey {
     }
 }
 
-/// One UDP destination Flow's path decision, independent of the NAT socket
-/// that may still be shared by multiple destinations on the same path.
+fn udp_interface(sess: &Session) -> Option<crate::app::flow::InterfaceId> {
+    sess.iface
+        .as_ref()
+        .map(|iface| crate::app::flow::InterfaceId {
+            name: iface.name.clone(),
+            index: iface.index,
+        })
+}
+
+/// DIRECT path plans are destination and policy specific. Equal address
+/// families can still switch between physical and system-managed loopback
+/// routes. A provider can change the winning rule without changing its name.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct UdpFlowDecisionKey {
-    outbound_name: String,
     inbound: crate::session::Type,
     source: SocketAddr,
     process_name: Option<String>,
     inbound_user: Option<String>,
     original_destination: SocksAddr,
     logical_destination: SocksAddr,
-    target_family: Option<crate::app::flow::AddressFamily>,
-    session_generation: u64,
+    target: SocketAddr,
+    versions: crate::app::router::udp::RouteVersions,
+    rule_index: Option<usize>,
+    iface: Option<crate::app::flow::InterfaceId>,
     network_version: u64,
     policy_generation: u64,
+}
+
+impl UdpFlowDecisionKey {
+    fn direct(
+        sess: &Session,
+        original: &SocksAddr,
+        target: SocketAddr,
+        versions: crate::app::router::udp::RouteVersions,
+        rule_index: Option<usize>,
+        (network_version, policy_generation): (u64, u64),
+    ) -> Self {
+        Self {
+            inbound: sess.typ,
+            source: sess.source,
+            process_name: sess.process_name.clone(),
+            inbound_user: sess.inbound_user.clone(),
+            original_destination: original.clone(),
+            logical_destination: sess.destination.clone(),
+            target,
+            versions,
+            rule_index,
+            iface: udp_interface(sess),
+            network_version,
+            policy_generation,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -3524,6 +3579,7 @@ mod tests {
         let mut state = RuntimeModeState {
             effective: RunMode::Rule,
             override_mode: None,
+            revision: 0,
         };
 
         state.apply_override(RunMode::Direct);
@@ -3826,15 +3882,19 @@ mod tests {
         let source = "127.0.0.1:53000".parse().unwrap();
         let destination = SocksAddr::from_str("8.8.8.8:53").unwrap();
         let decision_key = UdpFlowDecisionKey {
-            outbound_name: "PROXY-A".to_owned(),
             inbound: Type::Socks5,
             source,
             process_name: None,
             inbound_user: None,
             original_destination: destination.clone(),
             logical_destination: destination,
-            target_family: None,
-            session_generation: 0,
+            target: "8.8.8.8:53".parse().unwrap(),
+            versions: crate::app::router::udp::RouteVersions {
+                sockets: 0,
+                ..Default::default()
+            },
+            rule_index: None,
+            iface: None,
             network_version: 0,
             policy_generation: 0,
         };
@@ -4976,20 +5036,119 @@ mod tests {
     }
 
     #[test]
+    fn udp_path_cache_tracks_mode_rule_interface_and_real_endpoint() {
+        use crate::app::{net::OutboundInterface, router::udp::RouteVersions};
+        let mut logical = Session {
+            typ: Type::Socks5,
+            source: "127.0.0.1:53000".parse().unwrap(),
+            destination: SocksAddr::Domain("local.test".into(), 53),
+            network: Network::Udp,
+            ..Default::default()
+        };
+        let orig = SocksAddr::from_str("198.18.0.8:53").unwrap();
+        let target: SocketAddr = "192.0.2.10:53".parse().unwrap();
+        let mut mode = RuntimeModeState {
+            effective: RunMode::Direct,
+            override_mode: None,
+            revision: 0,
+        };
+        let key = |session: &Session, dest, revision, rule| {
+            UdpFlowDecisionKey::direct(
+                session,
+                &orig,
+                dest,
+                RouteVersions {
+                    mode: revision,
+                    sockets: 7,
+                    decision: (2, 3, 7, 0),
+                },
+                rule,
+                (7, 3),
+            )
+        };
+        let mut map = OutboundHandleMap::new();
+        let direct = key(&logical, target, mode.revision, None);
+        map.insert_flow_decision(direct.clone(), None, None);
+        assert!(map.get_flow_decision(&direct).is_some());
+        mode.apply_override(RunMode::Rule);
+        assert!(
+            map.get_flow_decision(&key(&logical, target, mode.revision, None))
+                .is_none()
+        );
+        mode.clear_override(RunMode::Direct);
+        assert!(
+            map.get_flow_decision(&key(&logical, target, mode.revision, None))
+                .is_none()
+        );
+
+        mode.apply_override(RunMode::Rule);
+        logical.iface = Some(OutboundInterface {
+            name: "uplink-b".to_string(),
+            index: 7,
+            addr_v4: None,
+            addr_v6: None,
+            netmask_v4: None,
+            broadcast_v4: None,
+            netmask_v6: None,
+            broadcast_v6: None,
+            mac_addr: None,
+        });
+        let bound = key(&logical, target, mode.revision, Some(2));
+        assert!(map.get_flow_decision(&bound).is_none());
+        map.insert_flow_decision(bound.clone(), None, None);
+        assert!(
+            map.get_flow_decision(&key(&logical, target, mode.revision, Some(2)))
+                .is_some()
+        );
+        // A refreshed provider can select another rule with the same target.
+        assert!(
+            map.get_flow_decision(&key(&logical, target, mode.revision, Some(3)))
+                .is_none()
+        );
+        // The original and logical names stay the same when DNS answers change.
+        for next in ["192.0.2.11:53", "127.0.0.1:53", "[::1]:53"] {
+            let changed =
+                key(&logical, next.parse().unwrap(), mode.revision, Some(2));
+            assert!(map.get_flow_decision(&changed).is_none());
+        }
+        logical.iface.as_mut().unwrap().index = 8;
+        assert!(
+            map.get_flow_decision(&key(&logical, target, mode.revision, Some(2)))
+                .is_none()
+        );
+        logical.iface.as_mut().unwrap().index = 7;
+        logical.iface.as_mut().unwrap().name = "uplink-c".to_owned();
+        assert!(
+            map.get_flow_decision(&key(&logical, target, mode.revision, Some(2)))
+                .is_none()
+        );
+        logical.iface = None;
+        assert!(
+            map.get_flow_decision(&key(&logical, target, mode.revision, Some(2)))
+                .is_none()
+        );
+        assert!(map.get_flow_decision(&bound).is_some());
+    }
+
+    #[test]
     fn udp_flow_decision_cache_is_scoped_to_target_and_inbound_user() {
         let mut map = OutboundHandleMap::new();
         let source = SocketAddr::from_str("127.0.0.1:53000").unwrap();
         let destination = SocksAddr::from_str("8.8.8.8:53").unwrap();
         let base = UdpFlowDecisionKey {
-            outbound_name: "DIRECT".to_string(),
             inbound: Type::Socks5,
             source,
             process_name: Some("resolver".to_string()),
             inbound_user: Some("alice".to_string()),
             original_destination: destination.clone(),
             logical_destination: destination,
-            target_family: Some(crate::app::flow::AddressFamily::Ipv4),
-            session_generation: 2,
+            target: "8.8.8.8:53".parse().unwrap(),
+            versions: crate::app::router::udp::RouteVersions {
+                sockets: 2,
+                ..Default::default()
+            },
+            rule_index: None,
+            iface: None,
             network_version: 7,
             policy_generation: 0,
         };
@@ -4999,7 +5158,7 @@ mod tests {
         other_target.original_destination =
             SocksAddr::from_str("1.1.1.1:53").unwrap();
         let mut other_family = base.clone();
-        other_family.target_family = Some(crate::app::flow::AddressFamily::Ipv6);
+        other_family.target = "[2001:db8::1]:53".parse().unwrap();
 
         map.insert_flow_decision(base.clone(), None, None);
         let rejected_path = crate::app::flow::NetworkPathId {
@@ -5062,15 +5221,19 @@ mod tests {
         let destination = SocksAddr::from_str("198.51.100.3:53").unwrap();
         let mut cache = OutboundHandleMap::new();
         let base = UdpFlowDecisionKey {
-            outbound_name: "DIRECT".to_owned(),
             inbound: Type::Socks5,
             source,
             process_name: None,
             inbound_user: None,
             original_destination: destination.clone(),
             logical_destination: destination,
-            target_family: Some(AddressFamily::Ipv4),
-            session_generation: 7,
+            target: "198.51.100.3:53".parse().unwrap(),
+            versions: crate::app::router::udp::RouteVersions {
+                sockets: 7,
+                ..Default::default()
+            },
+            rule_index: None,
+            iface: None,
             network_version,
             policy_generation,
         };
