@@ -59,6 +59,7 @@ pub(super) struct RuntimeComponents {
     pub(super) dns_listener: Arc<dns::DnsRunner>,
     pub(super) inbound_manager: Arc<InboundManager>,
     pub(super) dns_listen: DNSListenAddr,
+    pub(super) probe_policy: Option<app::api::ProbePolicy>,
     pub(super) dns_enabled: bool,
     pub(super) ipv6_allowed: bool,
     #[cfg(feature = "tun")]
@@ -339,7 +340,8 @@ impl RuntimeComponents {
             self.dns_listen.clone(),
             self.dns_enabled,
             self.ipv6_allowed,
-        );
+        )
+        .with_probe_policy(self.probe_policy);
         // A replacement controller can accept requests before the previous
         // data plane stops. Bind it only to the runner it will serve.
         #[cfg(feature = "tun")]
@@ -457,6 +459,7 @@ impl RuntimeComponents {
                     .await,
             ),
             dns_listen: self.dns_listen.clone(),
+            probe_policy: self.probe_policy,
             dns_enabled: self.dns_enabled,
             ipv6_allowed: self.ipv6_allowed,
             #[cfg(feature = "tun")]

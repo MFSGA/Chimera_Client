@@ -13,6 +13,7 @@ mod websocket;
 #[cfg(feature = "dashboard")]
 mod embedded_dashboard;
 
+pub(crate) use handlers::probes::ProbePolicy;
 pub use runner::ApiRunner;
 
 pub struct AppState {

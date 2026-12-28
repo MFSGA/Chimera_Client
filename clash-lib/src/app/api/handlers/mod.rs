@@ -9,6 +9,7 @@ pub mod hello;
 pub mod logs;
 pub mod memory;
 pub mod network;
+pub(crate) mod probes;
 pub mod provider;
 pub mod proxy;
 pub mod restart;

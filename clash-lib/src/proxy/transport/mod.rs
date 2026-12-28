@@ -97,6 +97,12 @@ pub(super) fn finish_pool_delivery<T>(
 
 #[async_trait::async_trait]
 pub trait Transport: Send + Sync {
+    /// Independent single-stream transports must opt in. In particular,
+    /// multiplexed transports may not share a pool with active diagnostics.
+    fn supports_isolated_probe(&self) -> bool {
+        false
+    }
+
     /// Update the global IP-family policy for transport-owned auxiliary
     /// connections. Transports that do not open their own sockets can ignore
     /// it; XHTTP uses it for separate upload/download endpoints.

@@ -266,6 +266,31 @@ impl OutboundManager {
         self.registry.read().await.get(name).cloned()
     }
 
+    /// Read only the names of eligible static leaves. Do not serialize
+    /// /proxies, touch a lazy provider or read a group's selected member.
+    pub(crate) async fn probe_names(
+        &self,
+        limit: usize,
+        eligible: fn(&str, &AnyOutboundHandler) -> bool,
+    ) -> (Vec<String>, bool) {
+        let registry = self.registry.read().await;
+        let mut names = std::collections::BinaryHeap::with_capacity(limit + 1);
+        let mut truncated = false;
+        for (name, handler) in registry.iter() {
+            if eligible(name, handler) {
+                names.push(name);
+                if names.len() > limit {
+                    names.pop();
+                    truncated = true;
+                }
+            }
+        }
+        (
+            names.into_sorted_vec().into_iter().cloned().collect(),
+            truncated,
+        )
+    }
+
     /// Retire every known pool for a new network generation, retaining
     /// handler-specific failures instead of blocking unrelated new flows.
     async fn ensure_pools_current(&self) -> io::Result<()> {

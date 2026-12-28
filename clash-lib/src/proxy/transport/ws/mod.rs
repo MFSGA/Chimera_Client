@@ -381,6 +381,10 @@ mod tests {
 
 #[async_trait]
 impl Transport for Client {
+    fn supports_isolated_probe(&self) -> bool {
+        true
+    }
+
     async fn proxy_stream(&self, stream: AnyStream) -> std::io::Result<AnyStream> {
         if self.v2ray_http_upgrade {
             let request = self.http_upgrade_req()?;

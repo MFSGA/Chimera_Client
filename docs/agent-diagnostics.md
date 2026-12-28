@@ -156,7 +156,9 @@
 
 ## v0.33.0 独立 AI 分支
 
-从 `91bd4909` 开始，参考本地 clash-rs `04a85af4` 和 meow-rs `a69472d7`，另记录 Mihomo `95492550`。只修改 Client。按连接 ID 解释已观察到的事件，保持既有聚合接口，诊断不发起探测、不切换节点、不调用模型。
+从 `91bd4909` 开始，参考本地 clash-rs `04a85af4` 和 meow-rs `a69472d7`，另记录 Mihomo `95492550`。只修改 Client。按连接 ID 解释已观察到的事件，保持既有聚合接口。默认只读，主动对照需单独确认，不切换节点、不调用模型。
+
+在内核设置非空 `secret`，并在内嵌面板 Settings 填入同一值。打开 **Diagnostics → Prepare comparison** 读取可选项，选择一个目标和 0 至 3 个节点，核对提示后点击 **Run comparison**。可随时点 **Cancel**。详见[主动探测与路径对照](#主动探测与路径对照)。
 
 ### 第一批 · Smart 预览和实例身份
 
@@ -292,4 +294,61 @@ cargo test --offline --locked -p clash-lib --no-default-features --features port
 ```sh
 cargo test --offline --locked -p clash-lib --lib -- proxy::group:: app::outbound:: app::dispatcher:: app::api::handlers::diagnostics:: app::dns::health:: health_only_observes_real_upstream_exchanges proxy::tun::runner:: app::runtime_state:: --test-threads=2
 cargo test --offline --locked -p clash-lib --lib --no-default-features -- proxy::group:: app::outbound::manager::tests::temporary_udp_relays app::dispatcher::dispatcher_impl::tests::udp --test-threads=2
+```
+
+### 主动探测与路径对照
+
+本阶段在 `codex/ai-evolution` 的干净基线 `30e2fcd1` 开发。开工时 `master` 和本地记录的 `origin/master` 都在 `91bd4909`，本轮沿用本节三个本地上游版本。参照 clash-rs 的 `handlers/diagnostic.rs` 区分拨号与首写，参照 meow-rs 的 `meow-proxy/src/health.rs` 对并发和取消的处理。保留本地网络代次、套接字保护和鉴权，使用新的 TLS 握手验证目标，避免调用普通测速和更新节点历史。没有改动桌面端或接入模型。
+
+**P0 第一批 · 控制主动探测。** 从运行时配置生成约束，随 Controller 实例和重载传递到 [探测接口](dashboard-api-contract.md#on-demand-path-comparison)。HTTP 与 IPC 都要求 Bearer。无 TLS 后端、解析器尚未就绪或启用按规则或代理转发的 DNS 时返回 503。请求绑定实例、配置、策略、网络版本，过期结果丢弃。每个 Controller 同时运行一轮，开始间隔至少 5 秒。先检查 DNS，再以最多两个并发任务检查路径。单项 5 秒，整轮 20 秒。限额针对逻辑检查，解析器内部可能发出多次请求。超时和取消会丢弃在途任务及排队项。最多记住 16 个先于启动请求抵达的取消 ID，20 秒后失效。已发送的包无法撤回。
+
+**P0 第二批 · 读懂差异。** 准备阶段仅取最多 128 个候选名称，不加载整个代理列表。确认后选择 `www.gstatic.com` 或 `www.cloudflare.com`，逐行展示本机 DNS、DIRECT 和所选代理的状态与耗时，按所选顺序给出下一步检查建议。关闭、切换控制器、刷新或快照过期会丢弃结果。节点名和主动对照结果不会进入被动摘要。DNS 可能命中缓存或更新缓存与健康记录，接口没有逐次缓存命中证据。DIRECT 会向目标暴露出口 IP。只验证 443 端口的 TLS 证书与域名，不向目标发送 HTTP 请求，也不据此判断业务已恢复。
+
+限于能独立建流的静态 SOCKS5、无插件 Shadowsocks、无额外传输或使用 WebSocket 的 VLESS 和 Trojan。排除组、嵌套拨号、仅存在于提供者的节点以及依赖共享连接池的路径。本机返回受限地址或 Fake IP 时跳过 DIRECT，不把该地址交给代理。代理仍可按域名解析，无法从内核确认远端 DNS 的实际结果。未增加后台采样、依赖或开关，不在转发路径挂接探测任务。
+
+**本机验证。** macOS arm64，Rust 1.100.1。基线单测 14 项、接口 9 项通过。新增用例最初在无 TLS 后端的构建中错误期待成功，已为此组合单独验证发包前拒绝。下列前五组分别通过 62、38、7、10、4 项，包含重复覆盖。通过格式、Clippy、工作区编译、CLI 内嵌构建、六个构建档位与 65 项既有契约检查。Dashboard 通过 lint、构建和 41 项 Node 测试。
+
+```sh
+cargo test --offline --locked -p clash-lib --lib -- app::api::handlers::probes:: app::api::handlers::diagnostics:: app::api::handlers::capabilities:: app::outbound::manager::tests::temporary_udp_relays proxy::group:: app::runtime_state:: app::remote_content_manager::tests::client_capability_delay_history --test-threads=2
+cargo test --offline --locked -p clash-lib --test api_probe_tests --test api_smoke_tests --test api_reload_tests --test connection_chain_tests --test api_selector_tests --test api_delay_tests -- --test-threads=1
+cargo test --offline --locked -p clash-lib --no-default-features --test api_probe_tests --lib -- app::api::handlers::probes:: active_checks_need_authorization missing_tls_provider_rejects --test-threads=1
+cargo test --offline --locked -p clash-lib --no-default-features --features port,ring --test api_probe_tests --lib -- app::api::handlers::probes:: active_checks_need_authorization with_tls:: --test-threads=1
+cargo test --offline --locked -p clash-lib --all-features --test api_probe_tests -- --test-threads=1
+cargo fmt --all -- --check
+cargo clippy --offline --locked -p clash-lib --all-targets --all-features -- -D warnings
+cargo check --offline --locked --workspace
+cargo build --offline --locked -p clash-rs
+CARGO_NET_OFFLINE=true bash ci/check-feature-profiles.sh
+CARGO_NET_OFFLINE=true bash ci/test-dashboard-api-contract.sh
+(cd clash-dashboard && pnpm run lint && pnpm run build && node --experimental-strip-types --test tests/*.test.mjs)
+```
+
+Chromium 禁网回放 37 项。另用内嵌面板和真实 Controller 做隔离回环验证，确认前无 DNS 和代理请求，确认后各一次。模拟 DNS 返回回环地址，模拟代理收到 ClientHello 后主动拒绝，页面分别显示地址受限、跳过直连、TLS 失败。选择器和延迟历史不变。可信证书成功、错误域名与非信任证书失败由内存 TLS 测试覆盖。
+
+在同机隔离回环上使用相同构建参数与 SOCKS5 负载交替运行，基线与本阶段各 6 轮。每轮 384 次连接，三次 64 MiB 下载。首字节 P95 的中位数从 0.152 到 0.156 ms，下载中位数从 9432 到 9295 MiB/s。另做概览和单条详情各 4 轮，20 轮合计 8100 次预期目标连接，额外连接为零。结果有波动，无法证明零开销。未做公网、Windows、Linux、特权 TUN、完整工作区测试或长期内存验证。
+
+下一步先用受控节点补齐不同传输的成功路径和多平台对照，再决定是否增加更多节点类型。回退时先撤销 Dashboard 对照提交，再撤销内核探测提交，原有被动诊断可独立使用。
+
+### 复核补充 · 按地址族选择 TUN 出口
+
+独立复核发现，`393c339e` 的探测会把默认 IPv4 网卡写成显式接口。在 macOS 的 IPv6 出口不同于 IPv4 的情况下，这会覆盖保护套接字按目标地址族选择的网卡。抽出原选择逻辑后，无特权模拟用例先复现错误。现在 TUN 交给保护套接字应用用户指定或各地址族默认的接口，非 TUN 保留手工接口约束。运行时标记接口不可用时中止探测。以下 79 项通过，含新回归，未操作主机网卡或真实 TUN。
+
+```sh
+cargo test --offline --locked -p clash-lib --lib -- app::api::handlers::probes:: app::api::handlers::diagnostics:: app::api::handlers::capabilities:: app::outbound::manager::tests::temporary_udp_relays proxy::group:: app::runtime_state:: app::remote_content_manager::tests::client_capability_delay_history proxy::utils::socket_helpers:: app::net::tests:: --test-threads=2
+```
+
+### 回环压测补充 · 一次 UDP 发送只入队一次
+
+用本地 UDP DNS 和 SOCKS5 模拟器挂起 TLS 握手，同时传输普通流量。最初有一轮在预期代理连接前多收到一个 A 请求。复测捕获到两次查询使用相同的源端口和 DNS 事务 ID。对 `f196d80f` 的发送逻辑注入一次等待，确定性复现了两处问题。下游还未就绪便开始发送，或在刷新尚未完成时重复入队。同一个发送调用的预期入队次数为 1，实测为 2。
+
+对照本地 clash-rs `04a85af4` 的 `app/dns/runtime.rs`，确认其已处理这两种等待。现在每次轮询只短暂持有同步锁，等待就绪后才入队，挂起后继续刷新，成功或失败后均清理状态。Hickory 0.26.3 的 UDP 客户端为每次查询创建独立套接字，取消时一并丢弃。保留本地链路记录和鉴权字段，对无法提供 IP 来源的回包返回错误，避免 panic。修复覆盖所有使用此适配器的 UDP DNS 查询。多上游、双栈和重试仍可能产生多个包。
+
+以下检查分别通过 22、102、93、10、13 项，部分重复。包含刷新失败后的下一次发送、IPv4 与 IPv6、不可用回包来源、TCP 回退、DNS 配置和探测联调。相同单上游场景连续 50 轮均只收到一次 A 查询和一次代理连接。每轮在代理等待 TLS 响应时完成 384 次 SOCKS5 建连和三次 64 MiB 下载，取消后检查 204、408 和代理端 EOF。未修改主机网络。回退此项可单独撤销 DNS 修复，届时需重新评估重复发包风险。
+
+```sh
+cargo test --offline --locked -p clash-lib --lib -- app::dns::runtime:: app::dns::health:: health_only_observes_real_upstream_exchanges s04bo --test-threads=2
+cargo test --offline --locked -p clash-lib --lib -- app::api::handlers::probes:: app::api::handlers::diagnostics:: app::api::handlers::capabilities:: app::outbound::manager::tests::temporary_udp_relays proxy::group:: app::runtime_state:: app::remote_content_manager::tests::client_capability_delay_history app::dns::runtime:: app::dns::health:: health_only_observes_real_upstream_exchanges s04bo truncated_udp_response_retries_over_tcp proxy::utils::socket_helpers:: app::net::tests:: --test-threads=2
+cargo test --offline --locked -p clash-lib --test api_probe_tests --test api_smoke_tests --test api_reload_tests --test connection_chain_tests --test api_selector_tests --test api_delay_tests --test dns_config_tests -- --test-threads=1
+cargo test --offline --locked -p clash-lib --no-default-features --test api_probe_tests --lib -- app::api::handlers::probes:: app::dns::runtime::udp_tests:: active_checks_need_authorization missing_tls_provider_rejects --test-threads=1
+cargo test --offline --locked -p clash-lib --no-default-features --features port,ring --test api_probe_tests --lib -- app::api::handlers::probes:: app::dns::runtime::udp_tests:: active_checks_need_authorization with_tls:: --test-threads=1
 ```

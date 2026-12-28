@@ -105,6 +105,10 @@ impl Handler {
 
 #[async_trait]
 impl OutboundHandler for Handler {
+    fn supports_isolated_probe(&self) -> bool {
+        self.opts.plugin.is_none()
+    }
+
     fn name(&self) -> &str {
         self.opts.name.as_str()
     }

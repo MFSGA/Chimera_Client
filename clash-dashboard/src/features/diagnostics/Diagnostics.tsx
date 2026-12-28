@@ -10,6 +10,7 @@ import { captureApiSettings } from '@/lib/api/client';
 import { useInitialFlow } from '@/lib/diagnosticLink';
 import { diagnose, type FlowDetail } from './diagnose';
 import { contextNote, labels, timeline, type Overview } from './overview';
+import { ProbeComparison } from './ProbeComparison';
 import { failure, readDetail, readOverview } from './read';
 
 const time = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit' });
@@ -128,6 +129,7 @@ function Capture({ ticket }: { ticket?: unknown }) {
           </div>
         ))}
       </div>
+      <ProbeComparison settings={settings} snapshot={snapshot} discard={discard} />
       <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]">
         <section className="liquid-glass-card min-w-0 overflow-hidden rounded-xl">
           <div className="border-b border-(--color-separator) p-4">
@@ -187,7 +189,7 @@ export default function Diagnostics() {
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-2xl font-bold tracking-tight text-(--color-text-primary)">Diagnostics</h1>
-          <p className="mt-1">Read-only snapshot. No probes, route changes or model requests.</p>
+          <p className="mt-1">Passive snapshot. Optional checks run on request. No route changes or model calls.</p>
         </div>
         <Button variant="outline" onClick={() => setRefresh(n => n + 1)}><RefreshCw size={14} /> Refresh</Button>
       </div>

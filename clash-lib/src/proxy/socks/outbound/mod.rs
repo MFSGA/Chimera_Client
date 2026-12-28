@@ -189,6 +189,10 @@ impl TryFrom<&OutboundSocks5> for Handler {
 
 #[async_trait]
 impl OutboundHandler for Handler {
+    fn supports_isolated_probe(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &str {
         &self.opts.name
     }

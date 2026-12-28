@@ -261,6 +261,15 @@ pub(super) async fn create_components_with_cache_store(
     // TODO: we should separate the DNS resolver and DNS server config here
     let dns_listen = config.dns.listen.clone();
     let dns_enable = config.dns.enable;
+    let proxy_resolve_local = config
+        .experimental
+        .as_ref()
+        .is_some_and(|exp| exp.proxy_resolve_local);
+    let probe_policy = app::api::ProbePolicy::new(
+        &config.dns,
+        config.general.routing_mask,
+        proxy_resolve_local,
+    );
     // Apply the same privacy contract to new nodes from proxy providers.
     let protect_provider_dns = config.tun.enable
         && dns_enable
@@ -544,10 +553,6 @@ pub(super) async fn create_components_with_cache_store(
         .experimental
         .as_ref()
         .and_then(|exp| exp.tcp_buffer_size);
-    let proxy_resolve_local = config
-        .experimental
-        .as_ref()
-        .is_some_and(|exp| exp.proxy_resolve_local);
     app::dispatcher::set_closed_flows_cap(
         config
             .experimental
@@ -628,6 +633,7 @@ pub(super) async fn create_components_with_cache_store(
         tun_runner,
         dns_listener,
         dns_listen,
+        probe_policy,
         dns_enabled: dns_enable,
         ipv6_allowed,
         #[cfg(feature = "tun")]

@@ -103,6 +103,13 @@ impl Handler {
 
 #[async_trait]
 impl OutboundHandler for Handler {
+    fn supports_isolated_probe(&self) -> bool {
+        self.opts
+            .transport
+            .as_ref()
+            .is_none_or(|t| t.supports_isolated_probe())
+    }
+
     async fn reset_connection_pool(&self) -> io::Result<u32> {
         match &self.opts.transport {
             Some(transport) => transport.reset_connection_pool().await,

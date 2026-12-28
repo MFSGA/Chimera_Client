@@ -18,6 +18,7 @@ and the Dashboard TypeScript build.
 | Rules and connections | `GET /rules`, `GET /connections` | `Rule[]`, `ConnectionsData`, `Connection` | `api_smoke_tests`, `connection_chain_tests` |
 | Explain route for a selected connection | `GET /runtime/network/path-decision/{flow_id}` | `NetworkPathDecisionRecord` | `connection_chain_tests`, `api_smoke_tests` |
 | Diagnostic snapshot and exact flow | `GET /diagnostics`, `GET /flows/{flow_id}?instanceId={uuid}` | `Overview`, `FlowDetail` in `features/diagnostics` | `api_smoke_tests`, `api_reload_tests`, `connection_chain_tests`, `diagnose.test.mjs`, `diagnostic-overview.test.mjs` |
+| On-demand path comparison | `GET` and `POST /diagnostics/probes`, `DELETE /diagnostics/probes/{requestId}` | `ProbeOptions`, `Comparison` | `api_probe_tests`, `diagnostic-probe.test.mjs` (run separately) |
 | DNS lookup | `GET /dns/query` | `DNSQueryResult` | DNS handler tests |
 | Live traffic, connections, logs, and flows | `/ws/traffic`, `/ws/connections`, `/ws/logs`, `/ws/flows` | `TrafficData`, `ConnectionsData`, `LogEntry`, `FlowRecord` | WebSocket contract tests, log WebSocket integration test, logging and flow handler tests |
 
@@ -98,6 +99,62 @@ Only the redacted text shown in the preview reaches the clipboard. Local
 evidence can include IDs, timestamps, byte counts and version numbers.
 The preview uses fixed descriptions of recognized categories. Unknown labels
 and raw errors never become prompt text.
+
+## On-demand path comparison
+
+The `pathProbes` feature in `/capabilities.diagnostics.features` identifies
+the protocol. Availability depends on the running configuration. All three
+routes require a nonblank controller secret and a matching Bearer header,
+including on IPC. Never send the token in a URL. A missing secret disables
+comparisons even if passive reads are allowed. The Dashboard only fetches
+options on **Prepare comparison** and sends a POST on **Run comparison**.
+
+1. `GET /diagnostics/probes?instanceId={uuid}` returns `schemaVersion` 1,
+   `instanceId`, `configVersion`, `policyVersion`, `networkVersion`, `targets`,
+   `proxies` and `truncated`. The last two describe a sorted list of up to
+   128 eligible static proxy names. This read does no DNS or reachability work.
+2. `POST /diagnostics/probes` accepts an 8 KiB maximum JSON body. Send only
+   the four instance and version fields, a fresh nonzero UUID in `requestId`,
+   one `target` from the list and zero to three distinct names in `proxies`.
+   The only targets are `www.gstatic.com` and `www.cloudflare.com` on TLS 443.
+   Custom URLs, ports, IP addresses and free-form DNS questions are unsupported.
+3. `DELETE /diagnostics/probes/{requestId}?instanceId={uuid}` returns 204.
+   A matching active POST ends with 408. Up to 16 recent cancellations are
+   remembered for 20 seconds if DELETE arrives before POST. Do not retry
+   a POST automatically. Closing the view also discards its result.
+
+A successful POST returns the context fields, schema version, request ID,
+target, `startedAtMs` (Unix time), `elapsedMs`, `dns`, `direct` and `proxies`.
+Each step has `status` and `elapsedMs`. Proxy steps correspond to the names
+in request order, even if they finish out of order. No addresses, node names
+or raw transport errors are included in the report.
+
+| Step | Status values |
+| --- | --- |
+| DNS | `resolved`, `blocked`, `failed`, `noAddress`, `timedOut` |
+| DIRECT or proxy | `verified`, `refused`, `unreachable`, `dialFailed`, `tlsFailed`, `timedOut` |
+| DIRECT without a usable public answer | `skipped` |
+
+DNS uses the direct resolver when configured and can update normal resolver
+caches and health. DIRECT uses one checked public address. A proxy can still
+resolve the domain independently. Local proxy resolution reuses the checked
+address when available. Each path verifies the target name and certificate on
+a fresh TLS handshake. This sends no HTTP request to the target. The target
+can observe the DIRECT public IP. Success establishes TLS reachability only.
+No proxy selection, delay history, production pool reset or AI export is
+requested. The Dashboard keeps results within the current snapshot.
+
+Each controller accepts one comparison at a time with a five-second minimum
+between starts. DNS runs first, followed by at most two simultaneous path
+checks. Each step has five seconds and the entire comparison has 20 seconds.
+The concurrency limit applies to logical paths. DNS transports can open
+their own sockets. Cancellation cannot withdraw packets already sent.
+
+Expect 401 or 403 for denied access, 409 for stale context, 413 for oversized
+bodies, 422 for invalid selections, 429 for a busy controller or cooldown
+and 504 for an expired round. A 503 can indicate missing TLS support, a
+resolver that is not ready, or DNS configured with rule-based routing or
+a proxy upstream. The controller does not bypass those DNS policies.
 
 ## TUN status in GET /configs
 

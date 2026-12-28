@@ -121,6 +121,12 @@ pub trait OutboundHandler: Sync + Send + Unpin + DialWithConnector + Debug {
     /// only contains Type information, do not rely on the underlying value
     fn proto(&self) -> OutboundType;
 
+    /// Opt in only if a TCP stream can be opened with an isolated connector
+    /// without borrowing a production pool or starting a background relay.
+    fn supports_isolated_probe(&self) -> bool {
+        false
+    }
+
     /// whether the outbound handler supports UDP
     async fn support_udp(&self) -> bool {
         false

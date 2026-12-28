@@ -476,7 +476,7 @@ impl RuntimeProvider for DnsRuntimeProvider {
                 };
                 datagram
             };
-            Ok(DnsProxyUdpSocket(Mutex::new(datagram)))
+            Ok(DnsProxyUdpSocket::new(datagram))
         })
     }
 }
@@ -839,10 +839,25 @@ mod tests {
     }
 }
 
-// Mutex could be inefficient
-// But this is for DNS, it doesn't require high perf
-// SocketAddr indicates the source address of the UDP socket
-pub struct DnsProxyUdpSocket(Mutex<BoxedChainedDatagram>);
+/// Hickory gives each UDP query its own socket. Hold the lock only during a
+/// single poll so the datagram registers its own reader and writer wakers.
+pub struct DnsProxyUdpSocket(std::sync::Mutex<DatagramState>);
+
+struct DatagramState {
+    datagram: BoxedChainedDatagram,
+    // Hickory retries the same message until this send completes. Cancellation
+    // drops the per-query socket, including its pending datagram.
+    flushing: bool,
+}
+
+impl DnsProxyUdpSocket {
+    fn new(datagram: BoxedChainedDatagram) -> Self {
+        Self(std::sync::Mutex::new(DatagramState {
+            datagram,
+            flushing: false,
+        }))
+    }
+}
 
 impl DnsUdpSocket for DnsProxyUdpSocket {
     type Time = TokioTime;
@@ -852,22 +867,15 @@ impl DnsUdpSocket for DnsProxyUdpSocket {
         cx: &mut Context<'_>,
         buf: &mut [u8],
     ) -> Poll<io::Result<(usize, SocketAddr)>> {
-        let inner = Box::pin(self.0.lock()).as_mut().poll(cx);
-        let mut inner = ready!(inner);
-        let out = ready!(inner.poll_next_unpin(cx))
-            .ok_or(new_io_error("dns proxy outbound is closed"));
-
-        let ret = out.map(|x: crate::proxy::datagram::UdpPacket| {
-            let len = x.data.len().min(buf.len());
-            buf[..len].copy_from_slice(&x.data[0..len]);
-            (
-                len,
-                x.src_addr
-                    .try_into_socket_addr()
-                    .expect("packet source addr can't be a domain for dns proxy"),
-            )
-        });
-        Poll::Ready(ret)
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let packet = ready!(state.datagram.poll_next_unpin(cx))
+            .ok_or_else(|| new_io_error("dns proxy outbound is closed"))?;
+        let addr = packet.src_addr.try_into_socket_addr().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "missing DNS reply source IP")
+        })?;
+        let len = packet.data.len().min(buf.len());
+        buf[..len].copy_from_slice(&packet.data[..len]);
+        Poll::Ready(Ok((len, addr)))
     }
 
     fn poll_send_to(
@@ -876,36 +884,164 @@ impl DnsUdpSocket for DnsProxyUdpSocket {
         buf: &[u8],
         target: SocketAddr,
     ) -> Poll<io::Result<usize>> {
-        let inner = Box::pin(self.0.lock()).as_mut().poll(cx);
-        let mut inner = ready!(inner);
-        match inner.poll_ready_unpin(cx) {
-            Poll::Ready(Ok(_)) => (),
-            Poll::Pending => match ready!(inner.poll_flush_unpin(cx)) {
-                Ok(_) => (),
-                Err(e) => return Poll::Ready(Err(e)),
-            },
-            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-        };
-        let src = if target.is_ipv4() {
-            "0.0.0.0:0".parse().unwrap()
-        } else {
-            "[::]:0".parse().unwrap()
-        };
-        let packet = UdpPacket {
-            data: buf.to_vec(),
-            src_addr: src,
-            dst_addr: target.into(),
-            inbound_user: None,
-        };
-        match inner.start_send_unpin(packet) {
-            Ok(_) => (),
-            Err(e) => return Poll::Ready(Err(e)),
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.flushing {
+            ready!(state.datagram.poll_ready_unpin(cx))?;
+            let src_addr = if target.is_ipv4() {
+                SocksAddr::any_ipv4()
+            } else {
+                SocksAddr::any_ipv6()
+            };
+            state.datagram.start_send_unpin(UdpPacket {
+                data: buf.to_vec(),
+                src_addr,
+                dst_addr: target.into(),
+                inbound_user: None,
+            })?;
+            state.flushing = true;
+        }
+        let result = ready!(state.datagram.poll_flush_unpin(cx));
+        state.flushing = false;
+        Poll::Ready(result.map(|()| buf.len()))
+    }
+}
+
+#[cfg(test)]
+mod udp_tests {
+    use std::{
+        pin::Pin,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    use super::*;
+    use crate::app::dispatcher::ChainedDatagramWrapper;
+
+    struct Datagram {
+        sent: Arc<AtomicUsize>,
+        wait_ready: bool,
+        wait_flush: bool,
+        fail_flush: bool,
+    }
+
+    impl futures::Stream for Datagram {
+        type Item = UdpPacket;
+        fn poll_next(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+        ) -> Poll<Option<Self::Item>> {
+            Poll::Ready(Some(UdpPacket {
+                src_addr: SocksAddr::Domain("source.test".into(), 53),
+                ..Default::default()
+            }))
+        }
+    }
+
+    impl futures::Sink<UdpPacket> for Datagram {
+        type Error = io::Error;
+
+        fn poll_ready(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<io::Result<()>> {
+            if std::mem::take(&mut self.wait_ready) {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            Poll::Ready(Ok(()))
         }
 
-        let ret = match ready!(inner.poll_flush_unpin(cx)) {
-            Ok(_) => Ok(buf.len()),
-            Err(e) => Err(e),
+        fn start_send(self: Pin<&mut Self>, packet: UdpPacket) -> io::Result<()> {
+            assert_eq!(packet.data, b"query");
+            self.sent.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+
+        fn poll_flush(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<io::Result<()>> {
+            if std::mem::take(&mut self.wait_flush) {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            if std::mem::take(&mut self.fail_flush) {
+                return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+            }
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<io::Result<()>> {
+            self.poll_flush(cx)
+        }
+    }
+
+    fn socket(
+        wait_ready: bool,
+        wait_flush: bool,
+        fail_flush: bool,
+    ) -> (DnsProxyUdpSocket, Arc<AtomicUsize>) {
+        let sent = Arc::new(AtomicUsize::new(0));
+        let datagram = Datagram {
+            sent: sent.clone(),
+            wait_ready,
+            wait_flush,
+            fail_flush,
         };
-        Poll::Ready(ret)
+        let socket =
+            DnsProxyUdpSocket::new(Box::new(ChainedDatagramWrapper::new(datagram)));
+        (socket, sent)
+    }
+
+    #[test]
+    fn unusable_dns_reply_source_returns_an_error() {
+        let (socket, _) = socket(false, false, false);
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let result = socket.poll_recv_from(&mut cx, &mut [0; 512]);
+        assert!(
+            matches!(result, Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::InvalidData)
+        );
+    }
+
+    #[test]
+    fn wait_for_ready_before_enqueuing_dns() {
+        let (socket, sent) = socket(true, false, false);
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let target = SocketAddr::from(([127, 0, 0, 1], 53));
+        assert!(socket.poll_send_to(&mut cx, b"query", target).is_pending());
+        assert_eq!(sent.load(Ordering::Relaxed), 0);
+        assert!(matches!(
+            socket.poll_send_to(&mut cx, b"query", target),
+            Poll::Ready(Ok(5))
+        ));
+        assert_eq!(sent.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn pending_flush_never_enqueues_dns_twice_or_swallows_the_next_query() {
+        for fail in [false, true] {
+            let (socket, sent) = socket(false, true, fail);
+            let mut cx = Context::from_waker(std::task::Waker::noop());
+            let target = SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], 53));
+            assert!(socket.poll_send_to(&mut cx, b"query", target).is_pending());
+            assert_eq!(sent.load(Ordering::Relaxed), 1);
+            let Poll::Ready(result) = socket.poll_send_to(&mut cx, b"query", target)
+            else {
+                panic!("flush did not complete")
+            };
+            if fail {
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+            } else {
+                assert_eq!(result.unwrap(), 5);
+            }
+            assert_eq!(sent.load(Ordering::Relaxed), 1);
+            assert!(matches!(
+                socket.poll_send_to(&mut cx, b"query", target),
+                Poll::Ready(Ok(5))
+            ));
+            assert_eq!(sent.load(Ordering::Relaxed), 2);
+        }
     }
 }

@@ -101,6 +101,7 @@ pub struct ApiRunner {
     #[cfg(feature = "tun")]
     tun_runtime: crate::proxy::tun::runner::TunRuntime,
     controller_cfg: Controller,
+    probe_policy: Option<super::ProbePolicy>,
     log_source: Sender<LogEvent>,
     inbound_manager: Arc<InboundManager>,
     dispatcher: Arc<dispatcher::Dispatcher>,
@@ -321,6 +322,7 @@ impl ApiRunner {
             #[cfg(feature = "tun")]
             tun_runtime: Default::default(),
             controller_cfg,
+            probe_policy: None,
             log_source,
             inbound_manager,
             dispatcher,
@@ -340,6 +342,14 @@ impl ApiRunner {
             ready_tx: std::sync::Mutex::new(Some(ready_tx)),
             ready_rx: Mutex::new(Some(ready_rx)),
         }
+    }
+
+    pub(crate) fn with_probe_policy(
+        mut self,
+        policy: Option<super::ProbePolicy>,
+    ) -> Self {
+        self.probe_policy = policy;
+        self
     }
 
     #[cfg(feature = "tun")]
@@ -408,6 +418,7 @@ impl Runner for ApiRunner {
         let statistics_manager = self.statistics_manager.clone();
         let cache_store = self.cache_store.clone();
         let controller_cfg = self.controller_cfg.clone();
+        let probe_policy = self.probe_policy;
         let router = self.router.clone();
         let cwd = self.cwd.clone();
         let dns_listen_addr = self.dns_listen_addr.clone();
@@ -504,6 +515,15 @@ impl Runner for ApiRunner {
                     handlers::provider::rule_routes(router.clone()),
                 )
                 .nest("/group", handlers::group::routes(outbound_manager.clone()))
+                .merge(handlers::probes::routes(
+                    instance_id,
+                    global_state.clone(),
+                    dns_resolver.clone(),
+                    outbound_manager.clone(),
+                    cancellation_token.clone(),
+                    controller_cfg.secret.as_deref(),
+                    probe_policy,
+                ))
                 .merge(handlers::diagnostics::routes(
                     instance_id,
                     statistics_manager.clone(),
