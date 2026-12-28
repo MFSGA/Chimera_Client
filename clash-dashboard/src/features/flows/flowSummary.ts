@@ -1,4 +1,5 @@
 import type { FlowRecord } from '@/hooks/useFlows';
+import { hasFlowVolume } from './flowModel.ts';
 
 // Only these categories may enter the preview. Never echo controller keys.
 const endCategories = [
@@ -28,10 +29,9 @@ function isCount(n: number) {
   return Number.isSafeInteger(n) && n >= 0;
 }
 
-function describeVolume({ bytesTotal, uploadTotal, downloadTotal }: FlowRecord) {
-  if (![bytesTotal, uploadTotal, downloadTotal].every(isCount) || uploadTotal + downloadTotal !== bytesTotal) {
-    return 'Cumulative volume is unknown.';
-  }
+function describeVolume(record: FlowRecord) {
+  if (!hasFlowVolume(record)) return 'Cumulative volume is unknown.';
+  const { bytesTotal, uploadTotal, downloadTotal } = record;
   if (bytesTotal === 0) return 'No bytes were recorded.';
   const band = bytesTotal < 1024 ** 2 ? 'below 1 MiB'
     : bytesTotal < 1024 ** 3 ? 'at least 1 MiB and below 1 GiB' : 'at least 1 GiB';
@@ -86,6 +86,8 @@ export function summarizeFlow(record: FlowRecord, includeClosed: boolean) {
     'Explain this Chimera traffic group and suggest one read-only check.',
     '',
     `${describeVolume(record)} ${fact}`,
+    ...(record.srcIps?.length > 1
+      ? ['This group has multiple sources. Per-source traffic and connection counts are unknown.'] : []),
     'These group totals cannot establish current speed or the cause of an individual connection ending.',
   ].join('\n');
   return { prompt, hint, group };

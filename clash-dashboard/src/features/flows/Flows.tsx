@@ -1,6 +1,7 @@
 import { Fragment, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { ResponsiveSankey } from '@nivo/sankey';
+import { ResponsiveWrapper } from '@nivo/core';
+import { Sankey } from '@nivo/sankey';
 import type { SankeyLinkDatum, SankeyNodeDatum } from '@nivo/sankey';
 import { Activity, ArrowUp, ArrowDown, GitBranch, ChevronUp, ChevronDown, Search } from 'lucide-react';
 import { SummaryPreview } from '@/features/connections/SummaryPreview';
@@ -9,7 +10,7 @@ import { useFlows } from '@/hooks/useFlows';
 import type { FlowRecord } from '@/hooks/useFlows';
 import { isFlowId } from '@/lib/flowId';
 import { useDiagnosticLink } from '@/lib/diagnosticLink';
-import { buildSankeyData, countryFlag, formatBytes, formatRelative, protocolColor } from './flowModel';
+import { buildSankeyData, countryFlag, flowMapLayout, formatBytes, formatRelative, protocolColor } from './flowModel';
 import { summarizeFlow } from './flowSummary';
 import type { FlowLink, FlowNode } from './flowModel';
 
@@ -18,7 +19,7 @@ import type { FlowLink, FlowNode } from './flowModel';
 function LinkTooltip({ link }: { link: SankeyLinkDatum<FlowNode, FlowLink> }) {
   return (
     <div
-      className="rounded-xl px-3 py-2 text-[13px] space-y-1"
+      className="w-max max-w-64 wrap-anywhere rounded-xl px-3 py-2 text-[13px] space-y-1"
       style={{
         background: 'var(--color-surface-float)',
         backdropFilter: 'blur(8px)',
@@ -33,11 +34,11 @@ function LinkTooltip({ link }: { link: SankeyLinkDatum<FlowNode, FlowLink> }) {
         <span>↑ {formatBytes(link.uploadTotal)}</span>
         <span>↓ {formatBytes(link.downloadTotal)}</span>
       </div>
-      <div className="flex gap-3" style={{ color: 'var(--color-text-secondary)' }}>
-        <span>Conns: {link.connCount}</span>
-        <span style={{ color: protocolColor(link.protocol) }}>{link.protocol}</span>
+      <div className="flex flex-wrap gap-x-3" style={{ color: 'var(--color-text-secondary)' }}>
+        <span>{link.connCount} {link.connCount === 1 ? 'connection' : 'connections'}</span>
+        <span style={{ color: protocolColor(link.protocol) }}>{link.protocol.toUpperCase()} · Port {link.dstPort}</span>
       </div>
-      <div className="text-[12px]" style={{ color: 'var(--color-text-tertiary)' }}>Rule: {link.rule}</div>
+      {link.rule && <div className="text-[12px]" style={{ color: 'var(--color-text-tertiary)' }}>Reported rule · {link.rule}</div>}
     </div>
   );
 }
@@ -138,6 +139,10 @@ function FlowView() {
 
   const sankeyData = useMemo(() => buildSankeyData(flows), [flows]);
   const hasSankeyData = sankeyData.nodes.length >= 2 && sankeyData.links.length >= 1;
+  const mapProtocols = useMemo(
+    () => [...new Set(sankeyData.links.map(link => link.protocol.toUpperCase()))],
+    [sankeyData],
+  );
 
   const usedProtocols = useMemo(
     () => [...new Set(flows.map(f => f.protocol.toUpperCase()))],
@@ -271,19 +276,19 @@ function FlowView() {
           {
             icon: <Activity size={14} className="text-white" />,
             bg: '#0071e3',
-            label: 'Unique Flows',
+            label: 'Traffic groups',
             value: String(flows.length),
           },
           {
             icon: <ArrowDown size={14} className="text-white" />,
             bg: '#34c759',
-            label: 'Top Destination',
+            label: 'Largest group destination',
             value: topDst,
           },
           {
             icon: <ArrowUp size={14} className="text-white" />,
             bg: '#ff9500',
-            label: 'Total Bytes',
+            label: 'Bytes in reported groups',
             value: formatBytes(totalBytes),
           },
         ].map((row, idx, arr) => (
@@ -307,13 +312,18 @@ function FlowView() {
         className="text-[11px] font-semibold uppercase tracking-[0.06em] px-1"
         style={{ color: 'var(--color-text-secondary)' }}
       >
-        Flow Map (top 15 destinations)
+        Flow Map (top 15 groups by traffic)
       </div>
+      {hasSankeyData && (
+        <p className="px-1 text-[13px] text-(--color-text-secondary)">
+          Each link shows one group by destination, port and protocol. Groups with multiple sources have no per-source breakdown.
+        </p>
+      )}
 
       {/* Protocol legend */}
-      {usedProtocols.length > 0 && (
+      {mapProtocols.length > 0 && (
         <div className="flex items-center gap-3 px-1 flex-wrap">
-          {usedProtocols.map(proto => (
+          {mapProtocols.map(proto => (
             <div key={proto} className="flex items-center gap-1.5">
               <div
                 className="w-2.5 h-2.5 rounded-sm"
@@ -330,37 +340,44 @@ function FlowView() {
         style={{ height: 420, boxShadow: '0 1px 3px rgba(0,0,0,0.08)' }}
       >
         {hasSankeyData ? (
-          <ResponsiveSankey<FlowNode, FlowLink>
-            data={sankeyData}
-            margin={{ top: 20, right: 140, bottom: 20, left: 140 }}
-            align="justify"
-            colors={(node) =>
-              node.id.startsWith('src:') ? '#5ac8fa' : '#0071e3'
-            }
-            nodeOpacity={0.85}
-            nodeHoverOpacity={1}
-            nodeThickness={14}
-            nodeSpacing={20}
-            nodeBorderWidth={0}
-            nodeBorderRadius={4}
-            linkOpacity={0.35}
-            linkHoverOpacity={0.7}
-            linkBlendMode="normal"
-            enableLinkGradient={true}
-            label={(node: Omit<SankeyNodeDatum<FlowNode, FlowLink>, 'color' | 'label'>) =>
-              node.id.replace(/^(src:|dst:)/, '')
-            }
-            labelPosition="outside"
-            labelPadding={12}
-            labelTextColor={{ from: 'color', modifiers: [['darker', 1]] }}
-            linkTooltip={LinkTooltip}
-            animate={true}
-            motionConfig="gentle"
-          />
+          <ResponsiveWrapper>
+            {({ width, height }) => (
+              <Sankey<FlowNode, FlowLink>
+                width={width}
+                height={height}
+                data={sankeyData}
+                ariaLabel="Traffic by source and destination group"
+                valueFormat={formatBytes}
+                {...flowMapLayout(width)}
+                align="justify"
+                colors={(node) =>
+                  node.id.startsWith('src:') ? '#5ac8fa' : '#0071e3'
+                }
+                nodeOpacity={0.85}
+                nodeHoverOpacity={1}
+                nodeSpacing={20}
+                nodeBorderWidth={0}
+                nodeBorderRadius={4}
+                linkOpacity={0.35}
+                linkHoverOpacity={0.7}
+                linkBlendMode="normal"
+                enableLinkGradient={true}
+                label={(node: Omit<SankeyNodeDatum<FlowNode, FlowLink>, 'color' | 'label'>) =>
+                  node.id.replace(/^(src:|dst:)/, '')
+                }
+                labelPosition="outside"
+                labelPadding={8}
+                labelTextColor={{ from: 'color', modifiers: [['darker', 1]] }}
+                linkTooltip={LinkTooltip}
+                animate={true}
+                motionConfig="gentle"
+              />
+            )}
+          </ResponsiveWrapper>
         ) : (
           <div className="h-full flex items-center justify-center">
             <span className="text-[15px]" style={{ color: 'var(--color-text-tertiary)' }}>
-              {flows.length === 0 ? 'Waiting for flow data…' : 'Not enough data to render diagram'}
+              {flows.length === 0 ? 'Waiting for flow data…' : 'No groups with confirmed traffic to plot.'}
             </span>
           </div>
         )}
@@ -412,7 +429,7 @@ function FlowView() {
                       </div>
                       {flow.srcIps.length > 0 && (
                         <div className="text-[11px] truncate" style={{ color: 'var(--color-text-tertiary)' }}>
-                          {flow.srcIps[0]}{flow.srcIps.length > 1 ? ` +${flow.srcIps.length - 1}` : ''}
+                          {flow.srcIps.length === 1 ? flow.srcIps[0] : `${flow.srcIps.length} sources`}
                         </div>
                       )}
                       <button

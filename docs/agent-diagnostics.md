@@ -22,7 +22,9 @@
 
 在 **DNS → Resolver health → Check health** 手动读取本次被动观测。域名输入框只供原来的 Query 使用。主组、回退组分开显示，策略组和引导组不计入摘要。状态来自内核，客户端时钟只用于解释未知状态下的旧观测。上游返回 NXDOMAIN 也可以说明它正常应答，不能据此保证某个域名能解析。快照不自动刷新。
 
-在 **Flows → AI summary** 选择一组流量。按目标、端口和协议查看活跃数、已关闭数和结束类别分布。精确计数只在本机显示，复制的预览只含累计量级、传输方向和结束类别。关闭 Include closed 时不分析历史结束类别。核对某条连接时，展开 **Diagnose an individual flow**，按完整 ID 选择。组内连接可能使用不同的规则或出口。
+在 **Flows** 查看按目标、端口和协议划分的流量组。流向图最多显示 15 组有流量的记录，每条连线代表整组。看到 **Multiple sources** 时，无法从这份记录判断每个来源各用了多少流量、建立了多少条连接。
+
+展开 **AI summary** 查看活跃数、已关闭数和结束类别分布。精确计数只在本机显示。复制的预览保留累计量级、传输方向、结束类别和多来源提示，不含地址或连接 ID。关闭 Include closed 时不分析历史结束类别。核对某条连接时，展开 **Diagnose an individual flow**，按完整 ID 选择。组内连接可能使用不同的规则或出口。
 
 在 **Overview → TUN AI summary** 读取本次内核报告的就绪状态和路由范围。未提供可用状态时显示未知。内核任务就绪仍需主机侧核对路由和实际流量，复制内容不含设备名和地址。
 
@@ -615,7 +617,16 @@ cargo check --offline --locked --workspace
 - 原先 99 条正常结束、1 条网络变化也会优先提示检查网络。现在仅当一种已知原因覆盖全部已关闭连接时才给出对应的具体检查建议。混合或部分未知时提示按 ID 核实。未识别的类别与未计入的部分合并为未知，缺少整份分布或分布无效时保留可独立核对的活跃数和关闭数。关闭历史范围时隐藏整段历史统计。
 - 在 `clash-dashboard/` 使用 Node 22.23.3 和 pnpm 11.27.0。运行 `node --experimental-strip-types --test tests/flowSummary.test.mjs`，基线 5 项通过，加入回归场景后 7 项中 6 项失败，修复后 7 项通过。运行 `node --experimental-strip-types --test tests/*.test.mjs` 全部 59 项通过。`pnpm run lint` 和 `pnpm run build --outDir "$out/dist"` 通过，构建前用 `mkdir -p ../target && out=$(mktemp -d "$PWD/../target/flow-check.XXXXXX")` 隔离产物。
 - 离线 Chromium 使用模拟控制器与剪贴板。覆盖同目标不同端口、顺序变化、关闭历史、断线重连、复制脱敏和按 ID 打开已过期记录。展开与等待一个推送间隔期间未新增 HTTP 请求或订阅。点击特定 ID 后只读取一次概览与一次相应详情，模拟 404 后显示无可用记录。
-- 未使用真实流量、模型或主机网络，未跑 Rust 回归、跨平台测试或 GitHub CI。下一步核对 [流向图](../clash-dashboard/src/features/flows/flowModel.ts) 的多来源分组。内核只报告来源列表和整组累计量，现有均分方式可能给出小数连接数和缺乏依据的每来源流量。
+- 未使用真实流量、模型或主机网络，未跑 Rust 回归、跨平台测试或 GitHub CI。多来源分组的核对结果见下节。
+
+### Dashboard · 多来源流量按组计量
+
+- L1 基线为干净的 `codex/ai-evolution` 上的 `5171a8e0`，本地 `master` 和 `origin/master` 同为 `91bd4909`。只读参考 clash-rs `624b4265`、meow-rs `058db74f`、ref-mihomo `95492550`。范围为 `useFlows → FlowView → buildSankeyData / summarizeFlow`，沿用原有订阅和单条连接查询，不调整 Controller、Rust feature 或转发路径。
+- 本地 [Acc::apply](../clash-lib/src/app/api/handlers/flows.rs) 只提供去重的来源列表和整组计数。clash-rs 也按组累计，其 Dashboard 按来源数均分的算法会失真。meow-rs 的 `meow-cli/src/connections.rs` 按 ID 读取单条详情。保留本机按 ID 检查的入口，未将组内计数或结束类别分配给某个地址。
+- 两个来源、上传 3 字节、下载 8 字节、3 条连接的样本，原图显示两条各 6 字节、1.5 条连接的连线。[流向图](../clash-dashboard/src/features/flows/flowModel.ts) 现在只画一条 11 字节、3 条连接的线。多来源、单来源和来源未知分开显示。零字节或总量不一致的组留在表中，图中不补造流量。图例只列入图的协议。
+- 在 `clash-dashboard/` 使用 Node 22.23.3、pnpm 11.27.0。原有 59 项通过。先运行 `node --experimental-strip-types --test tests/flowModel.test.mjs`，初次新增的 6 项在旧实现全部失败。修复并补充窄屏测试后，`node --experimental-strip-types --test tests/flowModel.test.mjs tests/flowSummary.test.mjs` 通过 14 项，`node --experimental-strip-types --test tests/*.test.mjs` 通过 66 项。`pnpm run lint`、`mkdir -p ../target && out=$(mktemp -d "$PWD/../target/flow-diagnostics.XXXXXX") && pnpm run build --outDir "$out/dist"` 和 `git diff --check` 通过。
+- 离线 Chromium 回放合成数据，在 320 像素宽度复现固定边距挤占图表、来源和目标左右颠倒。复用 Nivo 的尺寸信息调整边距后，320、390 和 1250 像素宽度均通过。验证同目标不同端口与协议、前 15 组、零流量、脱敏复制、关闭历史、乱序 ID 与详情过期。等候一个推送间隔没有新增订阅或诊断请求，点选 ID 后只读一次概览和一次对应详情。
+- `node --experimental-strip-types --test tests/tunSummary.test.mjs tests/diagnostic-backup.test.mjs tests/diagnostic-attribution.test.mjs` 通过 20 项，已计入 66 项。TUN 就绪无法证明主机已接管流量。备用节点排序只采纳同一目标、同一运行环境和时间窗内的可比记录。后续若要核验系统路由或提供逐来源计数，需另行评估主机权限和内核接口。本轮没有访问真实流量、模型或公网，没有运行 Rust、跨平台或 CI 检查。回退只需撤销本次 Dashboard 提交。
 
 ### v0.33.0 · UDP 会话复用和并发建联
 

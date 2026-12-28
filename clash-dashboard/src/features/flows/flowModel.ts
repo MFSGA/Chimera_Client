@@ -47,6 +47,7 @@ export function protocolColor(protocol: string): string {
 export type FlowNode = DefaultNode;
 
 export interface FlowLink extends DefaultLink {
+  dstPort: number;
   protocol: string;
   uploadTotal: number;
   downloadTotal: number;
@@ -61,79 +62,47 @@ interface SankeyData {
   links: FlowLink[];
 }
 
+export function flowMapLayout(width: number) {
+  // Fixed margins can reverse the left-to-right flow on a phone.
+  const nodeThickness = 14;
+  const minLinkWidth = 48;
+  const available = width - 2 * nodeThickness - minLinkWidth;
+  const side = Math.max(0, Math.min(140, Math.floor(available / 2)));
+  return { nodeThickness, margin: { top: 20, right: side, bottom: 20, left: side } };
+}
+
+export function hasFlowVolume({ uploadTotal, downloadTotal, bytesTotal }: FlowRecord): boolean {
+  return Number.isSafeInteger(uploadTotal) && uploadTotal >= 0
+    && Number.isSafeInteger(downloadTotal) && downloadTotal >= 0
+    && Number.isSafeInteger(bytesTotal) && bytesTotal === uploadTotal + downloadTotal;
+}
+
 export function buildSankeyData(flows: FlowRecord[]): SankeyData {
-  if (flows.length === 0) return { nodes: [], links: [] };
-
-  const top15 = [...flows].sort((a, b) => b.bytesTotal - a.bytesTotal).slice(0, 15);
-
-  const allSrcIps = new Set<string>();
-  top15.forEach(f => f.srcIps.forEach(ip => allSrcIps.add(ip)));
-  const groupSrcs = allSrcIps.size > 5;
-
-  interface LinkAgg {
-    bytes: number;
-    upload: number;
-    download: number;
-    connCount: number;
-    protocol: string;
-    rule: string;
-  }
-
-  const linkAgg = new Map<string, Map<string, LinkAgg>>();
-
-  for (const flow of top15) {
-    const dstId = `dst:${flow.dstHost || `port-${flow.dstPort}`}`;
-    const srcIps = flow.srcIps.length > 0 ? flow.srcIps : ['unknown'];
-    const perIp = 1 / srcIps.length;
-
-    for (const ip of srcIps) {
-      const srcId = groupSrcs ? 'src:Local Network' : `src:${ip}`;
-      if (!linkAgg.has(srcId)) linkAgg.set(srcId, new Map());
-      const dstMap = linkAgg.get(srcId)!;
-      const linkKey = `${dstId}|${flow.protocol.toUpperCase()}|${flow.dstPort}`;
-      const existing = dstMap.get(linkKey);
-      if (existing) {
-        existing.bytes += flow.bytesTotal * perIp;
-        existing.upload += flow.uploadTotal * perIp;
-        existing.download += flow.downloadTotal * perIp;
-        existing.connCount += flow.connCount * perIp;
-      } else {
-        dstMap.set(linkKey, {
-          bytes: flow.bytesTotal * perIp,
-          upload: flow.uploadTotal * perIp,
-          download: flow.downloadTotal * perIp,
-          connCount: flow.connCount * perIp,
-          protocol: flow.protocol,
-          rule: flow.rule,
-        });
-      }
-    }
+  // The controller has already grouped connections by host, port and protocol.
+  // srcIps is a set of observed addresses with no counters for individual IPs.
+  const top = flows.filter(flow => hasFlowVolume(flow) && flow.bytesTotal > 0
+    && Number.isSafeInteger(flow.connCount) && flow.connCount > 0)
+    .sort((a, b) => b.bytesTotal - a.bytesTotal).slice(0, 15);
+  const singleIps = new Set<string>();
+  for (const { srcIps } of top) {
+    if (srcIps.length === 1) singleIps.add(srcIps[0]);
   }
 
   const nodeIds = new Set<string>();
   const links: FlowLink[] = [];
-
-  for (const [srcId, dstMap] of linkAgg) {
-    nodeIds.add(srcId);
-    for (const [linkKey, agg] of dstMap) {
-      const dstId = linkKey.split('|')[0];
-      nodeIds.add(dstId);
-      const color = protocolColor(agg.protocol);
-      links.push({
-        source: srcId,
-        target: dstId,
-        value: Math.max(1, Math.round(agg.bytes)),
-        startColor: color,
-        endColor: color,
-        protocol: agg.protocol,
-        uploadTotal: Math.round(agg.upload),
-        downloadTotal: Math.round(agg.download),
-        connCount: agg.connCount,
-        rule: agg.rule,
-      });
-    }
+  for (const flow of top) {
+    const { srcIps, dstHost, dstPort, protocol, uploadTotal, downloadTotal, connCount, rule } = flow;
+    const source = srcIps.length === 0 ? 'src:Unknown source'
+      : srcIps.length > 1 ? 'src:Multiple sources'
+      : singleIps.size > 5 ? 'src:Single sources' : `src:${srcIps[0]}`;
+    const target = `dst:${dstHost || `port-${dstPort}`}`;
+    nodeIds.add(source);
+    nodeIds.add(target);
+    const color = protocolColor(protocol);
+    links.push({
+      source, target, value: flow.bytesTotal, startColor: color, endColor: color,
+      dstPort, protocol, uploadTotal, downloadTotal, connCount, rule,
+    });
   }
-
-  const nodes: FlowNode[] = Array.from(nodeIds).map(id => ({ id }));
-  return { nodes, links };
+  return { nodes: Array.from(nodeIds, id => ({ id })), links };
 }
