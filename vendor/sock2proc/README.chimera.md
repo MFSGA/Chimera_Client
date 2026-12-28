@@ -18,9 +18,18 @@ Hardening changes:
   validate Netlink frame bounds; safely resolve procfs symlinks using
   `std::fs::read_link` rather than invoking libc on a non-NUL-terminated path.
   Skip racy or unreadable `/proc` entries.
+- Linux UDP: count all matching sockets even for source-only lookups. When
+  the source is non-loopback, require a matching explicit local bind.
+  A wildcard socket still counts toward ambiguity.
 - macOS: convert fallible sysctl calls and invalid PCB/kernel versions to
   normal errors; validate PCB payloads and process paths before indexing;
   preserve zero-success `proc_info` semantics; add malformed-data tests.
+- Windows UDP: match the local endpoint even when the peer is known. IP Helper
+  does not identify UDP peers. Return no process for missing local endpoints,
+  unknown owners or conflicting PIDs across specific and wildcard binds.
+  A wildcard alone is accepted only for loopback sources. Non-loopback traffic
+  requires a matching explicit bind to avoid attributing forwarded clients.
+  PID lookup and path lookup remain separate snapshots, without PID caching.
 - Windows: validate returned IP Helper table sizes and row bounds; read
   potentially unaligned structures with `read_unaligned`; validate returned
   executable image lengths; add malformed-data tests.
