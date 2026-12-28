@@ -7,8 +7,10 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use http::StatusCode;
+use http::{StatusCode, header::CACHE_CONTROL};
+use serde::{Deserialize, Serialize};
 use tracing::instrument;
+use uuid::Uuid;
 
 use crate::{
     app::{
@@ -18,16 +20,24 @@ use crate::{
         },
         outbound::manager::ThreadSafeOutboundManager,
     },
-    proxy::AnyOutboundHandler,
+    proxy::{AnyOutboundHandler, group::smart::SmartDecision},
+    session::{Network, Session, SocksAddr},
 };
 
 #[derive(Clone)]
 struct GroupState {
     outbound_manager: ThreadSafeOutboundManager,
+    instance_id: Uuid,
 }
 
-pub fn routes(outbound_manager: ThreadSafeOutboundManager) -> Router<Arc<AppState>> {
-    let state = GroupState { outbound_manager };
+pub fn routes(
+    outbound_manager: ThreadSafeOutboundManager,
+    instance_id: Uuid,
+) -> Router<Arc<AppState>> {
+    let state = GroupState {
+        outbound_manager,
+        instance_id,
+    };
     Router::new()
         .route("/", get(get_groups))
         .nest(
@@ -35,6 +45,7 @@ pub fn routes(outbound_manager: ThreadSafeOutboundManager) -> Router<Arc<AppStat
             Router::new()
                 .route("/", get(get_group))
                 .route("/delay", get(get_group_delay))
+                .route("/decision", get(get_smart_decision))
                 .route_layer(middleware::from_fn_with_state(
                     state.clone(),
                     find_group_by_name,
@@ -42,6 +53,70 @@ pub fn routes(outbound_manager: ThreadSafeOutboundManager) -> Router<Arc<AppStat
                 .with_state(state.clone()),
         )
         .with_state(state)
+}
+
+// Adapted from clash-rs 624b4265 TargetQuery and get_smart_decision.
+// Without a host, report the generic lane. Never resolve or echo the host.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct TargetQuery {
+    host: Option<String>,
+    port: Option<u16>,
+    network: Option<String>,
+    instance_id: Option<Uuid>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DecisionResponse {
+    schema_version: u8,
+    instance_id: Uuid,
+    #[serde(flatten)]
+    decision: SmartDecision,
+}
+
+async fn get_smart_decision(
+    State(state): State<GroupState>,
+    Extension(proxy): Extension<AnyOutboundHandler>,
+    query: Result<Query<TargetQuery>, axum::extract::rejection::QueryRejection>,
+) -> Result<impl IntoResponse, StatusCode> {
+    let Query(query) = query.map_err(|_| StatusCode::BAD_REQUEST)?;
+    if query.instance_id.is_some_and(|id| id != state.instance_id) {
+        return Err(StatusCode::CONFLICT);
+    }
+    let smart = proxy
+        .try_as_group_handler()
+        .and_then(|g| g.as_smart())
+        .ok_or(StatusCode::BAD_REQUEST)?;
+    let network = match query.network.as_deref() {
+        None | Some("tcp") => Network::Tcp,
+        Some("udp") => Network::Udp,
+        _ => return Err(StatusCode::BAD_REQUEST),
+    };
+    let target = match query.host {
+        None if query.port.is_none() => None,
+        Some(host)
+            if query.port != Some(0)
+                && rustls::pki_types::ServerName::try_from(host.as_str())
+                    .is_ok() =>
+        {
+            Some(Session {
+                network,
+                destination: SocksAddr::try_from((host, query.port.unwrap_or(443)))
+                    .map_err(|_| StatusCode::BAD_REQUEST)?,
+                ..Session::default()
+            })
+        }
+        _ => return Err(StatusCode::BAD_REQUEST),
+    };
+    Ok((
+        [(CACHE_CONTROL, "no-store")],
+        Json(DecisionResponse {
+            schema_version: 1,
+            instance_id: state.instance_id,
+            decision: smart.decision(network, target.as_ref()).await,
+        }),
+    ))
 }
 
 async fn get_groups(State(state): State<GroupState>) -> impl IntoResponse {

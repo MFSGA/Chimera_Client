@@ -89,6 +89,12 @@ pub struct Candidate<'a> {
     pub penalty: u32,
 }
 
+impl Candidate<'_> {
+    pub(super) fn score(&self) -> (u32, Duration) {
+        (self.penalty, self.adjusted_delay.unwrap_or(Duration::MAX))
+    }
+}
+
 /// Choose an eligible candidate in provider order, returning its index.
 ///
 /// Only alive candidates are eligible. Prefer a lower recent failure penalty, then
@@ -105,18 +111,11 @@ pub fn choose(
     previous_name: Option<&str>,
     tolerance: Duration,
 ) -> Option<usize> {
-    let score = |candidate: &Candidate<'_>| {
-        (
-            candidate.penalty,
-            candidate.adjusted_delay.unwrap_or(Duration::MAX),
-        )
-    };
-
     let (best_index, best) = candidates
         .iter()
         .enumerate()
         .filter(|(_, candidate)| candidate.alive)
-        .min_by_key(|(_, candidate)| score(candidate))?;
+        .min_by_key(|(_, candidate)| candidate.score())?;
 
     if let Some(previous_name) = previous_name
         && let Some((index, previous)) =

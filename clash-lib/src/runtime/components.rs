@@ -341,7 +341,7 @@ impl RuntimeComponents {
             self.dns_enabled,
             self.ipv6_allowed,
         )
-        .with_probe_policy(self.probe_policy);
+        .with_probe_policy(self.probe_policy.clone());
         // A replacement controller can accept requests before the previous
         // data plane stops. Bind it only to the runner it will serve.
         #[cfg(feature = "tun")]
@@ -459,7 +459,7 @@ impl RuntimeComponents {
                     .await,
             ),
             dns_listen: self.dns_listen.clone(),
-            probe_policy: self.probe_policy,
+            probe_policy: self.probe_policy.clone(),
             dns_enabled: self.dns_enabled,
             ipv6_allowed: self.ipv6_allowed,
             #[cfg(feature = "tun")]

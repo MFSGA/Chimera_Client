@@ -1,9 +1,12 @@
 //! Smart combines active probes with bounded, per-transport dial feedback.
 //! No per-site keys, persistent profiles or additional probes.
+mod decision;
 pub(crate) mod learning;
 mod penalty;
 pub mod policy;
 mod stats;
+
+pub(crate) use decision::SmartDecision;
 
 use std::{collections::HashSet, io, sync::Arc, time::Duration};
 
@@ -604,6 +607,18 @@ mod tests {
         let snapshot = serde_json::to_value(smart.as_map().await).unwrap();
         assert_eq!(snapshot["all"], serde_json::json!(["a", "b"]));
         assert_eq!(snapshot["now"], "a");
+        let tcp = serde_json::to_value(
+            smart.decision(crate::session::Network::Tcp, None).await,
+        )
+        .unwrap();
+        assert_eq!(tcp["selected"], "a");
+        assert_eq!(tcp["reason"], "lowest_score");
+        let udp = serde_json::to_value(
+            smart.decision(crate::session::Network::Udp, None).await,
+        )
+        .unwrap();
+        assert!(udp["selected"].is_null());
+        assert_eq!(udp["reason"], "no_udp_candidate");
         assert!(!smart.support_udp().await);
         assert!(matches!(
             smart.support_connector().await,
@@ -620,6 +635,63 @@ mod tests {
         assert_eq!(chosen.name(), "a");
         assert_eq!(smart.tcp.selected_name.lock().await.as_deref(), Some("a"));
         assert_eq!(members.read().await.touches.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn decision_tracks_actual_tolerance_and_short_lived_dial_failures() {
+        use crate::session::Network;
+        let manager = ProxyManager::new(Arc::new(NoopResolver), None);
+        let members = provider(&["a", "b"]);
+        let smart = super::Handler::new(
+            super::HandlerOptions::default(),
+            20,
+            vec![members.clone()],
+            manager.clone(),
+        );
+        let sess = Session::default();
+        let mut feedback = super::learning::Feedback::default();
+        assert_eq!(
+            smart
+                .capture(&sess, &mut feedback, None)
+                .await
+                .unwrap()
+                .name(),
+            "a"
+        );
+        manager
+            .report_delay("a", true, Some(Duration::from_millis(60)))
+            .await;
+        manager
+            .report_delay("b", true, Some(Duration::from_millis(50)))
+            .await;
+        let preview = async || {
+            serde_json::to_value(smart.decision(Network::Tcp, None).await).unwrap()
+        };
+        let kept = preview().await;
+        assert_eq!(kept["reason"], "tolerance");
+        assert_eq!(kept["selected"], "a");
+        assert_eq!(kept["candidates"][1]["reason"], "within_tolerance");
+        for _ in 0..2 {
+            feedback
+                .clone()
+                .failure(&io::ErrorKind::ConnectionRefused.into());
+        }
+        let changed = preview().await;
+        assert_eq!(changed["selected"], "b");
+        assert_eq!(changed["previous"], "a");
+        let a = &changed["candidates"][1];
+        assert_eq!(a["reason"], "higher_penalty");
+        assert_eq!(a["recent"]["failures"], 2);
+        assert_eq!(a["recent"]["penaltyRemainingMs"], 30000);
+        assert_eq!(changed, preview().await);
+        assert_eq!(smart.get_active_proxy().await.unwrap().name(), "b");
+        assert_eq!(members.read().await.touches.load(Ordering::Relaxed), 1);
+        tokio::time::advance(Duration::from_secs(30)).await;
+        assert_eq!(preview().await["selected"], "a");
+        manager.report_alive("a", false).await;
+        manager.report_alive("b", false).await;
+        assert_eq!(preview().await["reason"], "no_healthy_candidate");
+        assert!(preview().await["selected"].is_null());
     }
 
     #[tokio::test]

@@ -269,6 +269,7 @@ pub(super) async fn create_components_with_cache_store(
         &config.dns,
         config.general.routing_mask,
         proxy_resolve_local,
+        config.diagnostic_targets.clone(),
     );
     // Apply the same privacy contract to new nodes from proxy providers.
     let protect_provider_dns = config.tun.enable

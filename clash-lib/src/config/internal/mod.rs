@@ -1,5 +1,6 @@
 pub mod config;
 pub mod convert;
+pub mod diagnostics;
 /// 5
 pub mod listener;
 /// 3

@@ -118,6 +118,18 @@ impl From<String> for DnsPolicyUpstreams {
     }
 }
 
+/// Operator-approved, read-only HTTPS service check. No credentials or query.
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct DiagnosticTarget {
+    pub id: String,
+    pub host: String,
+    pub path: String,
+    pub expected_status: Option<String>,
+    #[serde(default)]
+    pub allow_direct: bool,
+}
+
 #[derive(Deserialize, Educe)]
 #[serde(rename_all = "kebab-case", default)]
 #[educe(Default)]
@@ -153,6 +165,8 @@ pub struct Config {
     pub log_level: LogLevel,
     /// external controller address
     pub external_controller: Option<String>,
+    /// Replaces the built-in HTTPS checks. An empty list disables this mode.
+    pub diagnostic_targets: Option<Vec<DiagnosticTarget>>,
     /// dashboard folder path relative to the $CWD
     pub external_ui: Option<String>,
     /// dashboard download URL for bootstrapping external UI assets

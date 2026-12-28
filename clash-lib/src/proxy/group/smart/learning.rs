@@ -15,6 +15,17 @@ const CAPACITY: usize = 32;
 const FRESH_FOR: Duration = Duration::from_secs(300);
 const FAILURE_WINDOW: Duration = Duration::from_secs(30);
 
+/// A read-only view of the bounded outcome window, never a lifetime total.
+#[derive(Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Recent {
+    outcomes: usize,
+    failures: usize,
+    delay_samples: usize,
+    adjusted_dial_ms: Option<u64>,
+    penalty_remaining_ms: Option<u64>,
+}
+
 #[derive(Default)]
 struct Quality {
     updated: Option<Instant>,
@@ -27,6 +38,39 @@ struct Quality {
 }
 
 impl Quality {
+    fn recent(&self, now: Instant) -> Option<Recent> {
+        if now.saturating_duration_since(self.updated?) >= FRESH_FOR {
+            return None;
+        }
+        let has_latency = self
+            .last_success
+            .is_some_and(|last| now.saturating_duration_since(last) < FRESH_FOR);
+        let remaining = self.last_failure.map(|last| {
+            FAILURE_WINDOW.saturating_sub(now.saturating_duration_since(last))
+        });
+        let outcomes = if remaining == Some(Duration::ZERO) {
+            &[][..]
+        } else {
+            self.stats.success_history.as_slice()
+        };
+        Some(Recent {
+            outcomes: outcomes.len(),
+            failures: outcomes.iter().filter(|&&success| !success).count(),
+            delay_samples: if has_latency {
+                self.stats.delay_history.len()
+            } else {
+                0
+            },
+            adjusted_dial_ms: self
+                .delay
+                .filter(|_| has_latency)
+                .map(|d| d.as_millis() as u64),
+            penalty_remaining_ms: remaining
+                .filter(|d| self.penalized && !d.is_zero())
+                .map(|duration| duration.as_millis() as u64),
+        })
+    }
+
     fn forgive(&mut self) {
         self.last_failure = None;
         self.penalty = ProxyPenalty::default();
@@ -142,6 +186,16 @@ impl History {
         candidates: &mut [Candidate<'_>],
         tolerance: Duration,
     ) {
+        self.adjust_and_inspect(proxies, candidates, tolerance, None);
+    }
+
+    pub(super) fn adjust_and_inspect(
+        &self,
+        proxies: &[AnyOutboundHandler],
+        candidates: &mut [Candidate<'_>],
+        tolerance: Duration,
+        mut report: Option<&mut [Option<Recent>]>,
+    ) {
         let entries = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if entries.is_empty() {
             return;
@@ -154,6 +208,9 @@ impl History {
                 entry
                     .quality
                     .apply(&mut candidates[entry.index], now, tolerance);
+                if let Some(report) = report.as_deref_mut() {
+                    report[entry.index] = entry.quality.recent(now);
+                }
             }
         }
     }

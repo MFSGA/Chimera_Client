@@ -2,7 +2,7 @@ use std::{
     io,
     sync::{
         Arc,
-        atomic::{AtomicU16, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
 };
 
@@ -28,8 +28,21 @@ use crate::{
 #[async_trait]
 pub trait SelectorControl {
     async fn select(&self, name: &str) -> Result<(), Error>;
+    /// Read without touching a provider or changing the current selection.
+    /// A controller without atomic provider snapshots cannot offer this view.
+    async fn inspect(&self, _max_providers: usize) -> Option<SelectorSnapshot> {
+        None
+    }
     #[cfg(test)]
     async fn current(&self) -> String;
+}
+
+/// Ordered members and their revisions, for short-lived diagnostic comparisons.
+pub struct SelectorSnapshot {
+    pub(crate) revision: u64,
+    pub(crate) provider_revisions: Vec<u64>,
+    pub(crate) current: usize,
+    pub(crate) members: Vec<AnyOutboundHandler>,
 }
 
 pub type ThreadSafeSelectorControl = Arc<dyn SelectorControl + Send + Sync>;
@@ -45,7 +58,9 @@ pub struct HandlerOptions {
 pub struct Handler {
     opts: HandlerOptions,
     providers: Vec<ThreadSafeProxyProvider>,
-    current_selected_index: Arc<AtomicU16>,
+    // The fast path still reads one atomic. Publish the selection revision
+    // and index together so a change away and back invalidates diagnostics.
+    selection: Arc<AtomicU64>,
 }
 
 impl std::fmt::Debug for Handler {
@@ -254,22 +269,21 @@ impl Handler {
 
         let selected_index = selected
             .and_then(|s| proxies.iter().position(|p| p.name() == s))
-            .unwrap_or(0) as u16;
+            .unwrap_or(0) as u32;
 
         proxies.clear();
 
         Self {
             opts,
             providers,
-            current_selected_index: Arc::new(AtomicU16::new(selected_index)),
+            selection: Arc::new(AtomicU64::new(u64::from(selected_index))),
         }
     }
 
     async fn selected_proxy(&self, touch: bool) -> io::Result<AnyOutboundHandler> {
         // GLOBAL may include every subscription. Resolve the flat selection
         // index without waking unrelated providers or cloning later lists.
-        let current_index =
-            self.current_selected_index.load(Ordering::Relaxed) as usize;
+        let current_index = self.selection.load(Ordering::Relaxed) as u32 as usize;
         let mut offset = current_index;
         let mut fallback = None;
         for source in &self.providers {
@@ -324,19 +338,51 @@ impl SelectorControl for Handler {
     async fn select(&self, name: &str) -> Result<(), Error> {
         let proxies = get_proxies_from_providers(&self.providers).await;
         if let Some(index) = proxies.iter().position(|p| p.name() == name) {
-            self.current_selected_index
-                .store(index as u16, Ordering::Relaxed);
+            let index = u32::try_from(index)
+                .map_err(|_| Error::Operation("selector index too large".into()))?;
+            self.selection
+                .update(Ordering::Relaxed, Ordering::Relaxed, |old| {
+                    let revision = ((old >> 32) as u32).saturating_add(1);
+                    (u64::from(revision) << 32) | u64::from(index)
+                });
             Ok(())
         } else {
             Err(Error::Operation(format!("proxy {name} not found")))
         }
     }
 
+    async fn inspect(&self, max_providers: usize) -> Option<SelectorSnapshot> {
+        if self.providers.len() > max_providers {
+            return None;
+        }
+        let before = self.selection.load(Ordering::Relaxed);
+        if before >> 32 == u64::from(u32::MAX) {
+            return None;
+        }
+        let mut members = Vec::new();
+        let mut provider_revisions = Vec::with_capacity(self.providers.len());
+        for provider in &self.providers {
+            let snapshot = provider.read().await.strict_content_snapshot().await?;
+            provider_revisions.push(snapshot.revision);
+            members.extend(snapshot.proxies);
+        }
+        if before != self.selection.load(Ordering::Relaxed) || members.is_empty() {
+            return None;
+        }
+        let index = before as u32 as usize;
+        Some(SelectorSnapshot {
+            revision: before >> 32,
+            provider_revisions,
+            current: if index < members.len() { index } else { 0 },
+            members,
+        })
+    }
+
     #[cfg(test)]
     async fn current(&self) -> String {
         let proxies = get_proxies_from_providers(&self.providers).await;
         proxies
-            .get(self.current_selected_index.load(Ordering::Relaxed) as usize)
+            .get(self.selection.load(Ordering::Relaxed) as u32 as usize)
             .map(|p| p.name().to_owned())
             .unwrap_or_default()
     }

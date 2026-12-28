@@ -5,17 +5,21 @@ use std::{io, net::IpAddr, sync::Arc};
 use http::StatusCode;
 use rustls::{ClientConfig, crypto::CryptoProvider, pki_types::ServerName};
 use serde::Serialize;
-use tokio::sync::RwLock;
+use tokio::{sync::RwLock, time::Instant};
 use tokio_rustls::TlsConnector;
 
-use super::{NetworkStatus, Probes, ThreadSafeDNSResolver, Versions, budget};
+use super::{
+    NetworkStatus, Probes, Selection, Service, ThreadSafeDNSResolver, Versions,
+    budget, chain, http_check,
+};
 #[cfg(feature = "tun")]
 use crate::app::net::{self, OutboundInterface};
 use crate::{
     common::tls::GLOBAL_ROOT_STORE,
     proxy::{
         AnyOutboundHandler,
-        utils::{DirectConnector, NetworkPathSource},
+        group::relay,
+        utils::{DirectConnector, NetworkPathSource, RemoteConnector},
     },
     session::{Network, Session, SocksAddr, Type},
 };
@@ -41,6 +45,53 @@ enum Outcome {
 pub(super) struct Step {
     status: Outcome,
     elapsed_ms: u64,
+    phase: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dial_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tls_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    http: Option<http_check::Response>,
+}
+
+impl Step {
+    pub(super) fn verified(&self) -> bool {
+        self.status == Outcome::Verified
+    }
+    pub(super) fn was_skipped(&self) -> bool {
+        self.status == Outcome::Skipped
+    }
+
+    fn new(status: Outcome, phase: &'static str) -> Self {
+        Self {
+            status,
+            elapsed_ms: 0,
+            phase,
+            reason: None,
+            dial_ms: None,
+            tls_ms: None,
+            http: None,
+        }
+    }
+
+    fn skipped(reason: &'static str) -> Self {
+        Self {
+            reason: Some(reason),
+            ..Self::new(Outcome::Skipped, "policy")
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Measurements {
+    dns: Step,
+    direct: Step,
+    proxies: Vec<Step>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    chain_results: Option<Vec<chain::Comparison>>,
 }
 
 pub(super) struct Round<'a> {
@@ -48,7 +99,8 @@ pub(super) struct Round<'a> {
     status: Arc<RwLock<NetworkStatus>>,
     versions: Versions,
     resolver: ThreadSafeDNSResolver,
-    target: &'static str,
+    target: &'a str,
+    service: Option<&'a Service>,
     session: Session,
     local_destination: bool,
     connector: DirectConnector,
@@ -76,9 +128,13 @@ impl<'a> Round<'a> {
         state: &'a Probes,
         status: Arc<RwLock<NetworkStatus>>,
         versions: Versions,
-        target: &'static str,
+        target: &'a str,
+        service: Option<&'a Service>,
     ) -> Result<Self, StatusCode> {
-        let policy = state.policy.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        let policy = state
+            .policy
+            .as_ref()
+            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
         let provider =
             CryptoProvider::get_default().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
         let mut config = ClientConfig::builder_with_provider(provider.clone())
@@ -115,6 +171,7 @@ impl<'a> Round<'a> {
             versions,
             resolver,
             target,
+            service,
             session,
             local_destination: policy.local_destination,
             connector: DirectConnector::with_path_source(source),
@@ -140,32 +197,81 @@ impl<'a> Round<'a> {
     pub(super) async fn measure(
         &self,
         nodes: Vec<AnyOutboundHandler>,
-    ) -> Result<(Step, Step, Vec<Step>), StatusCode> {
+        tail: &[AnyOutboundHandler],
+        request: &Selection,
+    ) -> Result<Measurements, StatusCode> {
         self.check().await?;
         let (dns, ip) = resolve(&self.resolver, &self.state.dns, self.target).await;
+        request.recheck(self.state).await?;
         // Match proxy-resolve-local when a safe answer exists. As in the
         // dispatcher, a failed lookup leaves the original domain for proxies.
-        let mut jobs = Vec::with_capacity(nodes.len() + 1);
-        jobs.push(self.path(None, ip));
-        for node in nodes {
-            jobs.push(self.path(Some(node), ip));
+        let mut jobs = Vec::with_capacity(4);
+        if tail.is_empty() {
+            jobs.push(self.path(None, ip, &self.connector));
+            for node in nodes {
+                jobs.push(self.path(Some(node), ip, &self.connector));
+            }
+            let mut proxies = budget::paths(jobs).await?;
+            request.recheck(self.state).await?;
+            self.check().await?;
+            let direct = proxies.remove(0);
+            return Ok(Measurements {
+                dns,
+                direct,
+                proxies,
+                chain_results: None,
+            });
         }
-        let mut paths = budget::paths(jobs).await?;
+
+        // One front alone and the configured chain per pair. Never use a
+        // direct shortcut to the target or the exit as a control.
+        let (last, middle) = tail.split_last().ok_or(StatusCode::CONFLICT)?;
+        let mut proxies = Vec::with_capacity(nodes.len());
+        let mut chains = Vec::with_capacity(nodes.len());
+        for node in nodes {
+            request.recheck(self.state).await?;
+            let mut prefix = vec![node.clone()];
+            prefix.extend_from_slice(middle);
+            let connector = relay::tcp_connector(self.connector.clone(), &prefix);
+            let (member, full) = tokio::try_join!(
+                self.path(Some(node), ip, &self.connector),
+                self.path(Some(last.clone()), ip, connector.as_ref())
+            )?;
+            proxies.push(member);
+            chains.push(full);
+        }
+        request.recheck(self.state).await?;
         self.check().await?;
-        let direct = paths.remove(0);
-        Ok((dns, direct, paths))
+        let chain_results = Some(chain::compare(&proxies, chains));
+        Ok(Measurements {
+            dns,
+            direct: Step::skipped("chainOnly"),
+            proxies,
+            chain_results,
+        })
     }
 
     async fn path(
         &self,
         proxy: Option<AnyOutboundHandler>,
         ip: Option<IpAddr>,
+        connector: &dyn RemoteConnector,
     ) -> Result<Step, StatusCode> {
         self.check().await?;
         let mut sess = self.session.clone();
+        if let Some(service) = self.service {
+            if proxy.is_none() && !service.allow_direct {
+                return Ok(Step::skipped("directDisabled"));
+            }
+            // A configured HTTP target must never be resolved a second time by
+            // the proxy. Pin the vetted address, keeping host for SNI and HEAD.
+            if ip.is_none() {
+                return Ok(Step::skipped("noPublicAddress"));
+            }
+        }
         let (handler, resolver) = match (proxy, ip) {
             (Some(node), _) => {
-                if self.local_destination
+                if (self.local_destination || self.service.is_some())
                     && let Some(addr) = ip
                 {
                     sess.destination = SocksAddr::Ip((addr, 443).into());
@@ -181,31 +287,53 @@ impl<'a> Round<'a> {
                 )
             }
             (None, None) => {
-                return Ok(Step {
-                    status: Outcome::Skipped,
-                    elapsed_ms: 0,
-                });
+                return Ok(Step::skipped("noPublicAddress"));
             }
         };
+        let mut step = Step::new(Outcome::TimedOut, "dial");
         let (outcome, elapsed_ms) = budget::step(async {
             // Only pool-free handlers are eligible. Do not enter the
             // manager's global pool retirement gate for diagnostic traffic.
             self.check().await?;
-            let stream = match handler
-                .connect_stream_with_connector(&sess, resolver, &self.connector)
-                .await
-            {
+            let start = Instant::now();
+            let stream = handler
+                .connect_stream_with_connector(&sess, resolver, connector)
+                .await;
+            step.dial_ms = Some(start.elapsed().as_millis() as u64);
+            let stream = match stream {
                 Ok(stream) => stream,
-                Err(error) => return Ok::<_, StatusCode>(dial_error(&error)),
+                Err(error) => {
+                    step.status = dial_error(&error);
+                    return Ok::<_, StatusCode>(());
+                }
             };
+            step.phase = "tls";
             self.check().await?;
-            Ok(verify(&self.tls, self.target, stream).await)
+            let start = Instant::now();
+            let tls = verify(&self.tls, self.target, stream).await;
+            step.tls_ms = Some(start.elapsed().as_millis() as u64);
+            let Some(tls) = tls else {
+                step.status = Outcome::TlsFailed;
+                return Ok(());
+            };
+            step.status = Outcome::Verified;
+            if let Some(service) = self.service {
+                step.phase = "http";
+                self.check().await?;
+                step.http = Some(http_check::Response::check(tls, service).await);
+            }
+            Ok(())
         })
         .await;
-        Ok(Step {
-            status: outcome.transpose()?.unwrap_or(Outcome::TimedOut),
-            elapsed_ms,
-        })
+        step.elapsed_ms = elapsed_ms;
+        if outcome.transpose()?.is_none() && step.phase == "http" {
+            let used =
+                step.dial_ms.unwrap_or_default() + step.tls_ms.unwrap_or_default();
+            step.http = Some(http_check::Response::timeout(
+                elapsed_ms.saturating_sub(used),
+            ));
+        }
+        Ok(step)
     }
 }
 
@@ -236,7 +364,13 @@ async fn resolve(
     })
     .await;
     let (status, ip) = value.unwrap_or((Outcome::TimedOut, None));
-    (Step { status, elapsed_ms }, ip)
+    (
+        Step {
+            elapsed_ms,
+            ..Step::new(status, "dns")
+        },
+        ip,
+    )
 }
 
 fn dial_error(err: &io::Error) -> Outcome {
@@ -252,23 +386,41 @@ fn dial_error(err: &io::Error) -> Outcome {
 
 // The TLS ClientHello also drives transports with deferred handshakes. A
 // successful connect_stream alone cannot establish target reachability.
-async fn verify(
+async fn verify<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     tls: &TlsConnector,
-    target: &'static str,
-    stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-) -> Outcome {
-    let Ok(name) = ServerName::try_from(target) else {
-        return Outcome::TlsFailed;
-    };
-    match tls.connect(name, stream).await {
-        Ok(_) => Outcome::Verified,
-        Err(_) => Outcome::TlsFailed,
-    }
+    target: &str,
+    stream: S,
+) -> Option<tokio_rustls::client::TlsStream<S>> {
+    let name = ServerName::try_from(target).ok()?.to_owned();
+    tls.connect(name, stream).await.ok()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn single_chain_failure_is_inconclusive_until_a_control_chain_passes() {
+        let verify = || Step::new(Outcome::Verified, "tls");
+        let fail = || Step::new(Outcome::Refused, "dial");
+        let inspect = |members: &[Step], chains: Vec<Step>| {
+            serde_json::to_value(chain::compare(members, chains)).unwrap()
+        };
+        let single = inspect(&[verify()], vec![fail()]);
+        assert_eq!(single[0]["diagnosis"], "inconclusive");
+        let both = inspect(&[verify(), fail()], vec![fail(), fail()]);
+        assert_eq!(both[0]["diagnosis"], "inconclusive");
+        assert_eq!(both[1]["diagnosis"], "down");
+        let differential = inspect(&[verify(), fail()], vec![fail(), verify()]);
+        assert_eq!(differential[0]["diagnosis"], "failed");
+        assert_eq!(differential[0]["path"]["phase"], "dial");
+        assert_eq!(differential[1]["diagnosis"], "reached");
+        let skipped = inspect(
+            &[Step::skipped("noPublicAddress")],
+            vec![Step::skipped("noPublicAddress")],
+        );
+        assert_eq!(skipped[0]["diagnosis"], "skipped");
+    }
 
     #[cfg(feature = "tun")]
     #[test]
@@ -383,8 +535,10 @@ mod tests {
                     assert!(payload.is_empty());
                 }
             };
-            let (_, result) = tokio::join!(server, verify(&tls, host, b));
-            assert_eq!(result, expected);
+            let (_, result) = tokio::join!(server, async {
+                verify(&tls, host, b).await.is_some()
+            });
+            assert_eq!(result, expected == Outcome::Verified);
         }
     }
 }

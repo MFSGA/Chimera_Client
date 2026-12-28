@@ -1,6 +1,9 @@
 //! Explicit, bounded comparisons. No worker, target URL, user traffic replay,
 //! selector change, or delay-history write is required by these routes.
 mod budget;
+mod chain;
+mod http_check;
+mod selector;
 mod transport;
 
 use std::sync::Arc;
@@ -28,6 +31,7 @@ use crate::{
         network::NetworkStatus,
         outbound::manager::ThreadSafeOutboundManager,
     },
+    config::internal::diagnostics::{DiagnosticTargets, Service},
     proxy::AnyOutboundHandler,
 };
 
@@ -35,10 +39,11 @@ const TARGETS: [&str; 2] = ["www.gstatic.com", "www.cloudflare.com"];
 const MAX_PROXIES: usize = 3;
 const MAX_CHOICES: usize = 128;
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct ProbePolicy {
     mark: Option<u32>,
     local_destination: bool,
+    services: DiagnosticTargets,
 }
 
 impl ProbePolicy {
@@ -48,6 +53,7 @@ impl ProbePolicy {
         cfg: &dns::Config,
         mark: Option<u32>,
         local_destination: bool,
+        services: DiagnosticTargets,
     ) -> Option<Self> {
         if cfg.enable
             && (cfg.respect_rules
@@ -71,6 +77,7 @@ impl ProbePolicy {
         Some(Self {
             mark,
             local_destination,
+            services,
         })
     }
 }
@@ -196,36 +203,96 @@ impl Probes {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct Options {
     #[serde(flatten)]
     context: Context,
     targets: [&'static str; 2],
+    services: DiagnosticTargets,
     proxies: Vec<String>,
     truncated: bool,
+    groups: Vec<String>,
+    groups_truncated: bool,
+    chains: Vec<String>,
+    chains_truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    chain: Option<chain::Chain>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    selector: Option<selector::Selector>,
 }
 
-fn eligible(name: &str, proxy: &AnyOutboundHandler) -> bool {
+fn valid_name(name: &str) -> bool {
     name.len() <= 256
         && !name.trim().is_empty()
         && !name.chars().any(char::is_control)
+}
+
+fn eligible(name: &str, proxy: &AnyOutboundHandler) -> bool {
+    valid_name(name)
         && name == proxy.name()
         && proxy.support_dialer().is_none()
         && proxy.try_as_group_handler().is_none()
         && proxy.supports_isolated_probe()
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Choices {
+    instance_id: Uuid,
+    group: Option<String>,
+    chain: Option<String>,
+}
+
 async fn options(
     State(state): State<Arc<Probes>>,
-    Query(instance): Query<Instance>,
+    Query(instance): Query<Choices>,
 ) -> Result<Json<Options>, StatusCode> {
-    let (_, versions) = state.snapshot(instance.instance_id).await?;
-    let (proxies, truncated) =
-        state.manager.probe_names(MAX_CHOICES, eligible).await;
+    let (status, versions) = state.snapshot(instance.instance_id).await?;
+    let (groups, groups_truncated) = state
+        .manager
+        .probe_names(MAX_CHOICES, selector::manual)
+        .await;
+    let (chains, chains_truncated) = state
+        .manager
+        .probe_names(MAX_CHOICES, chain::configured)
+        .await;
+    let (proxies, truncated, selector, chain) = if let Some(name) = instance.chain {
+        if instance.group.is_some() {
+            return Err(StatusCode::UNPROCESSABLE_ENTITY);
+        }
+        let (plan, _) = budget::step(chain::Plan::read(&state, &name)).await;
+        let plan = plan.ok_or(StatusCode::GATEWAY_TIMEOUT)??;
+        (plan.names(), plan.truncated, None, Some(plan.chain))
+    } else if let Some(group) = instance.group {
+        let (scope, _) = budget::step(selector::Scope::read(&state, &group)).await;
+        let scope = scope.ok_or(StatusCode::GATEWAY_TIMEOUT)??;
+        (scope.names(), scope.truncated, Some(scope.selector), None)
+    } else {
+        let (proxies, truncated) =
+            state.manager.probe_names(MAX_CHOICES, eligible).await;
+        (proxies, truncated, None, None)
+    };
+    state.check_instance(instance.instance_id)?;
+    if status.read().await.decision_versions() != versions {
+        return Err(StatusCode::CONFLICT);
+    }
     Ok(Json(Options {
         context: state.context(versions),
         targets: TARGETS,
+        services: state
+            .policy
+            .as_ref()
+            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?
+            .services
+            .clone(),
         proxies,
         truncated,
+        groups,
+        groups_truncated,
+        selector,
+        chains,
+        chains_truncated,
+        chain,
     }))
 }
 
@@ -248,12 +315,19 @@ struct Selection {
     policy_version: u64,
     network_version: u64,
     target: String,
+    service_id: Option<String>,
     proxies: Vec<String>,
+    selector: Option<selector::Selector>,
+    chain: Option<chain::Chain>,
 }
 
 impl Selection {
-    fn target(&self) -> Result<&'static str, StatusCode> {
+    fn target<'a>(
+        &self,
+        policy: Option<&'a ProbePolicy>,
+    ) -> Result<(&'a str, Option<&'a Service>), StatusCode> {
         if self.request_id.is_nil()
+            || (self.selector.is_some() && self.chain.is_some())
             || self.proxies.len() > MAX_PROXIES
             || self
                 .proxies
@@ -263,10 +337,40 @@ impl Selection {
         {
             return Err(StatusCode::UNPROCESSABLE_ENTITY);
         }
+        if let Some(id) = &self.service_id {
+            let service = policy
+                .ok_or(StatusCode::SERVICE_UNAVAILABLE)?
+                .services
+                .0
+                .iter()
+                .find(|service| &service.id == id && service.host == self.target)
+                .ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
+            if !service.allow_direct
+                && (self.proxies.is_empty()
+                    || self
+                        .selector
+                        .as_ref()
+                        .is_some_and(selector::Selector::uses_direct))
+            {
+                return Err(StatusCode::UNPROCESSABLE_ENTITY);
+            }
+            return Ok((&service.host, Some(service)));
+        }
         TARGETS
             .into_iter()
             .find(|&host| host == self.target)
+            .map(|host| (host, None))
             .ok_or(StatusCode::UNPROCESSABLE_ENTITY)
+    }
+
+    async fn recheck(&self, state: &Probes) -> Result<(), StatusCode> {
+        if let Some(selector) = &self.selector {
+            selector.validate(state).await?;
+        }
+        if let Some(chain) = &self.chain {
+            chain.validate(state).await?;
+        }
+        Ok(())
     }
 }
 
@@ -276,12 +380,17 @@ struct Report {
     #[serde(flatten)]
     context: Context,
     request_id: Uuid,
-    target: &'static str,
+    target: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    service_id: Option<String>,
     started_at_ms: i64,
     elapsed_ms: u64,
-    dns: transport::Step,
-    direct: transport::Step,
-    proxies: Vec<transport::Step>,
+    #[serde(flatten)]
+    measurements: transport::Measurements,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    selector: Option<selector::Selector>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    chain: Option<chain::Chain>,
 }
 
 async fn compare(
@@ -291,7 +400,7 @@ async fn compare(
     // Never reflect untrusted target strings, credentials or rejection details.
     let Json(request) = body.map_err(|err| err.status())?;
     state.check_instance(request.instance_id)?;
-    let target = request.target()?;
+    let (target, service) = request.target(state.policy.as_ref())?;
     let lease = state.gate.enter(request.request_id)?;
     lease
         .run(&state.shutdown, async {
@@ -305,31 +414,44 @@ async fn compare(
             {
                 return Err(StatusCode::CONFLICT);
             }
-            let mut nodes = Vec::with_capacity(request.proxies.len());
-            for name in &request.proxies {
-                let proxy = state
-                    .manager
-                    .get_outbound(name)
-                    .await
-                    .filter(|h| eligible(name, h))
-                    .ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
-                nodes.push(proxy);
-            }
+            let mut tail = Vec::new();
+            let nodes = if let Some(chain) = &request.chain {
+                let plan = chain.validate(&state).await?;
+                let nodes = plan.resolve(&request.proxies, target)?;
+                tail = plan.tail;
+                nodes
+            } else if let Some(selector) = &request.selector {
+                selector.validate(&state).await?.resolve(&request.proxies)?
+            } else {
+                let mut nodes = Vec::with_capacity(request.proxies.len());
+                for name in &request.proxies {
+                    let proxy = state
+                        .manager
+                        .get_outbound(name)
+                        .await
+                        .filter(|h| eligible(name, h))
+                        .ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
+                    nodes.push(proxy);
+                }
+                nodes
+            };
             let round =
-                transport::Round::new(&state, status, versions, target).await?;
+                transport::Round::new(&state, status, versions, target, service)
+                    .await?;
             let start = Instant::now();
             let started_at_ms = chrono::Utc::now().timestamp_millis();
             lease.started();
-            let (dns, direct, proxies) = round.measure(nodes).await?;
+            let measurements = round.measure(nodes, &tail, &request).await?;
             Ok(Json(Report {
                 context: state.context(versions),
                 request_id: request.request_id,
-                target,
+                target: target.to_owned(),
+                service_id: request.service_id,
                 started_at_ms,
                 elapsed_ms: start.elapsed().as_millis() as u64,
-                dns,
-                direct,
-                proxies,
+                measurements,
+                selector: request.selector,
+                chain: request.chain,
             }))
         })
         .await

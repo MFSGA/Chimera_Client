@@ -48,6 +48,19 @@ pub struct Handler {
     network_path_source: NetworkPathSource,
 }
 
+/// Build the same first-to-last TCP connector for normal relays and for
+/// an isolated diagnostic round using its own path source.
+pub(crate) fn tcp_connector(
+    base: DirectConnector,
+    prefix: &[AnyOutboundHandler],
+) -> Box<dyn RemoteConnector> {
+    let mut connector: Box<dyn RemoteConnector> = Box::new(base);
+    for proxy in prefix {
+        connector = Box::new(ProxyConnector::new(proxy.clone(), connector));
+    }
+    connector
+}
+
 impl std::fmt::Debug for Handler {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Relay")
@@ -77,6 +90,33 @@ impl Handler {
             }
             Members::Pinned { hops, .. } => hops.clone(),
         }
+    }
+
+    /// A diagnostic must be able to identify all hops again after dialing.
+    /// Do not touch providers or silently deduplicate a repeated name here.
+    pub(crate) async fn inspect(
+        &self,
+        limit: usize,
+    ) -> Option<(Vec<u64>, Vec<AnyOutboundHandler>)> {
+        let Members::Providers(providers) = &self.members else {
+            return None;
+        };
+        if providers.len() > limit {
+            return None;
+        }
+        let mut revisions = Vec::new();
+        let mut members = Vec::new();
+        for provider in providers {
+            let snapshot = provider.read().await.strict_content_snapshot().await?;
+            if snapshot.proxies.is_empty()
+                || members.len() + snapshot.proxies.len() > limit
+            {
+                return None;
+            }
+            revisions.push(snapshot.revision);
+            members.extend(snapshot.proxies);
+        }
+        Some((revisions, members))
     }
 
     /// A per-association view has no pool of its own. Its real hops must
@@ -172,10 +212,6 @@ impl OutboundHandler for Handler {
                 proxy.connect_stream(sess, resolver).await
             }
             _ => {
-                let mut connector: Box<dyn RemoteConnector> =
-                    Box::new(DirectConnector::with_path_source(
-                        self.network_path_source.clone(),
-                    ));
                 let (proxies, last) = proxies.split_at(proxies.len() - 1);
                 for proxy in proxies {
                     debug!(
@@ -183,9 +219,13 @@ impl OutboundHandler for Handler {
                         self.name(),
                         proxy.name()
                     );
-                    connector =
-                        Box::new(ProxyConnector::new(proxy.clone(), connector));
                 }
+                let connector = tcp_connector(
+                    DirectConnector::with_path_source(
+                        self.network_path_source.clone(),
+                    ),
+                    proxies,
+                );
 
                 debug!("relay `{}` via proxy `{}`", self.name(), last[0].name());
                 let s = last[0]

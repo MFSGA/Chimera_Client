@@ -418,7 +418,7 @@ impl Runner for ApiRunner {
         let statistics_manager = self.statistics_manager.clone();
         let cache_store = self.cache_store.clone();
         let controller_cfg = self.controller_cfg.clone();
-        let probe_policy = self.probe_policy;
+        let probe_policy = self.probe_policy.clone();
         let router = self.router.clone();
         let cwd = self.cwd.clone();
         let dns_listen_addr = self.dns_listen_addr.clone();
@@ -514,7 +514,10 @@ impl Runner for ApiRunner {
                     "/providers/rules",
                     handlers::provider::rule_routes(router.clone()),
                 )
-                .nest("/group", handlers::group::routes(outbound_manager.clone()))
+                .nest(
+                    "/group",
+                    handlers::group::routes(outbound_manager.clone(), instance_id),
+                )
                 .merge(handlers::probes::routes(
                     instance_id,
                     global_state.clone(),

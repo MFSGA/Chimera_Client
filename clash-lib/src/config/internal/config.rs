@@ -46,6 +46,8 @@ pub struct Config {
     pub listeners: HashSet<InboundOpts>,
     /// 4
     pub general: General,
+    /// Validated opt-in HTTPS checks available to the controller.
+    pub diagnostic_targets: super::diagnostics::DiagnosticTargets,
     /// 5
     pub dns: dns::Config,
     /// 6

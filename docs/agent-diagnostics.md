@@ -689,3 +689,80 @@ cargo check --offline --locked --workspace
 ```sh
 cargo test --offline --locked -p clash-lib --lib --features vmess -- vmess_udp_associations_are_destination_bound proxy::vmess::vmess_impl::datagram:: udp_concurrency_tests:: tunnel_udp_survives --test-threads=3
 ```
+
+## v0.33.0 · 从选路解释到服务验证
+
+按用户要求从干净的 `codex/ai-evolution`（`5171a8e05ca20edcd6264dffd0cc6a8329ea6df4`）新建本地分支 `codex/ai-v033-diagnostics`。本地 master 与 origin/master 均为 `91bd4909`。clash-rs 固定在 `624b4265`，meow-rs 固定在 `058db74f`，ref-mihomo 固定在 `95492550`。三个参考目录仅供阅读。按 L2 处理，保留既有用户配置、选择器状态和只读诊断兼容性。无远端操作、版本升号、桌面端或系统网络修改。
+
+按以下顺序交付。
+
+1. 借用 clash-rs Group Decision 的入口，以本地 Smart 评分解释 TCP / UDP 新连接预测。查看不应写入状态、触发测速或占用轮询次数。
+2. 用手动组的实际成员与当前选择约束备用推荐。订阅或选择变化后弃用旧结果。
+3. 在现有受限探测上分开表达 DNS、建联、TLS、HTTP 响应与用户业务确认。目标由运维配置或内置清单决定，沿用鉴权、取消、过期、资源上限及本地地址限制。
+4. 参照 meow-rs 的完整链与单节点对照，用有界的隔离探测区分链路故障和证据不足。不得凭单次失败修改节点分数。
+5. 在内置 Dashboard 串联诊断、操作前确认、结果说明及可预览的脱敏报告。保持模型可选。
+6. 回归相关功能组合、Controller 和本机网络、浏览器与 CLI，记录未测环境及回退方式。正式发布由独立流程管理。
+
+本轮在 macOS arm64、Rust 1.100.1 使用隔离的 CARGO_TARGET_DIR 及 CARGO_PROFILE_DEV_DEBUG=0、CARGO_PROFILE_TEST_DEBUG=0。基线 `cargo test --offline --locked -p clash-lib --lib -- proxy::group:: app::api::handlers::probes:: app::api::handlers::diagnostics:: app::api::handlers::capabilities:: app::api::handlers::config:: app::remote_content_manager:: app::router:: --test-threads=3` 247 项通过，`cargo test --offline --locked -p clash-lib --test api_selector_tests --test api_probe_tests --test api_provider_tests --test api_delay_tests --test connection_chain_tests -- --test-threads=1` 26 项通过。clash-dashboard 执行 `pnpm install --frozen-lockfile --offline`、`node --experimental-strip-types --test tests/*.test.mjs`（59 项）、`pnpm run lint`、`pnpm run build` 均通过。基线前端为本机 Node 24.21.0 和锁定的 pnpm 11.27.0。
+
+### 1. Smart 新连接决策
+
+复用 clash-rs 的 `GET /group/{name}/decision`、目标查询和成员明细设计。可选 `network=tcp|udp`、`host`、`port` 及 `instanceId`，能力为 `smartDecision`。只读当前评分、上次选择、容差与近期建联结果。按实际 `policy::choose` 计算，最多展示 128 个候选。目标仅用于已有的会话能力判断，不解析、不回显、不持久化。预测不代表历史连接或已有 UDP 会话。没有新评分器、额外定时任务或样本写入。
+
+接口用例在实现前返回 404，明确关闭 SOCKS5 夹具的 UDP 后验证两种传输的候选差异。以下检查通过。
+
+- `cargo test --offline --locked -p clash-lib --lib -- proxy::group::smart:: proxy::group::selector:: app::api::handlers::group:: --test-threads=3`（63 项）
+- `cargo test --offline --locked -p clash-lib --test api_probe_tests -- --test-threads=1`（5 项）
+- `cargo test --offline --locked -p clash-lib --lib --no-default-features -- proxy::group::smart:: proxy::group::selector:: app::api::handlers::probes:: --test-threads=3`（68 项）
+- `cargo fmt --all -- --check` 和 `git diff --check`。
+
+### 2. 同组候选和选择变化
+
+`selectorProbes` 在原 `GET /diagnostics/probes?instanceId=…` 提供手动组列表，追加 `group` 读取对照及同组可隔离探测的成员，带 `selector` 的 POST 必须原样提交选择与订阅修订号。复用本地 `strict_content_snapshot` 读取已发布的提供方数据，按该组中的实际对象探测，不按名称替换为全局同名节点。clash-rs 参考版使用名称保存选择，本地已有按索引定位与按需唤醒逻辑，继续使用一次原子读取，将用户选择修订号与索引共同发布。修订耗尽仅停用此类探测。手动变更即使切回原节点、同名订阅更新、重名成员、非手动组、嵌套或复用连接池的节点均有保护。最多处理 64 个提供方，返回至多 128 个可选代理，每轮至多 3 个代理。当前代理居首，DIRECT 使用单独的直连结果。开始、DNS 后及报告提交前重新核对。未带 `selector` 的独立比较继续工作，不写入选择或历史。
+
+修改前新用例不能读取手动组。修改后覆盖跨组拒绝、A → B → A、订阅同名修订、大小限制与 DNS 等待期间换节点。通过以下检查。
+
+- `cargo test --offline --locked -p clash-lib --test api_selector_tests --test api_probe_tests --test api_provider_tests --test api_delay_tests --test connection_chain_tests -- --test-threads=1`（29 项）
+- `cargo test --offline --locked -p clash-lib --lib -- proxy::group::selector:: app::api::handlers::probes:: app::remote_content_manager::providers::proxy_provider:: --test-threads=3`（61 项）
+- `cargo test --offline --locked -p clash-lib --lib --no-default-features -- proxy::group::smart:: proxy::group::selector:: app::api::handlers::probes:: --test-threads=3`（70 项）
+- `cargo fmt --all -- --check` 和 `git diff --check`。
+
+### 3. 显式 HTTPS 服务检查
+
+默认的探测仍仅验证 TLS。`serviceChecks` 客户端可从认证后的 options 选择 `services` 中的一项，在原请求中同时传其 `serviceId` 和完全相同的 `target` 主机名。控制器不接受临时 URL、方法、凭据、重定向或请求头。未配置时提供两个内置站点，设置空列表停用 HTTP 模式，自定义列表整体替换内置值。示例如下，实际使用时换成运维允许且没有副作用的路径。
+
+```yaml
+diagnostic-targets:
+  - id: status
+    host: status.example.com
+    path: /health
+    expected-status: "200-204/302"
+    allow-direct: false
+```
+
+最多 8 项。自定义站点的直连对照默认关闭，需指定可测代理。启用服务检查仍需按运行时策略进行本机 DNS 查询，未能获得公共且非 fake-IP 的地址则所有相关路径跳过。将同一地址固定到各条路径，保留配置的主机名用于 SNI 和 Host。仅 HTTPS 443，证书校验后由 Hyper 发一次 HEAD，响应头上限 16 KiB 和 64 项，不读正文。默认预期 200–299，直接复用 meow-rs `health.rs::parse_expected`（MIT 许可随源码保留），本地额外限制为 200–599 的明确范围，不接受通配符。即使预期 401 或 403，其含义也仅是收到符合约定的 HTTP 响应，业务恢复需用户确认。
+
+`status` 仍表示传输结果，`phase` 表示最后执行阶段，`dialMs` 和 `tlsMs` 按实际可观测边界计时。部分传输延迟建联，TLS 阶段失败不能单独证明证书或具体一跳出错。`http` 单列 `statusCode`、`elapsedMs` 和 matched、unexpected、failed、timedOut。响应不含原始请求头、响应头、错误消息或正文。没有新增后台任务、依赖或定时探测。
+
+修改前新增服务清单接口测试失败。以下命令通过，覆盖错误配置、实际内存 TLS / HEAD、401、403、429、5xx、重定向、过大和截断响应、超时释放、拒绝私网目标和缺少 TLS 后端。
+
+- `cargo test --offline --locked -p clash-lib --lib -- config::internal::diagnostics:: config::internal::convert:: app::api::handlers::probes:: --test-threads=3`（70 项）
+- `cargo test --offline --locked -p clash-lib --no-default-features --lib -- config::internal::diagnostics:: app::api::handlers::probes:: --test-threads=3`（12 项）
+- `cargo test --offline --locked -p clash-lib --test api_probe_tests -- --test-threads=1`（8 项）
+- `cargo test --offline --locked -p clash-lib --no-default-features --test api_probe_tests -- --test-threads=1`（3 项）
+- `cargo fmt --all -- --check` 和 `git diff --check`。
+
+`cargo clippy --offline --locked -p clash-lib --all-targets --all-features -- -D warnings` 通过。Cargo 的供应商清单继承及现有 sysinfo 清单提示仍存在。
+
+### 4. 完整链与第一跳对照
+
+`chainProbes` 在原准备接口列出已配置的 `chains`，用 `chain=名称` 读取同实例下的实际拓扑。POST 回传原 `chain` 和要检查的第一跳。链路与普通手动组模式互斥。只支持有界、可独立建联的 TCP 链，覆盖已有 dialer-proxy 和 2 至 4 跳 Relay。允许第一跳为手动组，比较当前成员与至多一个同组备用成员。不接受任意拼接、重复、嵌套自动选择、共享连接池或目标与节点同名的拓扑。清单可见但不符合条件的链在准备时返回 422。订阅或选择修订变化使结果失效。未通过真实 UDP 验证时不推论 UDP。
+
+复用 Relay 的 TCP 连接器和 meow-rs `diagnose_member` / `diagnose_chain` 的对照判断，MIT 许可随源码保留。每组两条并发路径，顺序检查至多两组，不直连目标或绕过前置节点直测出口。前置单独检查保存在 `proxies`，完整链在 `chainResults`。TLS 成功为 reached，单独成功而链失败且存在另一条成功链才为 failed，没有正对照为 inconclusive，两者均失败为 down，未测为 skipped。仅解释本轮观测，HTTP 服务结果单列，不归咎具体一跳，不修改评分、选路或健康记录。
+
+新增用例在改动前缺少链清单。隔离检查覆盖配置拓扑、篡改、选择过期、真实 SOCKS5 逐跳握手、终点 TLS 失败、正对照和未测边界。通过以下检查。
+
+- `cargo test --offline --locked -p clash-lib --test api_probe_tests -- --test-threads=1`（10 项）
+- `cargo test --offline --locked -p clash-lib --lib -- proxy::group:: app::api::handlers::probes:: app::outbound::manager:: --test-threads=3`（122 项）
+- `cargo test --offline --locked -p clash-lib --no-default-features --lib -- config::internal::diagnostics:: app::api::handlers::probes:: --test-threads=3`（13 项）
+- `cargo clippy --offline --locked -p clash-lib --all-targets --all-features -- -D warnings`、`cargo fmt --all -- --check` 和 `git diff --check`。

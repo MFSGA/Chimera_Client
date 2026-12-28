@@ -81,6 +81,10 @@ pub async fn get(instance_id: uuid::Uuid) -> Json<Capabilities> {
                 "flowDetail",
                 "overview",
                 "pathProbes",
+                "smartDecision",
+                "selectorProbes",
+                "serviceChecks",
+                "chainProbes",
             ],
         },
     })
