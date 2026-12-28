@@ -1,24 +1,100 @@
-//! Deterministic, side-effect-free candidate selection for a future Smart group.
-//!
-//! This is only the selection policy. Group parsing, health reporting, provider
-//! updates, dialing, and persisted statistics are not wired up yet.
+//! Bounded, per-target Smart quality and deterministic candidate selection.
 use std::time::Duration;
+use tokio::time::Instant;
+
+// Accumulate samples for one (proxy, probe target) in the existing registry.
+// No per-connection writes, target history scans, sorting or floating point.
+const FRESH_FOR: Duration = Duration::from_secs(15 * 60);
+const DECAY: Duration = Duration::from_secs(5 * 60);
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Quality {
+    alive: bool,
+    updated: Option<Instant>,
+    latency: Option<Duration>,
+    variation: Duration,
+    successes: u8,
+    penalty: u8,
+}
+
+impl Quality {
+    fn age(&self, now: Instant) -> Duration {
+        self.updated
+            .map_or(Duration::MAX, |at| now.saturating_duration_since(at))
+    }
+
+    fn penalty_at(&self, age: Duration) -> u8 {
+        self.penalty.saturating_sub(
+            (age.as_secs() / DECAY.as_secs()).min(u8::MAX as u64) as u8,
+        )
+    }
+
+    pub(crate) fn observe(
+        &mut self,
+        alive: bool,
+        delay: Option<Duration>,
+        now: Instant,
+    ) {
+        let age = self.age(now);
+        if age >= FRESH_FOR {
+            *self = Self::default();
+        }
+        self.alive = alive;
+        self.updated = Some(now);
+        self.penalty = self.penalty_at(age);
+        if !alive {
+            // Keep a penalty through the first successful recovery check.
+            self.penalty = self.penalty.saturating_add(2).min(6);
+            return;
+        }
+        if let Some(sample) = delay {
+            self.penalty = self.penalty.saturating_sub(1);
+            let previous = self.latency.unwrap_or(sample);
+            let delta = previous.abs_diff(sample);
+            self.variation = self.variation / 2 + delta / 2;
+            self.latency = Some(if sample >= previous {
+                sample - delta / 4
+            } else {
+                sample + delta / 4
+            });
+            self.successes = self.successes.saturating_add(1);
+        }
+    }
+
+    pub(crate) fn score(
+        &self,
+        now: Instant,
+    ) -> (Option<bool>, Option<Duration>, u8) {
+        let age = self.age(now);
+        if age >= FRESH_FOR {
+            return (None, None, 0);
+        }
+        let latency = self.latency.map(|delay| {
+            if self.successes >= 4 {
+                delay.saturating_add(self.variation / 2)
+            } else {
+                delay
+            }
+        });
+        (Some(self.alive), latency, self.penalty_at(age))
+    }
+}
 
 /// A single candidate's most recent, already collected health observations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Candidate<'a> {
     pub name: &'a str,
     pub alive: bool,
-    pub last_delay: Option<Duration>,
-    pub consecutive_failures: u32,
+    pub adjusted_delay: Option<Duration>,
+    pub penalty: u8,
 }
 
 /// Choose an eligible candidate in provider order, returning its index.
 ///
-/// Only alive candidates are eligible. Prefer fewer consecutive failures, then
+/// Only alive candidates are eligible. Prefer a lower recent failure penalty, then
 /// lower known delay, retaining provider order on ties. A missing delay sorts
 /// after measured delays. If the previously chosen name is still alive, has
-/// the same failure count as the best candidate, and is within the delay
+/// the same penalty as the best candidate, and is within the delay
 /// tolerance, retain it to prevent needless switching. Names rather than
 /// indices preserve stickiness when a provider reorders its candidates.
 ///
@@ -31,8 +107,8 @@ pub fn choose(
 ) -> Option<usize> {
     let score = |candidate: &Candidate<'_>| {
         (
-            candidate.consecutive_failures,
-            candidate.last_delay.unwrap_or(Duration::MAX),
+            candidate.penalty,
+            candidate.adjusted_delay.unwrap_or(Duration::MAX),
         )
     };
 
@@ -47,10 +123,10 @@ pub fn choose(
             candidates.iter().enumerate().find(|(_, candidate)| {
                 candidate.alive && candidate.name == previous_name
             })
-        && previous.consecutive_failures == best.consecutive_failures
-        && previous.last_delay.unwrap_or(Duration::MAX)
+        && previous.penalty == best.penalty
+        && previous.adjusted_delay.unwrap_or(Duration::MAX)
             <= best
-                .last_delay
+                .adjusted_delay
                 .unwrap_or(Duration::MAX)
                 .saturating_add(tolerance)
     {
@@ -65,17 +141,34 @@ mod tests {
     use super::{Candidate, choose};
     use std::time::Duration;
 
+    #[test]
+    fn recent_failures_are_bounded_and_decay_without_traffic() {
+        let mut quality = super::Quality::default();
+        let now = tokio::time::Instant::now();
+        for _ in 0..50 {
+            quality.observe(false, Some(Duration::ZERO), now);
+        }
+        assert_eq!(quality.score(now), (Some(false), None, 6));
+        let delay = Some(Duration::from_millis(50));
+        quality.observe(true, delay, now);
+        assert_eq!(quality.score(now + super::DECAY), (Some(true), delay, 4));
+        let later = now + super::FRESH_FOR;
+        assert_eq!(quality.score(later), (None, None, 0));
+        quality.observe(true, Some(Duration::ZERO), later);
+        assert_eq!(quality.score(later), (Some(true), Some(Duration::ZERO), 0));
+    }
+
     fn candidate(
         name: &'static str,
         alive: bool,
         delay_ms: Option<u64>,
-        failures: u32,
+        failures: u8,
     ) -> Candidate<'static> {
         Candidate {
             name,
             alive,
-            last_delay: delay_ms.map(Duration::from_millis),
-            consecutive_failures: failures,
+            adjusted_delay: delay_ms.map(Duration::from_millis),
+            penalty: failures,
         }
     }
 

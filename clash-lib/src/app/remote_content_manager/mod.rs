@@ -19,6 +19,7 @@ use hyper::Request;
 use hyper_util::rt::TokioIo;
 use serde::Serialize;
 use tokio::sync::RwLock;
+use tokio_util::task::AbortOnDropHandle;
 use tracing::warn;
 
 #[cfg(all(feature = "extended-health-check", feature = "ws"))]
@@ -33,7 +34,10 @@ use crate::common::tls::GLOBAL_ROOT_STORE;
 use crate::common::utils::serialize_duration;
 use crate::{
     app::dns::ThreadSafeDNSResolver,
-    proxy::AnyOutboundHandler,
+    proxy::{
+        AnyOutboundHandler,
+        group::smart::policy::{Candidate, Quality},
+    },
     session::{Network, Session, SocksAddr, Type},
 };
 
@@ -82,7 +86,15 @@ pub struct TrafficStats {
 #[derive(Default)]
 struct ProxyState {
     alive: AtomicBool,
-    delay_history: HashMap<Option<String>, VecDeque<DelayHistory>>,
+    explicit_alive: Option<bool>,
+    latest_quality: Quality,
+    delay_history: HashMap<Option<String>, TargetHistory>,
+}
+
+#[derive(Default)]
+struct TargetHistory {
+    records: VecDeque<DelayHistory>,
+    quality: Quality,
 }
 
 #[derive(Clone, Serialize)]
@@ -152,7 +164,7 @@ impl ProxyManager {
                 let latest = state
                     .delay_history
                     .values()
-                    .filter_map(|history| history.back())
+                    .filter_map(|history| history.records.back())
                     .max_by_key(|history| history.time);
                 (
                     state.alive.load(Ordering::Relaxed),
@@ -161,10 +173,44 @@ impl ProxyManager {
             })
     }
 
+    // One read lock for the group. Configured targets never borrow latency
+    // from a different URL. Without a target use the last probe's own score.
+    pub(crate) async fn smart_candidates<'a>(
+        &self,
+        proxies: &'a [AnyOutboundHandler],
+        target: &Option<String>,
+    ) -> Vec<Candidate<'a>> {
+        let mut candidates = Vec::with_capacity(proxies.len());
+        let states = self.proxy_state.read().await;
+        let now = tokio::time::Instant::now();
+        for proxy in proxies {
+            let name = proxy.name();
+            let state = states.get(name);
+            let (observed, adjusted_delay, penalty) = state
+                .and_then(|s| match target {
+                    Some(_) => s.delay_history.get(target).map(|h| &h.quality),
+                    None => Some(&s.latest_quality),
+                })
+                .map_or((None, None, 0), |quality| quality.score(now));
+            candidates.push(Candidate {
+                name,
+                alive: state.is_none_or(|s| {
+                    s.explicit_alive
+                        .or(observed)
+                        .unwrap_or_else(|| s.alive.load(Ordering::Relaxed))
+                }),
+                adjusted_delay,
+                penalty,
+            });
+        }
+        candidates
+    }
+
     pub async fn report_alive(&self, name: &str, alive: bool) {
         let mut states = self.proxy_state.write().await;
         let state = states.entry(name.to_owned()).or_default();
         state.alive.store(alive, Ordering::Relaxed);
+        state.explicit_alive = Some(alive);
     }
 
     pub async fn delay_history(&self, name: &str) -> Vec<DelayHistory> {
@@ -177,7 +223,7 @@ impl ProxyManager {
                 state
                     .delay_history
                     .values()
-                    .flat_map(|history| history.iter().cloned())
+                    .flat_map(|history| history.records.iter().cloned())
                     .collect()
             })
             .unwrap_or_default();
@@ -195,7 +241,7 @@ impl ProxyManager {
             .await
             .get(name)
             .and_then(|state| state.delay_history.get(&Some(url.to_owned())))
-            .map(|history| history.iter().cloned().collect())
+            .map(|history| history.records.iter().cloned().collect())
             .unwrap_or_default()
     }
 
@@ -235,28 +281,33 @@ impl ProxyManager {
         let state = states.entry(name.to_owned()).or_default();
         state.alive.store(alive, Ordering::Relaxed);
 
+        state.explicit_alive = None;
+        let history = state.delay_history.entry(url.clone()).or_default();
+        history
+            .quality
+            .observe(alive, delay, tokio::time::Instant::now());
+        state.latest_quality = history.quality;
         if let Some(delay) = delay {
-            let history = state.delay_history.entry(url.clone()).or_default();
-            history.push_back(DelayHistory {
+            history.records.push_back(DelayHistory {
                 time: Utc::now(),
                 url: url.as_deref().map(sanitize_delay_history_url),
                 delay,
             });
-            while history.len() > MAX_DELAY_HISTORY_PER_TARGET {
-                let _ = history.pop_front();
+            if history.records.len() > MAX_DELAY_HISTORY_PER_TARGET {
+                history.records.pop_front();
             }
-            if state.delay_history.len() > MAX_DELAY_HISTORY_TARGETS {
-                let oldest_target = state
-                    .delay_history
-                    .iter()
-                    .filter_map(|(target, records)| {
-                        records.front().map(|record| (target.clone(), record.time))
-                    })
-                    .min_by_key(|(_, time)| *time)
-                    .map(|(target, _)| target);
-                if let Some(target) = oldest_target {
-                    state.delay_history.remove(&target);
-                }
+        }
+        if state.delay_history.len() > MAX_DELAY_HISTORY_TARGETS {
+            let oldest = state
+                .delay_history
+                .iter()
+                .filter(|(key, _)| *key != &url)
+                .min_by_key(|(_, entry)| {
+                    entry.records.back().map(|record| record.time)
+                })
+                .map(|(key, _)| key.clone());
+            if let Some(key) = oldest {
+                state.delay_history.remove(&key);
             }
         }
     }
@@ -273,17 +324,17 @@ impl ProxyManager {
             let url = url.to_owned();
             let manager = self.clone();
             futs.push(tokio::spawn(async move {
-                let proxy_name = outbound.name().to_owned();
                 manager
                     .url_test(outbound, &url, timeout)
                     .await
                     .inspect_err(|e| {
-                        warn!("healthcheck {} -> {} failed: {}", proxy_name, url, e);
+                        warn!(kind = ?e.kind(), "health check failed");
                     })
             }));
         }
 
-        let futs: FuturesOrdered<_> = futs.into_iter().collect();
+        let futs: FuturesOrdered<_> =
+            futs.into_iter().map(AbortOnDropHandle::new).collect();
         let joined: Vec<_> = futs.collect().await;
 
         let mut results = vec![];
@@ -310,21 +361,18 @@ impl ProxyManager {
             let url = url.to_owned();
             let manager = self.clone();
             tasks.push(tokio::spawn(async move {
-                let proxy_name = outbound.name().to_owned();
                 manager
                     .download_test(outbound, &url, timeout, minimum_bytes)
                     .await
                     .inspect_err(|error| {
-                        warn!(
-                            "download healthcheck {} -> {} failed: {}",
-                            proxy_name, url, error
-                        );
+                        warn!(kind = ?error.kind(), "download health check failed");
                     })
             }));
         }
 
         let joined: Vec<_> = tasks
             .into_iter()
+            .map(AbortOnDropHandle::new)
             .collect::<FuturesOrdered<_>>()
             .collect()
             .await;
@@ -387,13 +435,49 @@ impl ProxyManager {
         timeout: Option<Duration>,
         expected_echo: &str,
     ) -> std::io::Result<(Duration, Duration)> {
-        let name = outbound.name().to_owned();
         let timeout = timeout.unwrap_or(Duration::from_secs(5));
         let uri: http::Uri = url.parse().map_err(std::io::Error::other)?;
         let host = uri
             .host()
             .ok_or_else(|| std::io::Error::other("url has no host"))?
             .to_owned();
+        match uri.scheme_str() {
+            Some("ws") => {}
+            Some("wss") if cfg!(feature = "tls") => {}
+            Some("wss") => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "wss healthcheck requires tls feature",
+                ));
+            }
+            _ => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "websocket healthcheck requires ws or wss URL",
+                ));
+            }
+        }
+        let probe = self.measure_websocket(
+            &outbound,
+            url,
+            &uri,
+            host,
+            timeout,
+            expected_echo,
+        );
+        self.record_probe(outbound.name(), url, probe).await
+    }
+
+    #[cfg(all(feature = "extended-health-check", feature = "ws"))]
+    async fn measure_websocket(
+        &self,
+        outbound: &AnyOutboundHandler,
+        url: &str,
+        uri: &http::Uri,
+        host: String,
+        timeout: Duration,
+        expected_echo: &str,
+    ) -> std::io::Result<(Duration, Duration)> {
         let port = uri.port_u16().unwrap_or_else(|| {
             if uri.scheme_str() == Some("wss") {
                 443
@@ -490,15 +574,28 @@ impl ProxyManager {
         };
 
         let probe_delay = probe_started.elapsed();
-        let ok = result.is_ok();
-        self.report_delay_for_url(
-            &name,
-            url,
-            ok,
-            Some(if ok { probe_delay } else { Duration::default() }),
-        )
-        .await;
         result.map(|_| (probe_delay, connect_delay + probe_delay))
+    }
+
+    // Only completed network attempts count. Invalid input is rejected before
+    // this point and dropping the future never manufactures a failure.
+    async fn record_probe(
+        &self,
+        name: &str,
+        url: &str,
+        probe: impl Future<Output = std::io::Result<(Duration, Duration)>>,
+    ) -> std::io::Result<(Duration, Duration)> {
+        if !self.permits_background_egress() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "probe owner is not active",
+            ));
+        }
+        let result = probe.await;
+        let delay = result.as_ref().map_or(Duration::ZERO, |(delay, _)| *delay);
+        self.report_delay_for_url(name, url, result.is_ok(), Some(delay))
+            .await;
+        result
     }
 
     async fn url_test_inner(
@@ -509,10 +606,44 @@ impl ProxyManager {
         minimum_bytes: Option<usize>,
         sse: Option<(usize, Duration)>,
     ) -> std::io::Result<(Duration, Duration)> {
+        let uri: http::Uri = url.parse().map_err(std::io::Error::other)?;
+        let host = uri
+            .host()
+            .ok_or_else(|| std::io::Error::other("url has no host"))?
+            .to_owned();
+        match uri.scheme_str() {
+            Some("http") => {}
+            Some("https") if cfg!(feature = "tls") => {}
+            Some("https") => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "https requires tls feature",
+                ));
+            }
+            _ => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "unsupported scheme",
+                ));
+            }
+        }
+        let probe =
+            self.measure_http(&outbound, uri, host, timeout, minimum_bytes, sse);
+        self.record_probe(outbound.name(), url, probe).await
+    }
+
+    async fn measure_http(
+        &self,
+        outbound: &AnyOutboundHandler,
+        uri: http::Uri,
+        host: String,
+        timeout: Option<Duration>,
+        minimum_bytes: Option<usize>,
+        sse: Option<(usize, Duration)>,
+    ) -> std::io::Result<(Duration, Duration)> {
         #[cfg(not(feature = "extended-health-check"))]
         let _ = (minimum_bytes, sse);
 
-        let name = outbound.name().to_owned();
         let timeout = timeout.unwrap_or(Duration::from_secs(5));
         #[cfg(feature = "tun")]
         let default_outbound_interface =
@@ -520,11 +651,6 @@ impl ProxyManager {
         #[cfg(not(feature = "tun"))]
         let default_outbound_interface = None;
 
-        let uri: http::Uri = url.parse().map_err(std::io::Error::other)?;
-        let host = uri
-            .host()
-            .ok_or_else(|| std::io::Error::other("url has no host"))?
-            .to_owned();
         let port = uri.port_u16().unwrap_or_else(|| {
             if uri.scheme_str() == Some("https") {
                 443
@@ -553,7 +679,7 @@ impl ProxyManager {
         })??;
         let connect_delay = connect_started.elapsed();
 
-        let req = Request::get(url)
+        let req = Request::get(uri.clone())
             .header(hyper::header::HOST, host.as_str())
             .header("Connection", "Close")
             .version(hyper::Version::HTTP_11)
@@ -727,20 +853,6 @@ impl ProxyManager {
             Err(error) => Err(error),
         };
         let request_delay = request_started.elapsed();
-
-        let ok = probe_result.is_ok();
-        self.report_alive(&name, ok).await;
-        self.report_delay_for_url(
-            &name,
-            url,
-            ok,
-            Some(if ok {
-                request_delay
-            } else {
-                Duration::default()
-            }),
-        )
-        .await;
 
         probe_result.map(|_| {
             (

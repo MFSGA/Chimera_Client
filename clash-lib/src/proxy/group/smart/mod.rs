@@ -1,8 +1,5 @@
-//! Conservative Smart proxy group: health, recent delay and hysteresis only.
-//!
-//! This baseline does not implement LightGBM, ASN-aware weighting, historical
-//! failure tracking, traffic learning or persisted statistics. Unsupported
-//! advanced configuration is rejected by `OutboundGroupSmart::validate`.
+//! Smart scores recent probe stability, latency and failures in memory.
+//! Traffic learning, ASN weighting and persistent profiles remain unsupported.
 pub mod policy;
 
 use std::{io, time::Duration};
@@ -74,20 +71,10 @@ impl Handler {
     // providers or changing the hysteresis baseline for the next connection.
     async fn select(&self, for_connection: bool) -> Option<AnyOutboundHandler> {
         let proxies = self.get_proxies(for_connection).await;
-        let mut observations = Vec::with_capacity(proxies.len());
-        for proxy in &proxies {
-            let (alive, delay) =
-                self.proxy_manager.alive_and_last_delay(proxy.name()).await;
-            observations.push(policy::Candidate {
-                name: proxy.name(),
-                alive,
-                last_delay: delay,
-                // A health-check failure is currently reflected only in alive;
-                // persistent per-node failure counters are not wired up yet.
-                consecutive_failures: 0,
-            });
-        }
-
+        let observations = self
+            .proxy_manager
+            .smart_candidates(&proxies, &self.opts.common_opts.url)
+            .await;
         let mut selected_name = self.selected_name.lock().await;
         let index =
             policy::choose(&observations, selected_name.as_deref(), self.tolerance)?;
@@ -572,5 +559,113 @@ mod tests {
                 .is_err()
         );
         assert!(!unhealthy.support_udp().await);
+    }
+    fn pair(manager: &ProxyManager, target: Option<&str>) -> super::Handler {
+        let mut options = super::HandlerOptions::default();
+        options.common_opts.url = target.map(str::to_owned);
+        super::Handler::new(options, 0, vec![provider(&["a", "b"])], manager.clone())
+    }
+
+    #[tokio::test]
+    async fn quality_uses_stability_and_recovers_after_recent_failures() {
+        let manager = ProxyManager::new(Arc::new(NoopResolver), None);
+        let smart = pair(&manager, None);
+        let report = |name, ms| {
+            manager.report_delay(name, true, Some(Duration::from_millis(ms)))
+        };
+        for delay in [140, 1, 140, 5] {
+            report("a", delay).await;
+            report("b", 45).await;
+        }
+        // The last sample alone would prefer a. An isolated dip must not win.
+        assert_eq!(smart.get_active_proxy().await.unwrap().name(), "b");
+        for _ in 0..8 {
+            report("a", 5).await;
+        }
+        assert_eq!(smart.get_active_proxy().await.unwrap().name(), "a");
+        manager.report_delay("a", false, Some(Duration::ZERO)).await;
+        assert_eq!(smart.get_active_proxy().await.unwrap().name(), "b");
+        report("a", 0).await;
+        assert_eq!(smart.get_active_proxy().await.unwrap().name(), "b");
+        report("a", 0).await;
+        assert_eq!(smart.get_active_proxy().await.unwrap().name(), "a");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn quality_uses_only_the_matched_target_and_expires_old_samples() {
+        let manager = ProxyManager::new(Arc::new(NoopResolver), None);
+        let target = "https://one.example/";
+        let smart = pair(&manager, Some(target));
+        for (name, ms) in [("a", 50), ("b", 10)] {
+            manager
+                .report_delay_for_url(
+                    name,
+                    target,
+                    true,
+                    Some(Duration::from_millis(ms)),
+                )
+                .await;
+        }
+        let other = pair(&manager, Some("https://two.example/"));
+        manager
+            .report_delay_for_url(
+                "b",
+                "https://two.example/",
+                true,
+                Some(Duration::from_secs(2)),
+            )
+            .await;
+        assert_eq!(smart.get_active_proxy().await.unwrap().name(), "b");
+        // A has no sample for the second target. A's faster first target
+        // must not outrank a successful measurement for this host.
+        assert_eq!(other.get_active_proxy().await.unwrap().name(), "b");
+        manager
+            .report_delay_for_url(
+                "b",
+                "https://two.example/",
+                false,
+                Some(Duration::ZERO),
+            )
+            .await;
+        assert_eq!(other.get_active_proxy().await.unwrap().name(), "a");
+        assert_eq!(smart.get_active_proxy().await.unwrap().name(), "b");
+        manager.report_alive("b", false).await;
+        assert_eq!(smart.get_active_proxy().await.unwrap().name(), "a");
+        manager.report_alive("b", true).await;
+        tokio::time::advance(Duration::from_secs(901)).await;
+        assert_eq!(smart.get_active_proxy().await.unwrap().name(), "a");
+        assert_eq!(manager.delay_history("b").await.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn quality_records_dial_failure_once_but_ignores_invalid_input() {
+        let manager = ProxyManager::new(Arc::new(NoopResolver), None);
+        let a = Arc::new(NoopOutboundHandler {
+            name: "a".to_owned(),
+        });
+        assert!(
+            manager
+                .url_test(a.clone(), "not a URL", None)
+                .await
+                .is_err()
+        );
+        assert!(manager.alive("a").await);
+        assert!(manager.delay_history("a").await.is_empty());
+        assert!(
+            manager
+                .url_test(a, "http://one.example/", None)
+                .await
+                .is_err()
+        );
+        assert!(!manager.alive("a").await);
+        assert_eq!(manager.delay_history("a").await.len(), 1);
+        assert_eq!(
+            pair(&manager, None)
+                .get_active_proxy()
+                .await
+                .unwrap()
+                .name(),
+            "b"
+        );
     }
 }
