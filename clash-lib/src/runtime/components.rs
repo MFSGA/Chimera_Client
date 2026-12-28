@@ -42,6 +42,7 @@ impl FakeIpRuntimeSettings {
 }
 
 pub(super) struct RuntimeComponents {
+    pub(super) smart: Option<Arc<crate::proxy::group::smart::learning::Memory>>,
     pub(super) cache_store: profile::ThreadSafeCacheFile,
     pub(super) store_fake_ip: bool,
     pub(super) fake_ip_settings: Option<FakeIpRuntimeSettings>,
@@ -177,14 +178,28 @@ impl RuntimeComponents {
         observer: &mut app::network::NetworkObserver,
         status: &tokio::sync::RwLock<app::network::NetworkStatus>,
         snapshot: app::network::NetworkSnapshot,
+        sample: Option<&app::network::NetworkSample>,
         latest_samples: &mut tokio::sync::watch::Receiver<
             Option<app::network::NetworkSample>,
         >,
     ) {
-        status.write().await.observed(&snapshot);
-        let Some(path_changed) =
-            observer.observe(&snapshot, tokio::time::Instant::now())
-        else {
+        let change = observer.observe(&snapshot, tokio::time::Instant::now());
+        if let Some(smart) = &self.smart {
+            if change.is_some() {
+                smart.suspend().await;
+            } else if observer.is_stable(&snapshot) {
+                smart.observe_stable(&snapshot).await;
+            }
+        }
+        {
+            let mut status = status.write().await;
+            if let Some(sample) = sample {
+                status.observed_sample(sample);
+            } else {
+                status.observed(&snapshot);
+            }
+        }
+        let Some(path_changed) = change else {
             return;
         };
         let cause = if observer.is_applied(&snapshot) {
@@ -216,11 +231,17 @@ impl RuntimeComponents {
             &mut tokio::sync::watch::Receiver<Option<app::network::NetworkSample>>,
         >,
     ) -> Result<app::network::NetworkResetResponse> {
+        if request.cause == app::runtime_state::RecoveryCause::ManualReset
+            && let Some(smart) = &self.smart
+        {
+            smart.reset(request.snapshot.as_ref()).await;
+        }
         recover_to_latest_environment(
             observer,
             status,
             request,
             latest_samples,
+            self.smart.as_deref(),
             |snapshot, path_changed| async move {
                 self.recover_network(snapshot.as_ref(), path_changed).await
             },
@@ -436,6 +457,7 @@ impl RuntimeComponents {
     pub(super) async fn fresh_data_plane(&self) -> Result<Self> {
         let cancellation_token = tokio_util::sync::CancellationToken::new();
         Ok(Self {
+            smart: self.smart.clone(),
             cache_store: self.cache_store.clone(),
             store_fake_ip: self.store_fake_ip,
             fake_ip_settings: self.fake_ip_settings.clone(),

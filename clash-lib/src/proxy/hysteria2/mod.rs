@@ -1298,6 +1298,18 @@ async fn cancel_on_network_change<T>(
 
 #[async_trait::async_trait]
 impl DialWithConnector for Handler {
+    fn fixed_endpoint(&self) -> Option<(std::borrow::Cow<'_, str>, u16)> {
+        if self.opts.ports.is_some() {
+            return None;
+        }
+        let addr = &self.opts.addr;
+        let host = match addr.domain() {
+            Some(name) => name.into(),
+            None => addr.ip()?.to_string().into(),
+        };
+        Some((host, addr.port()))
+    }
+
     async fn register_connector(&self, connector: Arc<dyn RemoteConnector>) {
         *self.connector.write().await = Some(connector);
     }

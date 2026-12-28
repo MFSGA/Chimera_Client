@@ -809,6 +809,9 @@ async fn start_with_shutdown_token(
                         &active_components.control_plane_dns_resolver,
                     );
 
+                    if let Some(smart) = &active_components.smart {
+                        smart.checkpoint(true).await;
+                    }
                     new_components
                         .cache_store
                         .activate_fake_ip_persistence(
@@ -871,6 +874,9 @@ async fn start_with_shutdown_token(
                     network_status.write().await.record_traffic(proof);
                 }
                 _ = health_interval.tick() => {
+                    if let Some(smart) = &active_components.smart {
+                        smart.checkpoint(false).await;
+                    }
                     refresh_runtime_health(
                         &active_components,
                         active_api_listener.as_ref(),
@@ -881,6 +887,9 @@ async fn start_with_shutdown_token(
                     if changed.is_err() {
                         warn!("network sampler stopped; automatic recovery is unavailable");
                         sampler_running = false;
+                        if let Some(smart) = &active_components.smart {
+                            smart.interrupt().await;
+                        }
                         network_status.write().await.observation_failed("network sampler stopped");
                         continue;
                     }
@@ -888,15 +897,18 @@ async fn start_with_shutdown_token(
                     if let Some(sample) = sample {
                         match sample.result.clone() {
                             Ok(snapshot) => {
-                                network_status.write().await.observed_sample(&sample);
                                 active_components.apply_network_observation(
                                     &mut network_observer,
                                     &network_status,
                                     snapshot,
+                                    Some(&sample),
                                     &mut network_samples,
                                 ).await;
                             }
                             Err(error) => {
+                                if let Some(smart) = &active_components.smart {
+                                    smart.interrupt().await;
+                                }
                                 let mut status = network_status.write().await;
                                 status.observation_failed_sample(&sample);
                                 debug!(error, sample_sequence = sample.sequence, "network observation failed");
@@ -914,6 +926,9 @@ async fn start_with_shutdown_token(
             warn!("failed waiting for API listener shutdown: {}", err);
         }
         active_components.stop_all_and_join(true).await;
+        if let Some(smart) = &active_components.smart {
+            smart.checkpoint(true).await;
+        }
         if control_result.is_ok() {
             let mut status = network_status.write().await;
             status.stop_components();

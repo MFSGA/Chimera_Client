@@ -523,6 +523,7 @@ async fn recovery_restarts_on_the_latest_network_sample_before_reporting_success
                 observation_error: None,
             },
             Some(&mut samples),
+            None,
             recover,
         )
         .await
@@ -618,6 +619,7 @@ async fn repeated_network_changes_during_recovery_fail_with_a_bounded_retry() {
             observation_error: None,
         },
         Some(&mut samples),
+        None,
         recover,
     )
     .await
@@ -636,6 +638,147 @@ async fn repeated_network_changes_during_recovery_fail_with_a_bounded_retry() {
             .unwrap()
             .contains("changed repeatedly")
     );
+}
+
+#[tokio::test]
+async fn smart_history_follows_successfully_applied_networks_and_profile() {
+    use crate::{
+        app::{
+            network::{
+                NetworkObserver, NetworkPath, NetworkSnapshot, NetworkStatus,
+            },
+            runtime_state::Lifecycle,
+        },
+        proxy::group::selector::PinnedOutbound,
+        session::{Session, SocksAddr},
+    };
+
+    initialize();
+    let cwd = tempfile::tempdir().unwrap();
+    let primary = NetworkSnapshot {
+        ipv4: Some(NetworkPath {
+            interface: "example0".into(),
+            index: 2,
+            gateway: "192.0.2.1".into(),
+            addresses: vec!["192.0.2.2".into()],
+        }),
+        dns: "first".into(),
+        ..Default::default()
+    };
+    let other = NetworkSnapshot {
+        dns: "second".into(),
+        ..primary.clone()
+    };
+    let session = Session {
+        destination: SocksAddr::Domain("target.example".into(), 443),
+        ..Default::default()
+    };
+    for (train, enabled) in [(true, true), (false, false), (false, true)] {
+        let config = crate::Config::Str(format!(
+            r#"
+mmdb: null
+profile:
+  store-selected: false
+  store-smart-stats: {enabled}
+proxies:
+  - {{name: A, type: socks5, server: 192.0.2.10, port: 1080}}
+  - {{name: B, type: socks5, server: 192.0.2.11, port: 1080}}
+proxy-groups:
+  - {{name: SMART, type: smart, proxies: [A,B], interval: 0}}
+rules:
+  - MATCH,SMART
+"#
+        ))
+        .try_parse()
+        .unwrap();
+        let mut components =
+            super::create_components(cwd.path().to_path_buf(), config, false)
+                .await
+                .unwrap();
+        let smart = components.smart.as_ref().unwrap();
+        let root = components
+            .dispatcher
+            .routing
+            .outbound_manager
+            .get_outbound("SMART")
+            .await
+            .unwrap();
+        let pin = || PinnedOutbound::capture(root.clone(), &session);
+        let mut observer = NetworkObserver::default();
+        let mut state = NetworkStatus::default();
+        state.lifecycle(Lifecycle::Running, "testReady");
+        let status = tokio::sync::RwLock::new(state);
+        let (_sender, mut samples) = tokio::sync::watch::channel(None);
+        assert_eq!(pin().await.unwrap().handler.name(), "A");
+        components
+            .apply_network_observation(
+                &mut observer,
+                &status,
+                primary.clone(),
+                None,
+                &mut samples,
+            )
+            .await;
+        assert!(observer.is_stable(&primary));
+        if train {
+            for _ in 0..2 {
+                let selected = pin().await.unwrap();
+                assert_eq!(selected.handler.name(), "A");
+                selected
+                    .feedback
+                    .failure(&std::io::ErrorKind::ConnectionReset.into());
+            }
+        }
+        let expected = if enabled { "B" } else { "A" };
+        assert_eq!(pin().await.unwrap().handler.name(), expected);
+        components
+            .apply_network_observation(
+                &mut observer,
+                &status,
+                other.clone(),
+                None,
+                &mut samples,
+            )
+            .await;
+        assert!(observer.is_stable(&other));
+        assert_eq!(pin().await.unwrap().handler.name(), "A");
+        let mut failing = crate::app::dns::MockClashResolver::new();
+        failing
+            .expect_reset_transports()
+            .returning(|| Err(anyhow::anyhow!("test DNS recovery failure")));
+        let original = std::mem::replace(
+            &mut components.dns_resolver,
+            std::sync::Arc::new(failing),
+        );
+        components
+            .apply_network_observation(
+                &mut observer,
+                &status,
+                primary.clone(),
+                None,
+                &mut samples,
+            )
+            .await;
+        assert!(!observer.is_stable(&primary));
+        assert_eq!(pin().await.unwrap().handler.name(), "A");
+        components.dns_resolver = original;
+        // A new sample bypasses retry backoff. Install only after recovery.
+        for snapshot in [other.clone(), primary.clone()] {
+            components
+                .apply_network_observation(
+                    &mut observer,
+                    &status,
+                    snapshot,
+                    None,
+                    &mut samples,
+                )
+                .await;
+        }
+        assert!(observer.is_stable(&primary));
+        assert_eq!(pin().await.unwrap().handler.name(), expected);
+        smart.checkpoint(true).await;
+        components.stop_all_and_join(true).await;
+    }
 }
 
 #[tokio::test]
@@ -686,7 +829,13 @@ async fn unchanged_snapshot_does_not_clear_failed_manual_recovery() {
     assert!(error.to_string().contains("injected DNS recovery failure"));
     let (_samples_tx, mut samples) = tokio::sync::watch::channel(None);
     components
-        .apply_network_observation(&mut observer, &status, snapshot, &mut samples)
+        .apply_network_observation(
+            &mut observer,
+            &status,
+            snapshot,
+            None,
+            &mut samples,
+        )
         .await;
     assert_eq!(
         status.read().await.phase(),
@@ -741,6 +890,7 @@ async fn automatic_network_observations_recover_and_deduplicate_without_reset_ap
                 &mut observer,
                 &status,
                 snapshot.clone(),
+                None,
                 &mut samples,
             )
             .await;
@@ -753,6 +903,7 @@ async fn automatic_network_observations_recover_and_deduplicate_without_reset_ap
                 &mut observer,
                 &status,
                 snapshot,
+                None,
                 &mut samples,
             )
             .await;
@@ -770,6 +921,7 @@ async fn automatic_network_observations_recover_and_deduplicate_without_reset_ap
             &mut observer,
             &status,
             Default::default(),
+            None,
             &mut samples,
         )
         .await;
@@ -790,7 +942,13 @@ async fn automatic_network_observations_recover_and_deduplicate_without_reset_ap
         ..Default::default()
     };
     components
-        .apply_network_observation(&mut observer, &status, online, &mut samples)
+        .apply_network_observation(
+            &mut observer,
+            &status,
+            online,
+            None,
+            &mut samples,
+        )
         .await;
     assert_eq!(
         status.read().await.phase(),

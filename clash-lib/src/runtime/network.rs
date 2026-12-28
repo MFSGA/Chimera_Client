@@ -178,6 +178,7 @@ pub(super) async fn recover_to_latest_environment<F, Fut>(
     mut latest_samples: Option<
         &mut tokio::sync::watch::Receiver<Option<app::network::NetworkSample>>,
     >,
+    smart: Option<&crate::proxy::group::smart::learning::Memory>,
     mut recover: F,
 ) -> Result<app::network::NetworkResetResponse>
 where
@@ -206,6 +207,15 @@ where
             })?;
         let mut report = recover(snapshot.clone(), path_changed).await;
         report.observation_error = observation_error.take();
+        // The sampler may advance while loading a history. Only install it
+        // if this exact operation is still current and completed successfully.
+        let prepared = if report.error().is_none()
+            && let (Some(memory), Some(snapshot)) = (smart, snapshot.as_ref())
+        {
+            memory.prepare(snapshot).await
+        } else {
+            None
+        };
 
         // The sampler runs independently while DNS and pool resets wait. If a
         // newer network is already known, retain this attempt as superseded and
@@ -217,6 +227,9 @@ where
             match sample.result.clone() {
                 Ok(newest) => {
                     let changed = snapshot.as_ref() != Some(&newest);
+                    if changed && let Some(memory) = smart {
+                        memory.suspend().await;
+                    }
                     status.write().await.observed_sample(&sample);
                     if changed {
                         status.write().await.supersede(token, report);
@@ -271,12 +284,16 @@ where
         let failed = report.error().is_some();
         let retry = failed
             .then(|| observer.retry(path_changed, tokio::time::Instant::now()));
-        if !status.write().await.complete(token, report.clone(), retry) {
+        let mut status = status.write().await;
+        if !status.complete(token, report.clone(), retry) {
             return Err(Error::Operation(
                 "discarded stale network recovery result".into(),
             ));
         }
         if !failed && let Some(snapshot) = snapshot {
+            if let Some(prepared) = prepared {
+                prepared.install();
+            }
             observer.applied(snapshot);
         }
         return report.into_result();

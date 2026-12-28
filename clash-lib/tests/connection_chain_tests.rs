@@ -1903,12 +1903,11 @@ proxies:
 {route}
 "#
     );
-    let cwd =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data/config/client");
+    let cwd = tempfile::tempdir().unwrap();
     let _clash = ClashInstance::start(
         Options {
             config: Config::Str(config),
-            cwd: Some(cwd.to_string_lossy().to_string()),
+            cwd: Some(cwd.path().to_string_lossy().into_owned()),
             rt: None,
             log_file: None,
             config_path: None,
@@ -1916,7 +1915,9 @@ proxies:
         vec![api_port, socks_port],
     )
     .expect("failed to start SOCKS5 UDP Explain integration client");
-    wait_for_initial_network_observation(api_port).await;
+    // Observation can precede Smart history installation. Start the association
+    // only after the current network generation has completed recovery.
+    wait_for_initial_network_recovery(api_port).await;
 
     if smart_relay {
         assert_eq!(get_api_json(api_port, "/proxies/SMART").await["udp"], true);

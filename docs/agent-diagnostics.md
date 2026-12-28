@@ -965,3 +965,54 @@ L2 独立审查通过 `176fd0ed`，并指出一个只读预览的兼容性问题
 - 对照 meow-rs `crates/meow-proxy/src/group/mod.rs` 的 `DialFailureTracker::wake_probe`、`UsageTracker::touch_user_traffic` 和 clash-rs Smart 的健康过滤。沿用 `Notify::notify_one` 合并真实使用信号，复用本地 `HealthCheck` 的检查器、并发互斥、权限检查和整组退避。不按成员名全局宣判某站点故障，不绕开已知失效状态，不为部分恢复另开任务或扫描订阅。
 - 常规检查产出混合结果时，最多保留 32 个可复查的失败位置，每次串行查最多 4 个。按 10、20、40 秒递增冷却，每轮需新需求，下一次常规检查优先。没有真实需求、探测被关闭、仅预览、嵌套探测、配置失败、已有更新的成功或明确健康覆盖时不追加检查。成员变化、手动全量检查和任务退出使旧请求失效。节点通过后重新参与评分，真实目标失败历史仍按自身窗口衰减。
 - `cargo test --offline --locked -p clash-lib --lib -- app::remote_content_manager:: proxy::group::smart:: proxy::group::selector:: app::outbound::manager:: --test-threads=3` 通过 222 项，`cargo test --offline --locked -p clash-lib --no-default-features --lib -- app::remote_content_manager::healthcheck:: proxy::group::smart:: --test-threads=3` 通过 81 项。`cargo fmt --all -- --check`、`git diff --check` 通过。
+
+### 2 · 在已确认的网络内延续真实连接历史
+
+- 对照 clash-rs `smart/{state,stats,penalty}.rs`、`app/profile/mod.rs`、`common/utils.rs` 和 meow-rs `group/selector_store.rs`。复用已移植的 `SiteStats`、`ProxyPenalty`，沿用上游分离运行时状态与保存数据、后台合并写入的做法，直接调用本地 `providers::fetcher::write_cache_atomically` 完成同目录暂存、同步和替换。保留原 `cache.db`、选择器及 fake-IP 的数据格式和保存策略。没有新增依赖或 feature。
+- 原有 `profile.store-smart-stats` 默认值为 `true`，此前未接入实际学习。配置 Smart 且网络可识别时，首次按需读取工作目录的 `smart-stats.json`。使用 `profile: {store-smart-stats: false}` 可禁用读写，保留文件及本次运行内的切网学习。与 `store-selected` 独立。没有 Smart 时不遍历订阅、不创建后台任务或历史文件。
+- 复用系统网络观察结果。主出接口及索引、地址、网关、接口集合、路由、DNS、TUN 排除状态共同划分环境。仅在恢复成功且版本未被取代时挂接历史。无网关、无路径、候选截断、默认路由有歧义、未知 TUN、采样失败或不支持的系统均只保留临时学习。网络识别依赖可见路径，不能区分所有路径信息都相同的局域网，也可能因临时地址变化重新开始。没有采集 SSID、扫描网段或增加外部识别请求。
+- 切网、采样中断及手动重置均隔离旧 TCP、UDP 票据。切网后沿用可用性检查，老网络的探测延迟和扣分不参与新评分，跨网完成的探测不能发布。手动 `POST /network/reset` 只清除本次采样能确认的目标环境。若无法确认，分离当前窗口并保留已识别网络的记忆。单纯回收传输连接池不清除刚恢复的记录。配置重载成功切换时及正常退出前等待写入结束，失败候选不接管文件。
+- 环境、组、Smart 组自身配置的 `url`、传输、站点、成员位置、名称、协议及固定地址必须匹配。仅更改订阅单独使用的 `health-check.url` 不影响业务历史。当前进程另校验成员对象身份。嵌套组、动态端口、中转拨号器和不能确定固定端点的成员只参与当次实时学习。端点判定不包含口令等配置，服务端在同一地址、端口和协议背后替换时可能保留短期样本。
+- 缓存格式版本 1，最多 4 个网络、合计 2048 条和 1 MiB。每个传输保留最多 32 个组样本成员、128 个目的地各 8 个成员，每窗最多 10 条。存储带本地随机盐的短摘要、窗口、相对偏好和原时间信息，不写入域名、地址、接口名、节点名、订阅、探测 URL 或凭据明文。摘要不提供加密保密性，取得文件仍可能做字典匹配。不要分享该文件，也不要让多个内核共用工作目录。
+- 5 分钟内按原时间恢复，连续故障扣分最长保留 30 秒，两次连续成功可提前解除。5 分钟至 24 小时只允许最后连续 4 次成功的窗口贡献末尾两条延迟，必须再有两次新成功才参与延迟评分。旧偏好与旧扣分不能借此复活。过期或未来记录不用。大小、文件类型、格式或版本不受支持时保留文件并退回内存。后台写失败下轮重试。
+- 探测与打分均不执行文件 I/O。复用控制器健康时钟，第一次检查后至少间隔 30 秒，单个写入者只处理变化，并在阻塞线程完成序列化及写入。异常退出可能丢失上次写入之后的样本。导入时所有组共享 100 ms 的订阅读锁等待预算，超时按冷启动处理，不影响实时选路。
+- 修复前真实 CLI 重启后重新选 A，首次新增测试还复现跨网误用探测延迟、订阅读锁等待超过 1 秒、同端点重复记录旧值覆盖新值、离线过早打开文件。修复后使用本地模拟代理验证失效切换、重启、配置重载、服务端口更换和缓存异常。Rust 测试通过合成的网络快照、故障注入和可控时钟验证网络切换、DNS 恢复失败、迟到回报、超时及持久化边界。
+- `cargo test --offline --locked -p clash-lib --lib -- proxy::group::smart:: proxy::group::selector:: app::network:: app::runtime_state:: app::profile:: app::outbound::manager:: app::remote_content_manager:: app::dispatcher::dispatcher_impl::tests::smart runtime::tests:: --test-threads=3` 通过 326 项。`cargo test --offline --locked -p clash-lib --test connection_chain_tests --test api_probe_tests --test api_reload_tests --test direct_udp_integration_tests -- --test-threads=1` 通过 40 项。`cargo test --offline --locked -p clash-lib --no-default-features --lib -- app::remote_content_manager::healthcheck:: proxy::group::smart:: --test-threads=3` 通过 97 项。`cargo fmt --all -- --check`、`git diff --check` 和 `cargo clippy --offline --locked -p clash-lib --all-targets --all-features -- -D warnings` 通过。
+
+### 3 · 在决策预览中区分历史和当前样本
+
+- `/capabilities` 新增 `smartMemory`，扩展 `GET /group/{name}/decision` 的可选 `learning` 和候选 `recent`。复用系统提供的 `InterfaceKind`，默认路径类型冲突或缺失时为 `unknown`，不从名称推断，也不让分类改变选路。历史来源为 `cache`（进程启动或重载）或 `networkReturn`（本次运行内回到同一环境）。分别统计仍在结果窗和延迟窗中的导入数量，随窗口移出归零，两个数都为零时省略来源。
+- Dashboard 仍然只在用户查看时请求预览，复用已有接口类型校验和展示标签，不向 AI 或报告传原始标识。识别缓存关闭、读取不可用和写入待重试，兼容不提供新字段的旧内核。具体字段见 [Dashboard API 契约](dashboard-api-contract.md#smart-decision-preview)。
+- `cargo test --offline --locked -p clash-lib --lib -- proxy::group::smart:: proxy::group::selector:: app::network:: app::runtime_state:: app::profile:: app::outbound::manager:: app::remote_content_manager:: app::dispatcher::dispatcher_impl::tests::smart runtime::tests:: --test-threads=3` 通过 328 项。`cargo test --offline --locked -p clash-lib --no-default-features --lib -- app::remote_content_manager::healthcheck:: proxy::group::smart:: --test-threads=3` 通过 99 项。`cargo test --offline --locked -p clash-lib --test api_probe_tests -- smart_decision_is_a_read_only_per_transport_preview --exact` 通过 1 项。`cargo clippy --offline --locked -p clash-lib --all-targets --all-features -- -D warnings`、`cargo fmt --all -- --check`、`cargo build --offline --locked -p clash-rs` 和 `git diff --check` 通过。
+- 在 `clash-dashboard` 运行 `node --experimental-strip-types --test tests/*.test.mjs` 通过 86 项，`pnpm run lint`、`pnpm run build` 通过。用回环 SOCKS5 模拟两个出站后实际重启 CLI。两次真实拨号失败后 TCP 新连接和 UDP 新关联分别验证选择备用成员，UDP 50 包只记录一条关联，按站点及传输隔离。Chromium 验证 320 至 1360 像素的 10 种场景，包括旧内核、缓存异常、假字段、版本变化、深色模式、预览和下载脱敏报告，未观察到额外出站、写操作或页面错误。
+
+### 4 · 复核后的并发与恢复边界
+
+首轮独立复核针对 `3708eb85` 提出了两项需要修改的问题和两项说明或显示问题。随后用可控时钟和回环代理复现了以下行为。
+
+- 同一节点、同一 URL 的主动测速成功后，迟到的旧补查失败仍可覆盖新结果。补查现在获取该目标的结果版本，在原有发布锁内检查网络、目标版本和明确的健康覆盖。其他 URL 的测速不抵消本 URL 的恢复。网络代次和探测记录共用一个注册表，复查以外无需创建记录版本的副本。
+- 首轮还有成员待检查时，另一成员的失败已可被真实连接观察到，旧实现会漏掉此时唯一的追加需求。复现时第 10 秒两台各只检查一次。改动后先记录需求，再唤醒现有调度器，失败成员两次、健康成员一次。最初触发懒检查的那条请求不重复计数。复用 `Notify`，原子状态约束待处理需求和取消，不按轮创建任务。
+- 手动刷新已经看到 B 但后台仍在 A 时，原先会同时清除 A 和 B。现在仅清理已确认的目标 B，检查回到 A 和重启后仍能恢复 A。采样失败时保留其他网络的有效记录。稳定网络上的接口分类单独刷新，保留原有选路、学习和网络代次。补充了组级 `url` 与订阅探测地址的区别。
+- `cargo test --offline --locked -p clash-lib --lib -- proxy::group::smart:: proxy::group::selector:: app::network:: app::runtime_state:: app::profile:: app::outbound::manager:: app::remote_content_manager:: app::dispatcher::dispatcher_impl::tests::smart runtime::tests:: --test-threads=3` 通过 333 项。`cargo test --offline --locked -p clash-lib --no-default-features --lib -- app::remote_content_manager::healthcheck:: proxy::group::smart:: --test-threads=3` 通过 103 项。`cargo test --offline --locked -p clash-lib --all-features --lib -- app::remote_content_manager:: proxy::group::smart:: runtime::tests::smart_history_follows_ --test-threads=3` 通过 197 项。全功能 Clippy 最初报告共享管理器增大导致 `large_enum_variant`，合并共享存储后 `cargo clippy --offline --locked -p clash-lib --all-targets --all-features -- -D warnings`、`cargo fmt --all -- --check`、`git diff --check` 通过。
+- `cargo build --offline --locked -p clash-rs` 后，在真实 CLI 上挂起一次补查，调用同目标的 `GET /proxies/{name}/delay` 成功，再放行旧失败。修复后无论首轮是否已完成，节点均保持可用，历史无新增失败。50 条并发连接命中备用，复查通过后空闲不再额外检查。
+- 本轮只在 macOS arm64 做回环测试与模拟切网。后续优先用同样的受控代理验证 Windows 和 Linux 的真实网络切换、暂挂恢复和分类更新，另测漫游至相同内网地址的行为。没有验证真实外网、特权 TUN、跨机迁移或多个进程共用一个工作目录。关闭 `store-smart-stats` 可停止读写，完整回滚按本轮提交的逆序撤销并重建 Dashboard，保留现有文件。
+
+### 5 · 清除过期失败后的再次保存
+
+- 复审 `77433877` 后用 `cargo test --offline --locked -p clash-lib --lib -- proxy::group::smart::learning::memory::tests::expiring_a_failure_and_resaving_another_site_keeps_the_success_deadline --exact` 复现。站点 X 先有 4 次成功，1 秒后 1 次失败。切网 31 秒后回到原网络，站点 Y 的新连接使整个窗口再次保存。原实现已清除 X 的失败，却仍记录其失败时间，第二次返回时拒绝了 X 的有效延迟。
+- `Quality::forgive` 同步回到最后成功时间。新增测试验证两次切网及站点 Y 的独立更新没有清空 X 的有效延迟，X 的样本仍在第 300 秒到期。真实 CLI 在隔离目录中将测试记录回拨 45 秒，经两次其他站点保存与三次重启仍保留 4 条有效延迟。另测 1 小时、超过 24 小时和未来时间，不改系统时钟。
+- 本轮使用上节三条定向测试命令，默认通过 334 项，无默认功能通过 104 项，全功能通过 198 项。`cargo build --offline --locked -p clash-rs`、`cargo fmt --all -- --check`、`cargo clippy --offline --locked -p clash-lib --all-targets --all-features -- -D warnings` 和 `git diff --check` 通过。上节列出的跨平台和实网验证缺口仍保留。
+
+### 6 · UDP 学习的启动边界
+
+- 扩大回归时，`smart_relay_dials_the_udp_member_checked_during_capture` 曾收到正常回包却读到空窗口。临时给隔离进程放入 2048 条无关记录并记录阶段，第 18 次复现。建联时 `lastOperation.outcome` 仍为 `running`，查询时已经成功。识别到网络和完成恢复分属两个时刻，恢复前的临时反馈不得混入新窗口。
+- 复用 `tests/common::wait_for_initial_network_recovery` 等待同一网络代次完成，用独立临时目录代替共享测试目录。保留原有回包、选路、只计一次和 TCP 隔离断言。使用上述临时样本复测连续 30 次通过。去掉注入及日志后，另以可控时钟覆盖准备和安装之间的失败、迟到反馈、已恢复样本及正常新连接。此步不改生产行为。
+- `cargo test --offline --locked -p clash-lib --lib -- proxy::group::smart::learning::memory::tests::udp_during_startup_cannot_train_a_pending_network --exact` 通过 1 项。`cargo test --offline --locked -p clash-lib --test connection_chain_tests` 及加 `--all-features` 分别通过 13 项。`cargo test --offline --locked -p clash-lib --no-default-features --lib -- proxy::group::smart::learning::memory:: --test-threads=3` 和改为 `--all-features` 各通过 22 项。全功能 Clippy、格式及差异检查通过。
+- 早一轮并行构建中，未配置 Smart 的 `active_dashboard_websocket_closes_when_runtime_stops` 曾在退出后仍连通 API 端口。原用例隔离跑 15 次，`cargo test --offline --locked -p clash-lib --features ws --test dashboard_websocket_contract_tests` 跑 3 轮各 8 项均通过。未确定该次失败原因，未改监听器或放宽断言。
+
+### 7 · 区分本机拨号异常与节点失效
+
+- 从 `5b9c937c` 继续。高频回环建联的补测记录到 macOS `EADDRNOTAVAIL`（49）。当批 32 条中有 15 条未完成，其他 17 条都走预期节点。仅凭该错误无法断定临时端口已耗尽。用受控错误验证 `DirectConnector → ProxyManager::record_probe → HealthCheck` 和真实连接的 `Feedback::failure`，目标是保留已有健康结果、避免无效加测和扣分，并保留真实拒连恢复。保持系统设置、拨号次数、协议配置及 Controller 返回格式不变。
+- 对照 meow-rs `crates/meow-common/src/error.rs` 和 `meow-proxy/src/group/mod.rs`，沿用本地已移植的资源错误判定。操作系统的地址冲突单独处理，不能将其直接归为资源耗尽，也不能通过错误文本推断。clash-rs 本轮参考版本没有可直接替换本地多路径汇总和补查调度的实现。改动前运行 `cargo test --offline --locked -p clash-lib --lib -- app::remote_content_manager:: proxy::group::smart:: proxy::utils::proxy_connector:: app::dispatcher::attribution:: --test-threads=3` 通过 233 项。
+- 用 `cargo test --offline --locked -p clash-lib --lib -- local_dial_errors_preserve_health local_pressure_does_not_recover synthetic_address_policy_and_remote_refusal --test-threads=1` 复现。旧实现会让原先 14 ms 的成功结果消失，整组因本机内存不足而在第 10 秒多查一次。现在保留原始系统错误和本地标记，主动检查不覆盖既有健康、失败、历史或手动状态，也不据此提前重试。正常周期仍可恢复节点。DIRECT TCP、代理 TCP 和 UDP 的多次尝试保留本机异常标记，后一次拒连或超时不能让混合失败进入 Smart 学习窗口。显式 IPv6 禁用和真实拒连保留原行为。未携带原始错误或上述类型的封装无法据此识别。该处理不保证本机暂时无法建联时能完成业务请求。
+- 上述 3 项修复后通过。另测混合错误归类、学习窗口和单次真实失败计数。最终定向测试依次运行本节首条命令、`cargo test --offline --locked -p clash-lib --no-default-features --lib -- app::remote_content_manager::healthcheck:: proxy::group::smart:: proxy::utils::proxy_connector:: app::dispatcher::attribution:: --test-threads=3` 和 `cargo test --offline --locked -p clash-lib --all-features --lib -- app::remote_content_manager:: proxy::group::smart:: proxy::utils::proxy_connector:: app::dispatcher::attribution:: --test-threads=3`，分别通过 238、146 和 246 项。`cargo test --offline --locked -p clash-lib --test connection_chain_tests --test api_probe_tests --test api_delay_tests --test api_provider_tests -- --test-threads=1` 通过 33 项。`cargo clippy --offline --locked -p clash-lib --all-targets --all-features -- -D warnings`、`cargo fmt --all -- --check`、`git diff --check` 通过。仅在 macOS arm64 实测，未在 Windows 运行 Winsock 分支。

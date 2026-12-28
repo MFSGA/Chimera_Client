@@ -9,6 +9,7 @@ const DECAY: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Quality {
+    network: u64,
     alive: bool,
     updated: Option<Instant>,
     latency: Option<Duration>,
@@ -27,6 +28,35 @@ impl Quality {
         self.penalty.saturating_sub(
             (age.as_secs() / DECAY.as_secs()).min(u8::MAX as u64) as u8,
         )
+    }
+
+    pub(crate) fn observe_on(
+        &mut self,
+        network: u64,
+        alive: bool,
+        delay: Option<Duration>,
+        now: Instant,
+    ) {
+        if self.network != network {
+            *self = Self::default();
+        }
+        self.observe(alive, delay, now);
+        self.network = network;
+    }
+
+    // A network switch is not a recovery probe. Retain the availability
+    // gate, but don't borrow a previous network's latency or cost.
+    pub(crate) fn score_on(
+        &self,
+        network: u64,
+        now: Instant,
+    ) -> (Option<bool>, Option<Duration>, u8) {
+        let score = self.score(now);
+        if self.network == network {
+            score
+        } else {
+            (score.0, None, 0)
+        }
     }
 
     pub(crate) fn observe(

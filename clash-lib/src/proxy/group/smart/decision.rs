@@ -7,7 +7,7 @@ use serde::Serialize;
 
 use super::{
     Handler,
-    learning::{Recent, Site},
+    learning::{Recent, Site, Summary},
     policy,
 };
 use crate::{
@@ -21,6 +21,7 @@ const LIMIT: usize = 128;
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SmartDecision {
     group: String,
+    learning: Summary,
     scope: &'static str,
     network: &'static str,
     selected: Option<String>,
@@ -296,6 +297,7 @@ impl Handler {
 
         SmartDecision {
             group: self.name().to_owned(),
+            learning: lane.context.summary(),
             scope: Site::scope(site),
             network: match network {
                 Network::Tcp => "tcp",

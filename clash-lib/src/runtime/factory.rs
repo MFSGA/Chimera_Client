@@ -33,7 +33,10 @@ use crate::{
     },
     config::{
         def,
-        internal::{InternalConfig, proxy::OutboundProxy},
+        internal::{
+            InternalConfig,
+            proxy::{OutboundGroupProtocol, OutboundProxy},
+        },
     },
 };
 #[cfg(feature = "tun")]
@@ -422,13 +425,19 @@ pub(super) async fn create_components_with_cache_store(
             )
         });
     debug!("initializing outbound manager");
+    let mut smart_names = Vec::new();
     let mut outbound_manager = OutboundManager::new_with_network_path_source(
         plain_outbounds,
         config
             .proxy_groups
             .into_values()
             .filter_map(|x| match x {
-                OutboundProxy::ProxyGroup(g) => Some(g),
+                OutboundProxy::ProxyGroup(g) => {
+                    if let OutboundGroupProtocol::Smart(smart) = &g {
+                        smart_names.push(smart.name.clone());
+                    }
+                    Some(g)
+                }
                 _ => None,
             })
             .collect(),
@@ -619,7 +628,15 @@ pub(super) async fn create_components_with_cache_store(
     ));
 
     info!("all components initialized");
+    let smart = crate::proxy::group::smart::learning::Memory::new(
+        &outbound_registry,
+        &smart_names,
+        &cwd,
+        config.profile.store_smart_stats,
+    )
+    .await;
     Ok(RuntimeComponents {
+        smart,
         cache_store,
         store_fake_ip,
         fake_ip_settings,

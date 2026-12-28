@@ -49,6 +49,7 @@ pub struct Handler {
 
 #[derive(Default)]
 struct Lane {
+    context: learning::Context,
     selected_name: Mutex<Option<String>>,
     history: Arc<learning::History>,
 }
@@ -312,11 +313,18 @@ impl OutboundHandler for Handler {
     }
 
     async fn reset_connection_pool(&self) -> io::Result<u32> {
-        // The manager resets registered handlers on a network change.
-        // Detach old histories, including tickets still in flight. Smart
-        // owns no sockets. Its members retire their own pools.
-        self.tcp.store(Arc::default());
-        self.udp.store(Arc::default());
+        // The runtime parks a scoped lane before publishing a new network.
+        // The first flow may then retire pools again (e.g. DNS-only change).
+        // Don't discard the newly restored history in that second reset.
+        for slot in [&self.tcp, &self.udp] {
+            slot.rcu(|lane| {
+                if lane.history.scoped() {
+                    lane.clone()
+                } else {
+                    Arc::default()
+                }
+            });
+        }
         Ok(0)
     }
 

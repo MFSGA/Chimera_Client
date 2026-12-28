@@ -6,7 +6,7 @@ import { ApiError, captureApiSettings, request, type ApiSettingsSnapshot } from 
 import { sameRuntime, type Overview } from './overview';
 import { readOverview } from './read';
 import {
-  candidateText, choiceReason, decisionText, isDecision, isSmartCatalog, penaltyText, previewTarget,
+  candidateText, choiceReason, decisionText, isDecision, isSmartCatalog, learningText, penaltyText, previewTarget, restoredText,
   type PreviewTarget, type SmartCatalog, type SmartChoice, type SmartDecision, type Transport,
 } from './smart';
 
@@ -44,8 +44,20 @@ function Decision({ data }: { data: SmartDecision }) {
       </div>
       <div className="min-w-0 text-xs">Previous choice <bdi className="break-all font-medium text-(--color-text-primary)">{data.previous ?? 'None yet'}</bdi></div>
     </div>
+    {data.learning && <div className="flex flex-wrap items-center gap-2 text-xs">
+      <Badge variant={['unavailable', 'retryPending'].includes(data.learning.persistence) ? 'amber' : 'gray'}>
+        <span className="text-(--color-text-primary)">{learningText(data.learning)}</span>
+      </Badge>
+      <span>{{
+        enabled: 'History is separate for each network and transport.',
+        disabled: 'Learning stays in memory until restart.',
+        memoryOnly: 'Only samples from the current session are used.',
+        unavailable: 'Live learning continues in memory. The existing file is left untouched.',
+        retryPending: 'Live learning continues. Saving will retry automatically.',
+      }[data.learning.persistence]}</span>
+    </div>}
     {data.explanation && <Ranking choice={data.explanation} />}
-    <div className="max-h-80 divide-y divide-(--color-separator) overflow-y-auto">
+    <div className="max-h-[26rem] divide-y divide-(--color-separator) overflow-y-auto sm:max-h-80">
       {data.candidates.map(c => <div key={c.name} className="grid items-start gap-2 py-2.5 sm:grid-cols-[minmax(0,1.1fr)_minmax(0,1fr)_minmax(0,1fr)]">
         <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-1.5">
@@ -65,6 +77,7 @@ function Decision({ data }: { data: SmartDecision }) {
           {c.recent ? <>
             <p>{c.recent.failures} {c.recent.failures === 1 ? 'failure' : 'failures'} / {c.recent.outcomes} recent {c.recent.outcomes === 1 ? 'attempt' : 'attempts'}</p>
             <p>{data.network === 'udp' ? 'Setup' : 'Dial'} {ms(c.recent.adjustedDialMs)} · {c.recent.delaySamples} {c.recent.delaySamples === 1 ? 'sample' : 'samples'}</p>
+            {c.recent.restoredFrom && <p className="font-medium text-(--color-text-primary)">{restoredText(c.recent)}</p>}
             {c.recent.penaltyRemainingMs !== null && <p className="font-medium text-(--color-text-primary)">
               Penalty had {Math.ceil(c.recent.penaltyRemainingMs / 1000)} s left at capture
             </p>}

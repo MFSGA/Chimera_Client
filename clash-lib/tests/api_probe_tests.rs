@@ -219,6 +219,7 @@ async fn smart_decision_is_a_read_only_per_transport_preview() {
     for feature in [
         "pathProbes",
         "smartDecision",
+        "smartMemory",
         "selectorProbes",
         "serviceChecks",
         "chainProbes",
@@ -255,6 +256,17 @@ async fn smart_decision_is_a_read_only_per_transport_preview() {
     assert_eq!(tcp["instanceId"], caps["diagnostics"]["instanceId"]);
     assert_eq!(tcp["network"], "tcp");
     assert_eq!(tcp["toleranceMs"], 37);
+    let context = &tcp["learning"];
+    assert_eq!(context.as_object().unwrap().len(), 3);
+    assert!(matches!(
+        context["environment"].as_str(),
+        Some("identified" | "temporary")
+    ));
+    assert!(matches!(
+        context["persistence"].as_str(),
+        Some("enabled" | "memoryOnly")
+    ));
+    assert!(context["primaryInterfaceKind"].is_string());
     assert_eq!(tcp["scope"], "group");
     assert_eq!(tcp["selected"], "test-node");
     assert_eq!(tcp["reason"], "lowest_score");

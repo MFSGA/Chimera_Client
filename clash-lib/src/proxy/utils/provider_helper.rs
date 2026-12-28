@@ -21,10 +21,12 @@ pub(crate) async fn collect_proxies<const SMART: bool>(
     for provider in providers {
         let p = provider.read().await;
         if touch {
-            p.touch().await;
+            // A lazy sweep started by this request must not also count
+            // the same demand as a follow-up to its own result.
             if SMART && !crate::app::remote_content_manager::probing() {
                 p.request_smart_recovery();
             }
+            p.touch().await;
         }
         // Providers already return owned vectors. Reuse the first buffer and
         // move subsequent members instead of cloning every Arc a second time.

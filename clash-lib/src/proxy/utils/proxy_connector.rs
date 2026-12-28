@@ -88,20 +88,59 @@ fn is_local_resource_io_error(e: &io::Error) -> bool {
     e.kind() == io::ErrorKind::OutOfMemory
 }
 
+// Keep the meow-rs resource category narrow. A local socket address
+// conflict also makes a probe inconclusive, but cannot prove exhaustion.
+// Higher variants win across attempts, regardless of completion order.
+#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
+enum LocalDialFailure {
+    #[default]
+    None,
+    Address,
+    Resource,
+}
+
+impl LocalDialFailure {
+    fn detect(error: &io::Error) -> Self {
+        if is_local_resource_io_error(error) {
+            return Self::Resource;
+        }
+        // Policy errors (e.g. IPv6 disabled) may synthesize the same kind.
+        if error.raw_os_error().is_some()
+            && matches!(
+                error.kind(),
+                io::ErrorKind::AddrInUse | io::ErrorKind::AddrNotAvailable
+            )
+        {
+            return Self::Address;
+        }
+        if let Some(inner) = error.get_ref() {
+            if let Some(e) = inner.downcast_ref::<LocalDialError>() {
+                return e.1;
+            }
+            if let Some(e) = inner.downcast_ref::<ProxyEndpointConnectError>() {
+                return e.local_failure;
+            }
+        }
+        Self::None
+    }
+
+    fn observe(&mut self, error: &io::Error) {
+        *self = (*self).max(Self::detect(error));
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
-struct LocalResourceError(String);
+struct LocalDialError(String, LocalDialFailure);
 
-/// Preserve local exhaustion across aggregated attempts. A later timeout
-/// or refusal must not turn local pressure into evidence against a node.
+/// Preserve the resource attribution even if a later path timed out.
 pub(crate) fn has_local_resource_error(error: &io::Error) -> bool {
-    is_local_resource_io_error(error)
-        || error.get_ref().is_some_and(|inner| {
-            inner.is::<LocalResourceError>()
-                || inner
-                    .downcast_ref::<ProxyEndpointConnectError>()
-                    .is_some_and(|e| e.local_resource)
-        })
+    LocalDialFailure::detect(error) == LocalDialFailure::Resource
+}
+
+/// Local pressure and OS address conflicts are not node health samples.
+pub(crate) fn has_local_dial_error(error: &io::Error) -> bool {
+    LocalDialFailure::detect(error) != LocalDialFailure::None
 }
 
 /// Preserve the original I/O kind and text for callers. Diagnostics match
@@ -121,7 +160,7 @@ pub(crate) enum DialDnsError {
 /// and attempted when the endpoint could not be reached.
 #[derive(Debug)]
 pub struct ProxyEndpointConnectError {
-    local_resource: bool,
+    local_failure: LocalDialFailure,
     kind: std::io::ErrorKind,
     message: String,
     candidate_paths: Vec<NetworkPathId>,
@@ -132,6 +171,22 @@ pub struct ProxyEndpointConnectError {
 impl ProxyEndpointConnectError {
     fn into_io_error(self) -> std::io::Error {
         std::io::Error::new(self.kind, self)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn refusal_after_for_test(first: &io::Error) -> io::Error {
+        let mut local_failure = LocalDialFailure::default();
+        local_failure.observe(first);
+        local_failure.observe(&io::ErrorKind::ConnectionRefused.into());
+        Self {
+            local_failure,
+            kind: io::ErrorKind::ConnectionRefused,
+            message: "attempts exhausted".into(),
+            candidate_paths: vec![],
+            attempted_paths: vec![],
+            rejected: vec![],
+        }
+        .into_io_error()
     }
 
     pub fn candidate_paths(&self) -> &[NetworkPathId] {

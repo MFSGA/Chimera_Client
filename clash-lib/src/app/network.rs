@@ -331,6 +331,10 @@ impl Default for NetworkObserver {
 }
 
 impl NetworkObserver {
+    pub fn is_stable(&self, snapshot: &NetworkSnapshot) -> bool {
+        !self.retry_required && self.is_applied(snapshot)
+    }
+
     pub fn is_applied(&self, snapshot: &NetworkSnapshot) -> bool {
         self.applied.as_ref() == Some(snapshot)
     }

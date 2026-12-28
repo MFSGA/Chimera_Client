@@ -3,7 +3,7 @@ import { recommend } from './backup.ts';
 import { diagnose, type FlowDetail } from './diagnose.ts';
 import { labels, routingNote, sameRuntime, type Overview } from './overview.ts';
 import { statusLabels, type Comparison, type Path } from './probe.ts';
-import { choiceText, decisionText, isSmartChoice, reportableDecision, type SmartDecision } from './smart.ts';
+import { choiceText, decisionText, isSmartChoice, learningText, reportableDecision, type SmartDecision } from './smart.ts';
 
 export type Application = 'unknown' | 'working' | 'failing';
 
@@ -47,6 +47,15 @@ export function redactedReport(snapshot: Overview, rounds: readonly Round[], app
       '- ' + smart.total + (smart.total === 1 ? ' member' : ' members') + ' · ' + smart.toleranceMs + ' ms tolerance');
     if (isSmartChoice(smart.explanation)) lines.push('- ' + choiceText(smart.explanation));
     else if (selected) lines.push('- Selected penalty ' + selected.penalty + (selected.adjustedDelayMs === null ? '' : ' · ' + selected.adjustedDelayMs + ' ms adjusted delay'));
+    if (smart.learning) {
+      lines.push('- ' + learningText(smart.learning));
+      for (const source of ['cache', 'networkReturn']) {
+        const n = smart.candidates.filter(c => c.recent?.restoredFrom === source).length;
+        const label = source === 'cache' ? 'cached samples' : 'samples from a previous visit to this network';
+        if (n) lines.push('- ' + n + (n === 1 ? ' member' : ' members') + ' with ' + label
+          + (smart.truncated ? ' among the displayed candidates' : ''));
+      }
+    }
     if (smart.scope === 'group') lines.push('- Per-destination history can change the choice.');
     lines.push('- This prediction cannot identify a historical route.');
   }

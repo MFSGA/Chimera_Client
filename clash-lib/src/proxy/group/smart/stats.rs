@@ -5,7 +5,7 @@ use arrayvec::ArrayVec;
 
 /// Keep both windows inline using the existing millisecond resolution.
 /// Only the regression and stability calculations need floating point.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct SiteStats {
     pub(super) delay_history: ArrayVec<u16, MAX_HISTORY_SIZE>,
     pub(super) success_history: ArrayVec<bool, MAX_HISTORY_SIZE>,

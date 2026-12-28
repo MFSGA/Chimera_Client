@@ -265,3 +265,45 @@ test('a successful open spanning versions is historical even when completion mat
     assert.equal(read(misleading),false);
   }
 });
+
+test('Smart memory accepts only consistent, bounded evidence and reports fixed labels', () => {
+  const learning = { environment: 'identified', primaryInterfaceKind: 'wifi', persistence: 'enabled' };
+  const recent = { outcomes: 6, failures: 0, delaySamples: 6, adjustedDialMs: 20, penaltyRemainingMs: null,
+    restoredFrom: 'cache', restoredOutcomes: 3, restoredDelaySamples: 3 };
+  const saved = { ...preview, learning, candidates: [{ ...member, recent }, preview.candidates[1]] };
+  const report = d => redactedReport(snapshot, [], 'unknown', d);
+  assert.ok(predicts(saved));
+  assert.ok(predicts(preview));
+  assert.match(smart.learningText(learning), /Wi-Fi/);
+  assert.match(smart.restoredText(recent), /From cache.*3 outcomes.*3 delay samples/);
+  const text = report({ ...saved, learning: { ...learning, networkKey: 'private-fingerprint' } });
+  assert.match(text, /History cache on/);
+  assert.match(text, /1 member with cached samples/);
+  assert.doesNotMatch(text, /private-fingerprint|hidden-name|other-name|hidden-group/);
+  const back = { ...recent, restoredFrom: 'networkReturn', restoredOutcomes: 0, restoredDelaySamples: 2 };
+  const rejoined = { ...saved, learning: { ...learning, persistence: 'disabled' },
+    candidates: [{ ...member, recent: back }, preview.candidates[1]] };
+  assert.ok(predicts(rejoined));
+  assert.match(smart.restoredText(back), /Same network.*2 delay samples/);
+  assert.match(report(rejoined), /History cache off/);
+  const temporary = { environment: 'temporary', primaryInterfaceKind: 'unknown', persistence: 'memoryOnly' };
+  assert.ok(predicts({ ...preview, learning: temporary }));
+  assert.match(smart.learningText(temporary), /Temporary history/);
+  for (const persistence of ['retryPending','unavailable']) {
+    assert.ok(predicts({ ...preview, learning: { ...learning, persistence } }));
+  }
+  for (const patch of [null, temporary, { ...learning, persistence: 'disabled' }, { ...learning, persistence: 'unavailable' },
+    { ...learning, primaryInterfaceKind: 'private-fingerprint' }, { ...learning, persistence: '__proto__' },
+    { ...learning, environment: 'private-fingerprint' }, { ...learning, persistence: 'memoryOnly' }]) {
+    const invalid = { ...saved, learning: patch };
+    assert.equal(predicts(invalid), false);
+    assert.doesNotMatch(report(invalid), /Smart preview|private-fingerprint/);
+  }
+  for (const patch of [{ restoredFrom: 'private-fingerprint' }, { restoredFrom: undefined }, { restoredOutcomes: 7 },
+    { restoredDelaySamples: 7 }, { restoredOutcomes: -1 }, { restoredDelaySamples: 0, restoredOutcomes: 0 },
+    { restoredOutcomes: 11, outcomes: 11 }, { restoredDelaySamples: undefined }]) {
+    const invalid = { ...saved, candidates: [{ ...member, recent: { ...recent, ...patch } }, preview.candidates[1]] };
+    assert.equal(predicts(invalid), false);
+    assert.doesNotMatch(report(invalid), /Smart preview|private-fingerprint/);
+  }
+});

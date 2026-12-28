@@ -69,8 +69,7 @@ fn persist_staged_cache(
         .map_err(|error| error.error)
 }
 
-#[cfg(test)]
-fn write_cache_atomically(path: &Path, content: &[u8]) -> io::Result<()> {
+pub(crate) fn write_cache_atomically(path: &Path, content: &[u8]) -> io::Result<()> {
     persist_staged_cache(stage_cache_write(path, content)?, path)
 }
 

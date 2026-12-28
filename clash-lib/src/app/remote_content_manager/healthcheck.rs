@@ -4,7 +4,7 @@ use std::{
     io::ErrorKind,
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
     time::Duration,
 };
@@ -18,14 +18,19 @@ use super::ProxyManager;
 
 type Members = Arc<Vec<AnyOutboundHandler>>;
 
+const IDLE: u8 = 0;
+const WATCHING: u8 = 1;
+const REQUESTED: u8 = 2;
+
 struct Schedule {
     members: watch::Sender<Members>,
     pending: AtomicBool,
     needs_verification: AtomicBool,
     recovered: OnceLock<watch::Sender<()>>,
     // Like meow-rs group::DialFailureTracker, coalesce demand into a
-    // single wake. Each partial sweep owns its own permit.
-    partial: OnceLock<arc_swap::ArcSwapOption<Notify>>,
+    // single wake. The state is authoritative even across cancelled waits.
+    partial: AtomicU8,
+    partial_wake: Notify,
     wake: Notify,
     checking: Mutex<()>,
 }
@@ -136,7 +141,8 @@ impl HealthCheck {
                 pending: AtomicBool::new(false),
                 needs_verification: AtomicBool::new(false),
                 recovered: OnceLock::new(),
-                partial: OnceLock::new(),
+                partial: AtomicU8::new(IDLE),
+                partial_wake: Notify::new(),
                 wake: Notify::new(),
                 checking: Mutex::new(()),
             }),
@@ -214,10 +220,19 @@ impl HealthCheck {
     }
 
     pub(crate) fn request_smart_recovery(&self) {
-        if let Some(slot) = self.inner.partial.get()
-            && let Some(wake) = slot.load().as_ref()
+        if self.inner.partial.load(Ordering::Acquire) == WATCHING
+            && self
+                .inner
+                .partial
+                .compare_exchange(
+                    WATCHING,
+                    REQUESTED,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
         {
-            wake.notify_one();
+            self.inner.partial_wake.notify_one();
         }
     }
 
@@ -232,7 +247,9 @@ impl HealthCheck {
     /// Explicit checks also work with interval zero and never arm the timer.
     pub async fn check(&self) {
         let mut members = self.inner.members.subscribe();
-        self.inner.check_once(&self.config, &mut members).await;
+        self.inner
+            .check_once(&self.config, &mut members, false)
+            .await;
     }
 
     pub async fn update(&self, proxies: Vec<AnyOutboundHandler>) {
@@ -303,14 +320,13 @@ impl Schedule {
         &self,
         config: &ProbeConfig,
         members: &mut watch::Receiver<Members>,
+        allow_partial: bool,
     ) -> Round {
         // Serialize explicit and background checks. Member publication and
         // traffic never wait on a network operation.
         let _guard = self.checking.lock().await;
         // A newer full sweep (including a manual check) owns recovery.
-        if let Some(slot) = self.partial.get() {
-            slot.store(None);
-        }
+        self.partial.store(IDLE, Ordering::Release);
         let current = members.borrow_and_update().clone();
         if current.is_empty() {
             return Round::NoMembers;
@@ -320,15 +336,24 @@ impl Schedule {
         if !config.proxy_manager.permits_background_egress() {
             return Round::Blocked;
         }
+        // A failure can be visible to Smart before the last healthy member
+        // finishes. Start collecting demand before publishing any results.
+        if allow_partial && current.len() > 1 {
+            self.partial.store(WATCHING, Ordering::Release);
+        }
         let result = tokio::select! {
             biased;
             _ = members.changed() => Round::Superseded,
             result = config.run_check(&current) => result,
         };
+        if !matches!(result, Round::Finished(Outcome::Partial(_))) {
+            self.partial.store(IDLE, Ordering::Release);
+        }
         if let Round::Finished(outcome) = &result {
             // Serialize publication against update(), including manual checks.
             let published = self.members.borrow();
             if !Arc::ptr_eq(&current, &published) {
+                self.partial.store(IDLE, Ordering::Release);
                 return Round::Superseded;
             }
             // A dial can return e.g. PermissionDenied and be excluded by
@@ -358,22 +383,23 @@ impl Schedule {
         interval: Duration,
         missed: &mut VecDeque<usize>,
     ) {
-        let slot = self.partial.get_or_init(Default::default);
         let mut delay = next_delay(interval, None);
         let target = Some(config.url.clone());
         while !missed.is_empty() && delay < interval {
-            // A new permit per round coalesces a burst even if demand
-            // arrives on both sides of the wake. No timer for idle pools.
-            let wake = Arc::new(Notify::new());
-            slot.store(Some(wake.clone()));
             let started = tokio::time::Instant::now();
-            wake.notified().await;
+            while self.partial.load(Ordering::Acquire) == WATCHING {
+                self.partial_wake.notified().await;
+            }
+            if self.partial.load(Ordering::Acquire) != REQUESTED {
+                break;
+            }
             let remaining = delay.saturating_sub(started.elapsed());
             if !remaining.is_zero() {
                 tokio::time::sleep(remaining).await;
             }
             let _guard = self.checking.lock().await;
-            if slot.load().is_none() || !Arc::ptr_eq(current, &self.members.borrow())
+            if self.partial.load(Ordering::Acquire) != REQUESTED
+                || !Arc::ptr_eq(current, &self.members.borrow())
             {
                 break;
             }
@@ -389,22 +415,24 @@ impl Schedule {
                     missed.clear();
                     break;
                 }
-                if !config
+                let Some(manager) = config
                     .proxy_manager
-                    .needs_recheck(proxy.name(), &target)
+                    .for_recheck(proxy.name(), &target)
                     .await
-                {
+                else {
                     continue;
-                }
-                if let Err(kind) = config.check_member(proxy.clone()).await
-                    && retryable(kind)
+                };
+                if let Err(error) =
+                    config.check_member(&manager, proxy.clone()).await
+                    && retryable(&error)
                 {
                     missed.push_back(index);
                 }
             }
             delay = next_delay(interval, Some(delay));
+            self.partial.store(WATCHING, Ordering::Release);
         }
-        slot.store(None);
+        self.partial.store(IDLE, Ordering::Release);
         // Leave the original timer and pending lazy demand intact.
         std::future::pending().await
     }
@@ -438,7 +466,13 @@ impl Schedule {
             };
             let (round, children) = SWEEP
                 .scope(sweep, async {
-                    let round = self.check_once(&config, &mut members).await;
+                    let round = self
+                        .check_once(
+                            &config,
+                            &mut members,
+                            next_delay(interval, None) < interval,
+                        )
+                        .await;
                     (round, SWEEP.with(|s| s.children.take()))
                 })
                 .await;
@@ -488,9 +522,7 @@ impl Schedule {
                                 &config, &snapshot, interval, &mut partial
                             ), if !partial.is_empty() => {}
                         }
-                        if let Some(slot) = self.partial.get() {
-                            slot.store(None);
-                        }
+                        self.partial.store(IDLE, Ordering::Release);
                         break;
                     }
                 }
@@ -522,13 +554,15 @@ impl Schedule {
 // current round, so replacing the member list drops unfinished probes too.
 const MAX_IN_FLIGHT: usize = 32;
 
-fn retryable(kind: ErrorKind) -> bool {
-    !matches!(
-        kind,
-        ErrorKind::InvalidInput
-            | ErrorKind::Unsupported
-            | ErrorKind::PermissionDenied
-    )
+fn retryable(error: &std::io::Error) -> bool {
+    !crate::proxy::utils::has_local_dial_error(error)
+        && !matches!(
+            error.kind(),
+            ErrorKind::InvalidInput
+                | ErrorKind::Unsupported
+                | ErrorKind::PermissionDenied
+                | ErrorKind::Interrupted
+        )
 }
 
 impl ProbeConfig {
@@ -551,21 +585,24 @@ impl ProbeConfig {
                     return Round::Blocked;
                 }
                 checks.push(async move {
-                    (index, self.check_member(proxy.clone()).await)
+                    (
+                        index,
+                        self.check_member(&self.proxy_manager, proxy.clone()).await,
+                    )
                 });
             }
             match checks.next().await {
                 Some((_, Ok(()))) => successes += 1,
-                Some((index, Err(kind))) => {
-                    // Configuration, feature and publication failures do not
-                    // establish that a remote endpoint was unreachable.
-                    if retryable(kind) {
+                Some((index, Err(error))) => {
+                    // A local dial, configuration or publication failure
+                    // does not establish that the member was unreachable.
+                    if retryable(&error) {
                         failures += 1;
                         if missed.len() < MAX_IN_FLIGHT {
                             missed.push_back(index);
                         }
                     }
-                    last_error = Some(kind);
+                    last_error = Some(error.kind());
                 }
                 None => break,
             }
@@ -594,9 +631,9 @@ impl ProbeConfig {
 
     async fn check_member(
         &self,
+        manager: &ProxyManager,
         proxy: AnyOutboundHandler,
-    ) -> Result<(), ErrorKind> {
-        let manager = &self.proxy_manager;
+    ) -> std::io::Result<()> {
         let url = &self.url;
         let timeout = self.timeout;
         let result = match self.probe {
@@ -627,12 +664,12 @@ impl ProbeConfig {
             }
             #[cfg(not(feature = "extended-health-check"))]
             HealthCheckProbe::Sse | HealthCheckProbe::Download => {
-                return Err(ErrorKind::Unsupported);
+                return Err(ErrorKind::Unsupported.into());
             }
             #[cfg(not(all(feature = "extended-health-check", feature = "ws")))]
-            HealthCheckProbe::Websocket => return Err(ErrorKind::Unsupported),
+            HealthCheckProbe::Websocket => return Err(ErrorKind::Unsupported.into()),
         };
-        result.map(|_| ()).map_err(|error| error.kind())
+        result.map(|_| ())
     }
 }
 
@@ -663,6 +700,7 @@ mod tests {
         calls: AtomicUsize,
         healthy: AtomicBool,
         failure: Option<ErrorKind>,
+        errno: Option<i32>,
         hold: bool,
         stall_after_first: bool,
         active: tokio::sync::Mutex<()>,
@@ -710,6 +748,9 @@ mod tests {
                 return Ok(Box::new(
                     crate::app::dispatcher::ChainedStreamWrapper::new(stream),
                 ));
+            }
+            if let Some(errno) = self.errno {
+                return Err(io::Error::from_raw_os_error(errno));
             }
             Err(io::Error::new(
                 self.failure.unwrap_or(ErrorKind::Other),
@@ -990,7 +1031,10 @@ mod tests {
         health.config.url = "not a valid URL".into();
         let mut members = health.inner.members.subscribe();
         assert!(matches!(
-            health.inner.check_once(&health.config, &mut members).await,
+            health
+                .inner
+                .check_once(&health.config, &mut members, false)
+                .await,
             Round::Finished(Outcome::Inconclusive)
         ));
         assert_eq!(proxy.calls(), 0);
@@ -1089,6 +1133,106 @@ mod tests {
         );
         settle().await;
         (smart, bad, good, manager)
+    }
+
+    #[cfg(any(unix, windows))]
+    #[tokio::test(start_paused = true)]
+    async fn local_dial_errors_preserve_health_and_skip_smart_rechecks() {
+        #[cfg(unix)]
+        let errors = [libc::EADDRNOTAVAIL, libc::EADDRINUSE, libc::EMFILE];
+        #[cfg(windows)]
+        let errors = [10049, 10048, 10024];
+        for errno in errors {
+            let proxy = Arc::new(CountProbe {
+                errno: Some(errno),
+                ..Default::default()
+            });
+            let good = Arc::new(CountProbe {
+                name: Some("other"),
+                healthy: AtomicBool::new(true),
+                ..Default::default()
+            });
+            let (health, _) = fixture(false, 90, proxy.clone());
+            health.update(vec![proxy.clone(), good.clone()]).await;
+            let manager = &health.config.proxy_manager;
+            let url = &health.config.url;
+            let delay = Duration::from_millis(14);
+            manager
+                .report_delay_for_url("counted", url, true, Some(delay))
+                .await;
+            let error = manager
+                .url_test(proxy.clone(), url, None)
+                .await
+                .unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(errno));
+            assert_eq!(manager.last_delay("counted").await, Some(delay));
+            health.kick_off().await;
+            settle().await;
+            health.request_smart_recovery();
+            advance(Duration::from_secs(10)).await;
+            settle().await;
+            assert_eq!((proxy.calls(), good.calls()), (2, 1));
+            assert!(manager.alive("counted").await);
+            assert_eq!(manager.delay_history("counted").await.len(), 1);
+
+            proxy.healthy.store(true, Ordering::Relaxed);
+            advance(Duration::from_secs(80)).await;
+            settle().await;
+            assert_eq!((proxy.calls(), good.calls()), (3, 2));
+            assert_eq!(manager.delay_history("counted").await.len(), 2);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn local_pressure_does_not_recover_or_accelerate_an_offline_provider() {
+        let proxy = Arc::new(CountProbe {
+            failure: Some(ErrorKind::OutOfMemory),
+            ..Default::default()
+        });
+        let (health, _) = fixture(false, 90, proxy.clone());
+        let manager = &health.config.proxy_manager;
+        manager
+            .report_delay_for_url(
+                "counted",
+                &health.config.url,
+                false,
+                Some(Duration::ZERO),
+            )
+            .await;
+        health.kick_off().await;
+        settle().await;
+        health.touch().await;
+        advance(Duration::from_secs(10)).await;
+        settle().await;
+        assert_eq!(proxy.calls(), 1);
+        assert!(!manager.alive("counted").await);
+        assert_eq!(manager.delay_history("counted").await.len(), 1);
+        proxy.healthy.store(true, Ordering::Relaxed);
+        advance(Duration::from_secs(80)).await;
+        settle().await;
+        assert_eq!(proxy.calls(), 2);
+        assert!(manager.alive("counted").await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn synthetic_address_policy_and_remote_refusal_still_mark_the_member_down()
+    {
+        for kind in [ErrorKind::AddrNotAvailable, ErrorKind::ConnectionRefused] {
+            let proxy = Arc::new(CountProbe {
+                failure: Some(kind),
+                ..Default::default()
+            });
+            let (health, _) = fixture(false, 90, proxy.clone());
+            let manager = &health.config.proxy_manager;
+            health.kick_off().await;
+            settle().await;
+            assert!(!manager.alive("counted").await);
+            proxy.healthy.store(true, Ordering::Relaxed);
+            advance(Duration::from_secs(10)).await;
+            settle().await;
+            assert!(manager.alive("counted").await);
+            assert_eq!(proxy.calls(), 2);
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -1205,6 +1349,89 @@ mod tests {
         advance(Duration::from_secs(30)).await;
         settle().await;
         assert_eq!((bad.calls(), good.calls()), (2, 2));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn smart_use_while_another_member_is_still_being_checked_is_not_lost() {
+        let bad = Arc::new(CountProbe::default());
+        let good = Arc::new(CountProbe {
+            name: Some("other"),
+            healthy: AtomicBool::new(true),
+            ..Default::default()
+        });
+        let guard = good.active.lock().await;
+        let (health, _) = fixture(true, 90, bad.clone());
+        health.update(vec![bad.clone(), good.clone()]).await;
+        health.start();
+        health.touch().await;
+        settle().await;
+        assert_eq!((bad.calls(), good.calls()), (1, 0));
+        // The failed member has published. A real connection can already
+        // observe the failure, even though the full sweep hasn't returned.
+        assert!(!health.config.proxy_manager.alive(bad.name()).await);
+        health.request_smart_recovery();
+        health.touch().await;
+        drop(guard);
+        settle().await;
+        assert_eq!((bad.calls(), good.calls()), (1, 1));
+        advance(Duration::from_secs(10)).await;
+        settle().await;
+        assert_eq!((bad.calls(), good.calls()), (2, 1));
+        // One demand cannot buy multiple attempts.
+        advance(Duration::from_secs(25)).await;
+        settle().await;
+        assert_eq!((bad.calls(), good.calls()), (2, 1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn late_smart_recheck_cannot_overwrite_a_newer_check_or_health_override() {
+        for explicit in [false, true] {
+            let bad = Arc::new(CountProbe {
+                stall_after_first: true,
+                ..Default::default()
+            });
+            let good = Arc::new(CountProbe {
+                name: Some("other"),
+                healthy: AtomicBool::new(true),
+                ..Default::default()
+            });
+            let (health, _) = fixture(false, 90, bad.clone());
+            health.update(vec![good.clone(), bad.clone()]).await;
+            health.start();
+            settle().await;
+            let manager = &health.config.proxy_manager;
+            let url = &health.config.url;
+            health.request_smart_recovery();
+            advance(Duration::from_secs(11)).await;
+            settle().await;
+            assert_eq!((bad.calls(), good.calls()), (2, 1));
+            assert!(bad.active.try_lock().is_err());
+            if explicit {
+                manager.report_alive(bad.name(), true).await;
+            } else {
+                manager
+                    .report_delay_for_url(
+                        bad.name(),
+                        url,
+                        true,
+                        Some(Duration::from_millis(17)),
+                    )
+                    .await;
+            }
+            let before = manager.delay_history_for_url(bad.name(), url).await.len();
+            advance(Duration::from_secs(6)).await;
+            settle().await;
+            assert!(bad.active.try_lock().is_ok());
+            assert!(manager.alive(bad.name()).await);
+            assert_eq!(
+                manager.delay_history_for_url(bad.name(), url).await.len(),
+                before
+            );
+            health.request_smart_recovery();
+            advance(Duration::from_secs(21)).await;
+            settle().await;
+            assert_eq!(bad.calls(), 2);
+        }
     }
 
     #[tokio::test(start_paused = true)]

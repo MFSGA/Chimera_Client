@@ -243,6 +243,12 @@ pub trait DialWithConnector {
         None
     }
 
+    /// A fixed server address, used only for matching stored Smart samples.
+    /// Dynamic and unknown endpoints cannot import earlier measurements.
+    fn fixed_endpoint(&self) -> Option<(std::borrow::Cow<'_, str>, u16)> {
+        None
+    }
+
     /// register a dialer for the outbound handler
     /// this must be called before the outbound handler is used
     async fn register_connector(&self, _: Arc<dyn RemoteConnector>) {}

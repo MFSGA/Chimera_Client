@@ -1,8 +1,9 @@
 use std::{
     collections::{HashMap, VecDeque},
+    num::NonZeroU64,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -94,6 +95,7 @@ pub struct TrafficStats {
 
 #[derive(Default)]
 struct ProxyState {
+    revision: u64,
     alive: AtomicBool,
     explicit_alive: Option<bool>,
     latest_quality: Quality,
@@ -102,6 +104,7 @@ struct ProxyState {
 
 #[derive(Default)]
 struct TargetHistory {
+    revision: u64,
     records: VecDeque<DelayHistory>,
     quality: Quality,
 }
@@ -115,10 +118,18 @@ pub struct DelayHistory {
     delay: Duration,
 }
 
+#[derive(Default)]
+struct ProbeRegistry {
+    network: AtomicU64,
+    states: RwLock<HashMap<String, ProxyState>>,
+}
+
 /// ProxyManager is the latency registry.
 #[derive(Clone)]
 pub struct ProxyManager {
-    proxy_state: Arc<RwLock<HashMap<String, ProxyState>>>,
+    // Set only on the short-lived handle for a single speculative recheck.
+    recheck_revision: Option<NonZeroU64>,
+    probes: Arc<ProbeRegistry>,
     dns_resolver: ThreadSafeDNSResolver,
     fw_mark: Option<u32>,
 }
@@ -127,7 +138,8 @@ impl ProxyManager {
     pub fn new(dns_resolver: ThreadSafeDNSResolver, fw_mark: Option<u32>) -> Self {
         Self {
             dns_resolver,
-            proxy_state: Default::default(),
+            recheck_revision: None,
+            probes: Default::default(),
             fw_mark,
         }
     }
@@ -153,7 +165,8 @@ impl ProxyManager {
     }
 
     pub async fn alive(&self, name: &str) -> bool {
-        self.proxy_state
+        self.probes
+            .states
             .read()
             .await
             .get(name)
@@ -165,7 +178,8 @@ impl ProxyManager {
         &self,
         name: &str,
     ) -> (bool, Option<Duration>) {
-        self.proxy_state
+        self.probes
+            .states
             .read()
             .await
             .get(name)
@@ -182,18 +196,25 @@ impl ProxyManager {
             })
     }
 
+    pub(crate) async fn invalidate_smart_probes(&self) {
+        // Serialize with a probe publishing its result. No subscription scan.
+        let _gate = self.probes.states.write().await;
+        self.probes.network.fetch_add(1, Ordering::AcqRel);
+    }
+
     fn smart_candidate<'a>(
         name: &'a str,
         state: Option<&ProxyState>,
         target: &Option<String>,
         now: tokio::time::Instant,
+        network: u64,
     ) -> Candidate<'a> {
         let (observed, adjusted_delay, penalty) = state
             .and_then(|s| match target {
                 Some(_) => s.delay_history.get(target).map(|h| &h.quality),
                 None => Some(&s.latest_quality),
             })
-            .map_or((None, None, 0), |quality| quality.score(now));
+            .map_or((None, None, 0), |quality| quality.score_on(network, now));
         Candidate {
             name,
             alive: state.is_none_or(|s| {
@@ -214,12 +235,13 @@ impl ProxyManager {
         name: &str,
         target: &Option<String>,
     ) -> bool {
-        let states = self.proxy_state.read().await;
+        let states = self.probes.states.read().await;
         Self::smart_candidate(
             name,
             states.get(name),
             target,
             tokio::time::Instant::now(),
+            self.probes.network.load(Ordering::Acquire),
         )
         .alive
     }
@@ -231,32 +253,41 @@ impl ProxyManager {
         proxies: &'a [AnyOutboundHandler],
         target: &Option<String>,
     ) -> ProbeSet<'a> {
-        let states = self.proxy_state.read().await;
+        let states = self.probes.states.read().await;
         let now = tokio::time::Instant::now();
+        let network = self.probes.network.load(Ordering::Acquire);
         proxies
             .iter()
             .map(|proxy| {
                 let name = proxy.name();
-                Self::smart_candidate(name, states.get(name), target, now)
+                Self::smart_candidate(name, states.get(name), target, now, network)
             })
             .collect()
     }
 
     // Recovery may only recheck a failure for the provider's own URL.
     // A newer successful check or explicit liveness override takes precedence.
-    async fn needs_recheck(&self, name: &str, target: &Option<String>) -> bool {
-        let states = self.proxy_state.read().await;
-        states.get(name).is_some_and(|s| {
-            s.explicit_alive.is_none()
-                && s.delay_history.get(target).is_some_and(|history| {
-                    history.quality.score(tokio::time::Instant::now()).0
-                        == Some(false)
-                })
+    async fn for_recheck(
+        &self,
+        name: &str,
+        target: &Option<String>,
+    ) -> Option<Self> {
+        let states = self.probes.states.read().await;
+        let state = states.get(name)?;
+        let history = state.delay_history.get(target)?;
+        if state.explicit_alive.is_some()
+            || history.quality.score(tokio::time::Instant::now()).0 != Some(false)
+        {
+            return None;
+        }
+        Some(Self {
+            recheck_revision: Some(NonZeroU64::new(history.revision)?),
+            ..self.clone()
         })
     }
 
     pub async fn report_alive(&self, name: &str, alive: bool) {
-        let mut states = self.proxy_state.write().await;
+        let mut states = self.probes.states.write().await;
         let state = states.entry(name.to_owned()).or_default();
         state.alive.store(alive, Ordering::Relaxed);
         state.explicit_alive = Some(alive);
@@ -264,7 +295,8 @@ impl ProxyManager {
 
     pub async fn delay_history(&self, name: &str) -> Vec<DelayHistory> {
         let mut history: Vec<_> = self
-            .proxy_state
+            .probes
+            .states
             .read()
             .await
             .get(name)
@@ -285,7 +317,8 @@ impl ProxyManager {
         name: &str,
         url: &str,
     ) -> Vec<DelayHistory> {
-        self.proxy_state
+        self.probes
+            .states
             .read()
             .await
             .get(name)
@@ -305,7 +338,8 @@ impl ProxyManager {
         alive: bool,
         delay: Option<Duration>,
     ) {
-        self.report_delay_for_target(name, None, alive, delay).await;
+        self.report_delay_for_target(name, None, alive, delay, None)
+            .await;
     }
 
     pub async fn report_delay_for_url(
@@ -315,7 +349,7 @@ impl ProxyManager {
         alive: bool,
         delay: Option<Duration>,
     ) {
-        self.report_delay_for_target(name, Some(url.to_owned()), alive, delay)
+        self.report_delay_for_target(name, Some(url.to_owned()), alive, delay, None)
             .await;
     }
 
@@ -325,16 +359,37 @@ impl ProxyManager {
         url: Option<String>,
         alive: bool,
         delay: Option<Duration>,
-    ) {
-        let mut states = self.proxy_state.write().await;
+        expected: Option<u64>,
+    ) -> bool {
+        let mut states = self.probes.states.write().await;
+        let network = self.probes.network.load(Ordering::Acquire);
+        if expected.is_some_and(|epoch| epoch != network) {
+            return false;
+        }
         let state = states.entry(name.to_owned()).or_default();
+        // An API delay check need not take the provider's sweep mutex.
+        // Check again under the publication lock, including after eviction.
+        if let Some(expected) = self.recheck_revision
+            && (state.explicit_alive.is_some()
+                || state
+                    .delay_history
+                    .get(&url)
+                    .is_none_or(|h| h.revision != expected.get()))
+        {
+            return false;
+        }
         state.alive.store(alive, Ordering::Relaxed);
 
         state.explicit_alive = None;
+        state.revision = state.revision.wrapping_add(1).max(1);
         let history = state.delay_history.entry(url.clone()).or_default();
-        history
-            .quality
-            .observe(alive, delay, tokio::time::Instant::now());
+        history.revision = state.revision;
+        history.quality.observe_on(
+            network,
+            alive,
+            delay,
+            tokio::time::Instant::now(),
+        );
         state.latest_quality = history.quality;
         if let Some(delay) = delay {
             history.records.push_back(DelayHistory {
@@ -359,6 +414,7 @@ impl ProxyManager {
                 state.delay_history.remove(&key);
             }
         }
+        true
     }
 
     pub async fn check(
@@ -647,10 +703,32 @@ impl ProxyManager {
                 "probe owner is not active",
             ));
         }
+        let network = self.probes.network.load(Ordering::Acquire);
         let result = PROBING.scope((), probe).await;
+        // Surface the original error to the caller, without overwriting a
+        // previous result, manual override or an in-flight recheck revision.
+        if result
+            .as_ref()
+            .is_err_and(crate::proxy::utils::has_local_dial_error)
+        {
+            return result;
+        }
         let delay = result.as_ref().map_or(Duration::ZERO, |(delay, _)| *delay);
-        self.report_delay_for_url(name, url, result.is_ok(), Some(delay))
-            .await;
+        if !self
+            .report_delay_for_target(
+                name,
+                Some(url.to_owned()),
+                result.is_ok(),
+                Some(delay),
+                Some(network),
+            )
+            .await
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "probe superseded by a newer observation",
+            ));
+        }
         result
     }
 
@@ -1020,6 +1098,95 @@ mod tests {
         let manager = ProxyManager::new(resolver, None);
         let outbound = Arc::new(direct::Handler::new(PROXY_DIRECT));
         (manager, outbound)
+    }
+
+    #[tokio::test]
+    async fn speculative_recheck_requires_the_same_failed_target_revision() {
+        let (manager, _) = direct_manager();
+        let url = "http://probe.example/";
+        let target = Some(url.to_owned());
+        let delay = Duration::from_millis(3);
+        let latest_failure =
+            || manager.report_delay_for_url(PROXY_DIRECT, url, false, None);
+        latest_failure().await;
+        let recheck = manager.for_recheck(PROXY_DIRECT, &target).await.unwrap();
+        let late = recheck
+            .record_probe(PROXY_DIRECT, url, async {
+                latest_failure().await;
+                Ok((delay, delay))
+            })
+            .await;
+        assert_eq!(late.unwrap_err().kind(), std::io::ErrorKind::Interrupted);
+        assert!(!manager.smart_member_alive(PROXY_DIRECT, &target).await);
+        let recheck = manager.for_recheck(PROXY_DIRECT, &target).await.unwrap();
+        recheck
+            .record_probe(PROXY_DIRECT, url, async {
+                manager
+                    .report_delay_for_url(
+                        PROXY_DIRECT,
+                        "http://other.example/",
+                        false,
+                        None,
+                    )
+                    .await;
+                Ok((delay, delay))
+            })
+            .await
+            .unwrap();
+        assert!(manager.smart_member_alive(PROXY_DIRECT, &target).await);
+        assert_eq!(
+            manager.delay_history_for_url(PROXY_DIRECT, url).await.len(),
+            1
+        );
+        assert!(manager.for_recheck(PROXY_DIRECT, &target).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn probes_cannot_publish_to_a_new_network_or_blend_delays_across_it() {
+        let (manager, proxy) = direct_manager();
+        let url = "http://probe.example/";
+        let target = Some(url.to_owned());
+        let samples = [proxy];
+        manager
+            .report_delay_for_url(
+                PROXY_DIRECT,
+                url,
+                true,
+                Some(Duration::from_millis(400)),
+            )
+            .await;
+        let result = manager
+            .record_probe(PROXY_DIRECT, url, async {
+                manager.invalidate_smart_probes().await;
+                Err(std::io::ErrorKind::ConnectionRefused.into())
+            })
+            .await;
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::Interrupted);
+        assert!(manager.alive(PROXY_DIRECT).await);
+        let first = manager.smart_candidates(&samples, &target).await;
+        assert_eq!(first.members[0].adjusted_delay, None);
+        assert_eq!(manager.delay_history(PROXY_DIRECT).await.len(), 1);
+        let fresh = Duration::from_millis(7);
+        manager
+            .report_delay_for_url(PROXY_DIRECT, url, true, Some(fresh))
+            .await;
+        let after = manager.smart_candidates(&samples, &target).await;
+        assert_eq!(after.members[0].adjusted_delay, Some(fresh));
+        manager
+            .report_delay_for_url(PROXY_DIRECT, url, false, None)
+            .await;
+        let result = manager
+            .record_probe(PROXY_DIRECT, url, async {
+                manager.invalidate_smart_probes().await;
+                Ok((fresh, fresh))
+            })
+            .await;
+        assert!(result.is_err());
+        assert!(!manager.smart_member_alive(PROXY_DIRECT, &target).await);
+        manager
+            .report_delay_for_url(PROXY_DIRECT, url, true, Some(fresh))
+            .await;
+        assert!(manager.smart_member_alive(PROXY_DIRECT, &target).await);
     }
 
     #[tokio::test]

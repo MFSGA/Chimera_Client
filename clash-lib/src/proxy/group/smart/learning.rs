@@ -1,9 +1,17 @@
 //! Passive, short-lived observations. Each Smart instance owns two independent
 //! lanes. Only a completed business dial can insert a sample.
+mod identity;
+mod memory;
+mod state;
+
+pub(crate) use memory::Memory;
 use std::{
     hash::{BuildHasher, RandomState},
     io::ErrorKind,
-    sync::{Arc, Mutex, Weak},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -16,7 +24,10 @@ use super::{
     stats::SiteStats,
 };
 use crate::{
-    app::runtime_state::{DecisionContext, DecisionVersions, RuntimeStatus},
+    app::{
+        flow::InterfaceKind,
+        runtime_state::{DecisionContext, DecisionVersions, RuntimeStatus},
+    },
     proxy::{AnyOutboundHandler, OutboundHandler},
     session::{Session, SocksAddr},
 };
@@ -24,6 +35,49 @@ use crate::{
 const CAPACITY: usize = 32;
 const FRESH_FOR: Duration = Duration::from_secs(300);
 const FAILURE_WINDOW: Duration = Duration::from_secs(30);
+
+// Only the read-only decision endpoint inspects storage status. The
+// business path need not read it, take a bank lock or fetch a snapshot.
+#[derive(Clone, Default)]
+pub(super) struct Context {
+    primary: Option<Arc<Mutex<InterfaceKind>>>,
+    enabled: bool,
+    write_failed: Option<Arc<AtomicBool>>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Summary {
+    environment: &'static str,
+    primary_interface_kind: InterfaceKind,
+    persistence: &'static str,
+}
+
+impl Context {
+    pub(super) fn summary(&self) -> Summary {
+        let persistence = match &self.write_failed {
+            _ if self.primary.is_none() => "memoryOnly",
+            _ if !self.enabled => "disabled",
+            None => "unavailable",
+            Some(flag) if flag.load(Ordering::Acquire) => "retryPending",
+            Some(_) => "enabled",
+        };
+        Summary {
+            environment: if self.primary.is_some() {
+                "identified"
+            } else {
+                "temporary"
+            },
+            primary_interface_kind: self
+                .primary
+                .as_ref()
+                .map_or(InterfaceKind::Unknown, |kind| {
+                    *kind.lock().unwrap_or_else(|e| e.into_inner())
+                }),
+            persistence,
+        }
+    }
+}
 
 /// A read-only view of the bounded outcome window, never a lifetime total.
 #[derive(Clone, Copy, serde::Serialize)]
@@ -34,10 +88,23 @@ pub(super) struct Recent {
     delay_samples: usize,
     adjusted_dial_ms: Option<u64>,
     penalty_remaining_ms: Option<u64>,
+    #[serde(flatten)]
+    restored: Option<Restored>,
 }
 
-#[derive(Default)]
+// Restored observations form a prefix of each rolling window. A new
+// business result evicts the oldest entry only when that window is full.
+#[derive(Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Restored {
+    restored_from: state::Origin,
+    restored_outcomes: u8,
+    restored_delay_samples: u8,
+}
+
+#[derive(Clone, Default)]
 struct Quality {
+    restored: Option<Restored>,
     updated: Option<Instant>,
     last_failure: Option<Instant>,
     last_success: Option<Instant>,
@@ -63,7 +130,18 @@ impl Quality {
         } else {
             self.stats.success_history.as_slice()
         };
+        let restored = self.restored.and_then(|mut samples| {
+            if !has_latency {
+                samples.restored_delay_samples = 0;
+            }
+            if outcomes.is_empty() {
+                samples.restored_outcomes = 0;
+            }
+            (samples.restored_outcomes > 0 || samples.restored_delay_samples > 0)
+                .then_some(samples)
+        });
         Some(Recent {
+            restored,
             outcomes: outcomes.len(),
             failures: outcomes.iter().filter(|&&success| !success).count(),
             delay_samples: if has_latency {
@@ -83,9 +161,15 @@ impl Quality {
 
     fn forgive(&mut self) {
         self.last_failure = None;
+        // A different site can trigger a checkpoint before we see another
+        // result. Keep updated == max(success, failure) without renewing it.
+        self.updated = self.last_success;
         self.penalty = ProxyPenalty::default();
         self.penalized = false;
         self.stats.success_history.clear();
+        if let Some(saved) = &mut self.restored {
+            saved.restored_outcomes = 0;
+        }
     }
 
     fn record(&mut self, delay: Option<Duration>, now: Instant) {
@@ -94,13 +178,29 @@ impl Quality {
         let now = now.max(previous);
         let elapsed = now.duration_since(previous);
         if elapsed >= FRESH_FOR {
+            // Older clean histories contribute at most two real latencies.
+            // Two fresh successes are still required before they can score.
+            let seed = delay.and_then(|_| self.seed(now));
             *self = Self::default();
+            if let Some((source, samples)) = seed {
+                self.stats.delay_history.extend(samples);
+                self.restored = Some(Restored {
+                    restored_from: source,
+                    restored_outcomes: 0,
+                    restored_delay_samples: 2,
+                });
+            }
         } else if let Some(failure) = self.last_failure {
             if now.duration_since(failure) >= FAILURE_WINDOW {
                 self.forgive();
             } else {
                 self.penalty.decay(elapsed);
             }
+        }
+        if let Some(saved) = &mut self.restored
+            && self.stats.success_history.is_full()
+        {
+            saved.restored_outcomes = saved.restored_outcomes.saturating_sub(1);
         }
         self.updated = Some(now);
         if let Some(delay) = delay {
@@ -109,6 +209,14 @@ impl Quality {
                 .is_some_and(|t| now.duration_since(t) >= FRESH_FOR)
             {
                 self.stats.delay_history.clear();
+                if let Some(saved) = &mut self.restored {
+                    saved.restored_delay_samples = 0;
+                }
+            } else if let Some(saved) = &mut self.restored
+                && self.stats.delay_history.is_full()
+            {
+                saved.restored_delay_samples =
+                    saved.restored_delay_samples.saturating_sub(1);
             }
             self.last_success = Some(now);
             let ms = delay.as_millis().min(u16::MAX as u128) as u16;
@@ -185,6 +293,7 @@ impl Quality {
     }
 }
 
+#[derive(Clone)]
 struct Entry {
     index: usize,
     member: Weak<dyn OutboundHandler>,
@@ -195,7 +304,17 @@ struct Entry {
 /// 624b4265 smart/state.rs (Apache-2.0). The two keys in the upstream
 /// implementation coincide for an IP literal. Use exactly one logical
 /// target here. A locally resolved IP may be shared or never dialed.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    serde::Deserialize,
+    serde::Serialize,
+)]
 pub(super) enum Site {
     Domain(u64),
     Ip(u64),
@@ -211,7 +330,7 @@ impl Site {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Window {
     entries: Vec<Entry>,
     // Slot in this window, not a name that could be reused by another provider.
@@ -273,6 +392,7 @@ const SITE_MEMBERS: usize = 8;
 
 #[derive(Default)]
 struct Windows {
+    dirty: bool,
     // Keep the unscoped /proxies and group preview compatible. Never
     // consult this aggregate while routing a specific destination.
     group: Window,
@@ -283,22 +403,40 @@ struct Windows {
 pub(super) struct History {
     windows: Mutex<Windows>,
     hasher: RandomState,
+    scope: Option<identity::Scope>,
 }
 
 impl History {
+    pub(super) fn scoped(&self) -> bool {
+        self.scope.is_some()
+    }
+
+    fn fingerprint(&self, bytes: &[u8]) -> u64 {
+        match self.scope {
+            Some(scope) => scope.site(bytes),
+            None => self.hasher.hash_one(bytes),
+        }
+    }
+
+    fn ip_site(&self, ip: std::net::IpAddr) -> Site {
+        Site::Ip(match ip.to_canonical() {
+            std::net::IpAddr::V4(ip) => self.fingerprint(&ip.octets()),
+            std::net::IpAddr::V6(ip) => self.fingerprint(&ip.octets()),
+        })
+    }
+
     // A keyed, lane-local fingerprint avoids retaining user destinations.
     // No lookup, heap allocation or storage on a cold preview.
     pub(super) fn site(&self, session: Option<&Session>) -> Option<Site> {
         let dest = &session?.destination;
         if let Some(ip) = dest.ip() {
-            let ip = ip.to_canonical();
-            return (!ip.is_unspecified() || dest.port() != 0)
-                .then(|| Site::Ip(self.hasher.hash_one(ip)));
+            return (!ip.to_canonical().is_unspecified() || dest.port() != 0)
+                .then(|| self.ip_site(ip));
         }
         let name = dest.domain()?;
         let name = if let Some(trimmed) = name.strip_suffix('.') {
             if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
-                return Some(Site::Ip(self.hasher.hash_one(ip.to_canonical())));
+                return Some(self.ip_site(ip));
             }
             trimmed
         } else {
@@ -312,9 +450,9 @@ impl History {
             let lower = &mut bytes[..name.len()];
             lower.copy_from_slice(name.as_bytes());
             lower.make_ascii_lowercase();
-            Some(Site::Domain(self.hasher.hash_one(&*lower)))
+            Some(Site::Domain(self.fingerprint(lower)))
         } else {
-            Some(Site::Domain(self.hasher.hash_one(name.as_bytes())))
+            Some(Site::Domain(self.fingerprint(name.as_bytes())))
         }
     }
 
@@ -387,6 +525,7 @@ impl Ticket {
             .windows
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        windows.dirty = true;
         windows.group.record(&self, delay, now, CAPACITY);
         if let Some(site) = self.site {
             let sites = windows
@@ -480,7 +619,7 @@ impl Feedback {
         // Protocol errors, local resource failures and policy denials
         // must not all become node failures just because they use Other.
         // A timeout may be DNS or path planning, not a dial.
-        if crate::proxy::utils::has_local_resource_error(error) {
+        if crate::proxy::utils::has_local_dial_error(error) {
             return;
         }
         let attributable = match error.kind() {
@@ -835,6 +974,39 @@ mod tests {
         assert!(q.stats.delay_history.is_empty());
         assert_eq!(q.stats.success_history.as_slice(), [false]);
         assert_eq!(score(q, later), candidate());
+    }
+
+    #[test]
+    fn only_unambiguous_refusals_train_the_failure_window() {
+        use crate::proxy::utils::ProxyEndpointConnectError;
+
+        let history = Arc::new(History::default());
+        let proxy = node();
+        let mut feedback = Feedback::default();
+        feedback.push(history.ticket(None, 0, &proxy));
+        let refuse_after = |first| {
+            feedback
+                .clone()
+                .failure(&ProxyEndpointConnectError::refusal_after_for_test(&first));
+        };
+        refuse_after(ErrorKind::OutOfMemory.into());
+        #[cfg(unix)]
+        refuse_after(std::io::Error::from_raw_os_error(libc::EADDRNOTAVAIL));
+        #[cfg(windows)]
+        refuse_after(std::io::Error::from_raw_os_error(10049));
+        assert!(history.windows.lock().unwrap().group.entries.is_empty());
+
+        refuse_after(ErrorKind::ConnectionRefused.into());
+        let windows = history.windows.lock().unwrap();
+        assert_eq!(windows.group.entries.len(), 1);
+        assert_eq!(
+            windows.group.entries[0]
+                .quality
+                .stats
+                .success_history
+                .as_slice(),
+            [false]
+        );
     }
 
     #[test]

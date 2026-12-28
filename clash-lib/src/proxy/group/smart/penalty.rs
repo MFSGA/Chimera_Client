@@ -36,6 +36,12 @@ impl ProxyPenalty {
         self.value
     }
 
+    pub(super) fn from_saved(value: f64) -> Option<Self> {
+        (0.0..=MAX_PENALTY)
+            .contains(&value)
+            .then_some(Self { value })
+    }
+
     /// Increase penalty exponentially after a failure
     ///
     /// Penalty grows more severely with consecutive failures to quickly

@@ -179,6 +179,24 @@ Member names and the previous selection are read-only labels. Preserve their
 full identity even if they exceed 256 UTF-8 bytes. The 256-byte limit still
 applies to group names in the catalog and active comparison selections.
 
+With `smartMemory`, an optional `learning` object distinguishes `identified`
+from `temporary` environments. `primaryInterfaceKind` uses the existing
+interface classification. Conflicting or missing evidence yields `unknown`.
+Temporary lanes always use `unknown` and `persistence: memoryOnly`. Identified
+lanes report `enabled`, `disabled`, `unavailable` (cache could not be read), or
+`retryPending` (last save failed). Enabled indicates configuration and
+availability. Durability depends on the next successful checkpoint.
+
+Only candidates with retained observations expose `recent.restoredFrom`
+(`cache` after a restart or reload, `networkReturn` on a live return).
+`restoredOutcomes` and `restoredDelaySamples` are the portions of `outcomes`
+and `delaySamples` from that source, each bounded by its own rolling window.
+A delay can be retained without an outcome. When both counts reach zero
+all three fields disappear. Restored observations do not prove current
+reachability. The report shows only fixed labels and candidate counts.
+No interface name, network key, cache path or raw error is exported here.
+Older cores omit these extensions.
+
 The optional `explanation` summarizes the predicted choice. It is null
 when there is no choice. Candidate `position` and the positions in the
 explanation are one-based indices in provider order, independent of display

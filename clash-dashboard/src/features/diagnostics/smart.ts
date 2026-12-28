@@ -1,3 +1,4 @@
+import { isPreferenceInterface, phaseLabel } from '../network/networkUtils.ts';
 import { isFlowId } from '../../lib/flowId.ts';
 import { uniqueNames, validDisplayName, validName } from './probeScope.ts';
 
@@ -15,7 +16,22 @@ const candidateReasons = {
   within_tolerance: 'Within tolerance', provider_order: 'Tied, later in provider order', delay: 'Higher delay',
 };
 export type Transport = 'tcp' | 'udp';
+const persistenceLabels = {
+  enabled: 'History cache on',
+  disabled: 'History cache off',
+  memoryOnly: 'Temporary history',
+  unavailable: 'Cache unavailable · Using memory',
+  retryPending: 'Save failed · Retry pending',
+};
+interface Learning {
+  environment: 'temporary' | 'identified';
+  primaryInterfaceKind: string;
+  persistence: keyof typeof persistenceLabels;
+}
 interface Recent {
+  restoredFrom?: 'cache' | 'networkReturn';
+  restoredOutcomes?: number;
+  restoredDelaySamples?: number;
   outcomes: number;
   failures: number;
   delaySamples: number;
@@ -37,6 +53,7 @@ interface Candidate {
   recent: Recent | null;
 }
 export interface SmartDecision {
+  learning?: Learning;
   scope?: Scope;
   explanation?: SmartChoice | null;
   schemaVersion: 1;
@@ -67,7 +84,40 @@ export function isSmartCatalog(value: unknown, instance: string): value is Smart
 
 const count = (n: unknown): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0;
 const nullable = (n: unknown) => n === null || count(n);
-function validCandidate(c: Candidate) {
+function validLearning(l: Learning | undefined) {
+  if (l === undefined) return true;
+  if (l?.environment === 'temporary') return l.primaryInterfaceKind === 'unknown' && l.persistence === 'memoryOnly';
+  return l?.environment === 'identified' && typeof l.primaryInterfaceKind === 'string'
+    && (l.primaryInterfaceKind === 'unknown' || isPreferenceInterface(l.primaryInterfaceKind))
+    && typeof l.persistence === 'string' && l.persistence !== 'memoryOnly' && Object.hasOwn(persistenceLabels, l.persistence);
+}
+
+function validRestoration(r: Recent, learning: Learning | undefined) {
+  if (r.restoredFrom === undefined) return r.restoredOutcomes === undefined && r.restoredDelaySamples === undefined;
+  return learning?.environment === 'identified'
+    && (r.restoredFrom === 'networkReturn' || (r.restoredFrom === 'cache'
+      && (learning.persistence === 'enabled' || learning.persistence === 'retryPending')))
+    && count(r.restoredOutcomes) && r.restoredOutcomes <= r.outcomes && r.outcomes <= 10
+    && count(r.restoredDelaySamples) && r.restoredDelaySamples <= r.delaySamples && r.delaySamples <= 10
+    && r.restoredOutcomes + r.restoredDelaySamples > 0;
+}
+
+export function learningText(l: Learning) {
+  if (!validLearning(l)) return '';
+  if (l.environment === 'temporary') return 'Temporary history · Network unidentified';
+  const network = l.primaryInterfaceKind === 'unknown' ? 'Network identified' : phaseLabel(l.primaryInterfaceKind);
+  return network + ' · ' + persistenceLabels[l.persistence];
+}
+
+export function restoredText(r: Recent) {
+  const from = r.restoredFrom === 'networkReturn' ? 'Same network' : 'From cache';
+  const parts = [from];
+  if (r.restoredOutcomes) parts.push(r.restoredOutcomes + (r.restoredOutcomes === 1 ? ' outcome' : ' outcomes'));
+  if (r.restoredDelaySamples) parts.push(r.restoredDelaySamples + (r.restoredDelaySamples === 1 ? ' delay sample' : ' delay samples'));
+  return parts.join(' · ');
+}
+
+function validCandidate(c: Candidate, learning: Learning | undefined) {
   const r = c?.recent;
   return validDisplayName(c?.name) && typeof c.reason === 'string' && Object.hasOwn(candidateReasons, c.reason)
     && [c.alive, c.eligible, c.nested].every(v => typeof v === 'boolean')
@@ -75,7 +125,7 @@ function validCandidate(c: Candidate) {
     && nullable(c.probeDelayMs) && nullable(c.adjustedDelayMs)
     && validPenaltySource(c.penaltySource, c.probePenalty, c.penalty, c.probeDelayMs, c.adjustedDelayMs)
     && (r === null || (count(r?.outcomes) && count(r.failures) && r.failures <= r.outcomes && count(r.delaySamples)
-      && nullable(r.adjustedDialMs) && nullable(r.penaltyRemainingMs)));
+      && nullable(r.adjustedDialMs) && nullable(r.penaltyRemainingMs) && validRestoration(r, learning)));
 }
 
 export function isDecision(value: unknown, instance: string, group: string, network: Transport,
@@ -85,7 +135,8 @@ export function isDecision(value: unknown, instance: string, group: string, netw
     || !validName(group) || d.network !== network || typeof d.reason !== 'string' || !Object.hasOwn(reasons, d.reason)
     || !count(d.toleranceMs) || !count(d.total) || (d.previous !== null && !validDisplayName(d.previous))
     || !Array.isArray(d.candidates) || d.candidates.length !== Math.min(d.total, 128)
-    || d.truncated !== (d.total > 128) || !d.candidates.every(validCandidate)
+    || d.truncated !== (d.total > 128) || !validLearning(d.learning)
+    || !d.candidates.every(c => validCandidate(c, d.learning))
     || new Set(d.candidates.map(c => c.name)).size !== d.candidates.length) return false;
   if ((scope !== 'group' && scope !== 'domain' && scope !== 'ip') || (d.scope ?? 'group') !== scope
     || !matchesExplanation(d)) return false;
@@ -252,7 +303,7 @@ function matchesExplanation(d: SmartDecision) {
 // Verify every field interpolated into shared text independently of the UI.
 export function reportableDecision(d: SmartDecision, instance: string) {
   if (d.instanceId !== instance || (d.network !== 'tcp' && d.network !== 'udp')) return false;
-  if (d.scope !== undefined || d.explanation !== undefined) {
+  if (d.scope !== undefined || d.explanation !== undefined || d.learning !== undefined) {
     return isDecision(d, instance, d.group, d.network, d.scope);
   }
   return count(d.total) && count(d.toleranceMs) && typeof d.reason === 'string' && Object.hasOwn(reasons, d.reason)
