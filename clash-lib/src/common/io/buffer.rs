@@ -36,6 +36,16 @@ impl From<usize> for RelayBufferSize {
 }
 
 impl RelayBufferSize {
+    pub(super) fn validate(self) -> io::Result<Self> {
+        if matches!(self, Self::Fixed(0)) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "empty relay buffer",
+            ));
+        }
+        Ok(self)
+    }
+
     #[cfg(feature = "hysteria")]
     pub(super) fn limit(self) -> usize {
         match self {
@@ -94,12 +104,7 @@ pub(super) struct CopyBuffer {
 
 impl CopyBuffer {
     pub fn new_with_capacity(size: usize) -> io::Result<Self> {
-        if size == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "empty relay buffer",
-            ));
-        }
+        RelayBufferSize::Fixed(size).validate()?;
         let pooled = is_pooled(size);
         let buf = if pooled {
             Box::default()

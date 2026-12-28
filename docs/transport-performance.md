@@ -435,3 +435,124 @@ cargo clippy --offline --locked -p clash-lib --all-targets --all-features -- -D 
 按顺序通过 123、8、75 项及 Clippy。对动态规则和网卡变化使用确定性用例，未切换真实网卡。
 SS 来源验证范围为正常回显、地址编解码和首包计数。保留了既有的未匹配域名回复回退逻辑，
 尚未保证多目标并发时能还原任意无对应关系的来源。
+
+#### 重载时 Controller 与配置版本一起生效
+
+在单独的候选 Controller 端口上发出真实 HTTP 请求，同时占用新 SOCKS 入站端口，
+旧实现在拒绝重载前已返回候选诊断。沿用本项目 DNS 的发布机制，TCP、Unix 套接字与 Windows
+命名管道均先完成绑定和就绪检查，等数据面及配置版本提交后才开始服务。失败时原有的取消
+分支会释放监听器与等待中的请求。首次启动及恢复旧 Controller 仍直接服务，无逐请求检查。
+
+```sh
+cargo test --locked --offline -p clash-lib --test connection_chain_tests -- compiled_routing_and_explanations_follow_the_committed_reload_only --exact
+cargo test --locked --offline -p clash-lib --lib -- app::api::runner:: app::api::ipc:: runtime::tests:: --test-threads=2
+cargo test --offline --locked -p clash-lib --test api_smoke_tests --test api_resource_tests --test connection_chain_tests --test api_reload_tests -- --test-threads=1
+cargo test --locked --offline -p clash-lib --lib -- app::api::ipc::tests::staged_ipc_queues_requests_until_publication --exact
+cargo clippy --offline --locked -p clash-lib --all-targets --all-features -- -D warnings
+```
+
+原先失败的并发读回归通过，另有 55 项单测、38 项集成及 Clippy 通过。Unix IPC 实测在仅允许
+IP 回环的隔离环境首次被拒，补充仅允许本次临时目录下的 Unix 套接字后通过。验证了排队请求
+在发布前无响应、发布后有响应。Windows 命名管道仅核对了调用路径。
+
+#### 回环目的地与硬性接口约束
+
+参考 clash-rs `binding_for` 对自动探测与指定接口的区分。Chimera 的显式接口约束更严格。
+原先指定物理接口仍可为回环目的地创建未绑定套接字，已用合成接口复现。
+普通连接、健康检查与 HTTP 下载只将指定的接口视为硬约束。自动出口由套接字层按实际目的地选择，
+不将回环送往物理默认出口。通过已有的同一次网卡枚举验证回环地址族与索引，普通出口选择
+继续排除回环地址。为本地地址指定不兼容网卡时，TCP 与有明确目的地提示的 UDP 拒绝创建该路径。
+IPv4 映射地址按实际地址识别。保留宿主的保护回调，Windows 内置的自动网卡选择单独处理。
+
+原测试用编号为零的虚拟接口，改用真实回环接口并补足双栈解析器的 IPv6 预期。
+三项源地址及备选路径测试从无 TUN 组合扩展到默认构建。增加了同名接口换号、物理绑定与
+通配 hosts 覆盖节点域名的回归。主解析器真实拨号命中静态 hosts 时优先使用它，
+移除映射后才查询专用节点 DNS。独立引导解析器不继承该表。
+
+```sh
+cargo test --locked --offline -p clash-lib --lib -- proxy::utils::socket_helpers:: proxy::utils::proxy_connector::direct_connector:: proxy::direct:: app::net:: static_hosts_ proxy::utils::platform:: app::remote_content_manager:: common::http:: --test-threads=2
+cargo test --locked --offline -p clash-lib --no-default-features --lib -- proxy::utils::socket_helpers:: proxy::utils::proxy_connector::direct_connector:: proxy::direct:: app::net:: static_hosts_ proxy::utils::platform:: app::remote_content_manager:: common::http:: --test-threads=2
+cargo test --offline --locked -p clash-lib --test dns_config_tests --test socket_protection_guard_tests --test direct_udp_integration_tests --test api_probe_tests --test connection_chain_tests -- --test-threads=1
+cargo clippy --offline --locked -p clash-lib --all-targets --all-features -- -D warnings
+```
+
+按顺序通过 186、170、92 项及 Clippy。实际绑定与本地回包在 macOS 验证。Windows 内置保护器的
+选择条件由离线测试覆盖，未运行 Windows 或 Android 原生网络调用。
+
+#### TCP 原生转发的容量校验
+
+`copy_bidirectional_with_report_standard` 在选择 Linux splice 前复用缓冲区的参数校验。
+两个静默的真实回环 TCP 对端保持连接，零容量须立即得到 `InvalidInput`，不得等待首包。
+
+```sh
+cargo test --offline --locked -p clash-lib --lib -- common::io:: --test-threads=2
+cargo test --offline --locked -p clash-lib --no-default-features --lib -- common::io:: --test-threads=2
+cargo test --offline --locked -p clash-lib --all-features --lib -- common::io:: app::dispatcher:: --test-threads=2
+cargo clippy --offline --locked -p clash-lib --all-targets --all-features -- -D warnings
+```
+
+默认和最小组合各 22 项通过，全功能含 Dispatcher 92 项通过，Clippy 通过。
+本机核对了共享入口和原生 TCP 流形态，未执行 Linux 内核 splice。
+
+本节各项补充修复可按提交逐项撤回。整批回退先按逆序撤回本节，再按 5.5 至 5.1 撤回并重建前端。
+5.1 至 5.5 的对照采样对应各阶段的代码，最终提交复测单列，不能将不同批次的最佳值拼成一轮。
+
+#### Windows 已连接管道的退出
+
+在 `ad89fc3e` 基础上，将 NamedPipe 每条连接的 Hyper 服务抽成同一段可在内存双工流上验证的实现。
+旧逻辑在监听器退出后仍能沿 HTTP/1.1 长连接返回旧规则，且完成重载应答后连接不退出。
+监听器现在负责通知所有接受的连接退出，禁止再次调度已缓冲的请求。允许进行中的
+`PUT /configs` 完成并返回 204，避免重载等待自己退出。保留 HTTP 升级与 WebSocket 路径重写。
+
+```sh
+cargo test --offline --locked -p clash-lib --lib -- app::api::ipc::pipe_connection_tests:: --test-threads=1
+cargo test --offline --locked -p clash-lib --no-default-features --lib -- app::api::ipc::pipe_connection_tests:: --test-threads=1
+cargo test --offline --locked -p clash-lib --all-features --lib -- app::api::ipc:: app::api::runner:: --test-threads=2
+cargo clippy --offline --locked -p clash-lib --all-targets --all-features -- -D warnings
+cargo test --locked --offline -p clash-lib --test connection_chain_tests -- compiled_routing_and_explanations_follow_the_committed_reload_only --exact
+```
+
+前两项回归已先复现失败，额外覆盖同一次写入中连续提交重载与读取请求。
+默认与最小组合各通过 3 项，全部功能下 16 项通过，Clippy 及真实 HTTP 重载集成回归通过。
+双工流测试覆盖共用的 HTTP 服务，未执行 Windows 系统命名管道的建管、重绑与服务进程测试。
+回退时先撤回这项改动，再按前述顺序操作。
+
+#### macOS 双栈 UDP 的临时端口
+
+在 `b3883ae7` 上以 clash-rs 作为本地 Shadowsocks 服务端时，48 组关联中有 1 组目标端
+对 3 个编号各收到一次，客户端却没收到回包。该轮没有记录端口，随后 576 次重测没有复现。
+以下压力实验能复现相同现象，不足以认定最初那一轮也是同一原因。
+
+在 macOS 27 arm64 上先保持 192 个由测试程序自己申请的 IPv4 通配 UDP 套接字。
+另起 SOCKS5 关联，每个发送三个带独立标记的报文到 IPv4 回环地址，逐个校验接收者。
+当一个新的双栈套接字直接绑定 `[::]:0` 时，系统可能选中已有 `0.0.0.0` 套接字的端口。
+此时三个回包都会交给在先的 IPv4 套接字。三轮各 160 个关联中，开启 IPv6 的 Chimera DIRECT
+有 3 组、clash-rs DIRECT 有 5 组发生该现象。通过 clash-rs 服务端中转出现 5 组。
+关闭 IPv6 的 Chimera DIRECT、meow-rs DIRECT、经 meow-rs 服务端中转均未观察到冲突。
+这组附加负载用于验证机制，不代表日常丢包率。
+
+核对 clash-rs `proxy/utils/socket_helpers.rs` 的未指定目标双栈绑定和 meow-rs
+`meow-proxy/src/direct.rs` 的分地址族选择。此处沿用 Chimera 与 clash-rs 的单套接字、
+多目标语义，不按首包固定地址族。仅对 macOS 的共享双栈 DIRECT 套接字，用现有 socket2
+临时保留 IPv4 空闲端口，在保留期间把双栈套接字绑定到同一端口。若 IPv6 端口已被占用，
+最多重新申请 3 次。临时套接字不发包，绑定完成或失败即释放。原有接口约束、
+套接字保护回调、指定端口和 IPv4 路径不变。其他系统和两份上游源码均未改。
+
+```sh
+cargo fmt -p clash-lib -- --check
+cargo test --offline --locked -p clash-lib --lib -- proxy::utils::socket_helpers::tests::dual_stack_udp_keeps_live_ipv4_ports_exclusive --exact --test-threads=1
+cargo test --offline --locked -p clash-lib --lib -- proxy::utils::socket_helpers:: proxy::direct:: --test-threads=2
+cargo test --offline --locked -p clash-lib --no-default-features --lib -- proxy::utils::socket_helpers:: proxy::direct:: --test-threads=2
+cargo test --offline --locked -p clash-lib --all-features --lib -- proxy::utils::socket_helpers:: proxy::direct:: app::dispatcher::dispatcher_impl::udp_concurrency_tests:: --test-threads=2
+cargo test --offline --locked -p clash-lib --test direct_udp_integration_tests --test socket_protection_guard_tests -- --test-threads=1
+cargo clippy --offline --locked -p clash-lib --all-targets --all-features -- -D warnings
+```
+
+真实分配器的回归在修复前因端口重复失败。首次实现使用标准库直接绑定，被套接字保护测试拒绝。
+改为网络模块统一的 socket2 绑定路径，保留原有检查。修复后 32 个在用端口下，连续 4096 次
+新建均未碰撞。默认、最小、全功能定向回归分别通过 27、24、46 项，另有 5 项 DIRECT UDP、
+6 项套接字保护、格式检查和 Clippy 通过。
+再次为每个构建预先占用 192 个端口，用 SOCKS5 关联做 release 对照。修复前 1024 组中有 9 组
+错误投递，修复后 1024 组全部正确。另有 256 组在单一关联内交替发送四个 IPv4 与 IPv6
+回环报文，均由同一端口收发，内容、来源与编号正确。未验证其他 macOS 版本、iOS 或特权 TUN。
+此修复仅纠正本项目创建的双栈套接字，不能控制其他服务端的端口分配。回退时先撤销本提交。

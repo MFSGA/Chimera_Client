@@ -34,6 +34,8 @@ use crate::app::net::{
 };
 #[cfg(all(feature = "tun", any(target_os = "linux", target_os = "windows")))]
 use crate::common::errors::new_io_error;
+#[cfg(not(target_os = "android"))]
+use crate::proxy::utils::platform::maybe_protect_socket_for_destination;
 use crate::proxy::utils::platform::{
     maybe_protect_socket, must_bind_socket_on_interface,
 };
@@ -197,6 +199,43 @@ pub async fn try_create_dualstack_tcplistener_after_shutdown(
     unreachable!("bounded bind retry loop always returns on final attempt")
 }
 
+/// Bind the shared DIRECT socket before it is published or used for traffic.
+fn bind_udp_wildcard(socket: &socket2::Socket, addr: SocketAddr) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    if addr.is_ipv6() {
+        // Darwin can assign [::]:0 the port of a live 0.0.0.0 socket.
+        // Replies from IPv4 then go to the older IPv4 socket. Let the IPv4
+        // allocator choose a free port and hold it through the dual-stack
+        // bind. Only the dual-stack socket survives and carries traffic.
+        let mut retries = 3;
+        loop {
+            let guard = socket2::Socket::new(
+                socket2::Domain::IPV4,
+                socket2::Type::DGRAM,
+                None,
+            )?;
+            guard.bind(&SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)).into())?;
+            let port = guard
+                .local_addr()?
+                .as_socket_ipv4()
+                .ok_or_else(|| io::Error::other("expected an IPv4 UDP port"))?
+                .port();
+            let chosen = socket2::SockAddr::from(SocketAddr::new(addr.ip(), port));
+            let result = socket.bind(&chosen);
+            drop(guard);
+            match result {
+                Err(e) if e.kind() == io::ErrorKind::AddrInUse && retries > 0 => {
+                    // A separate IPv6-only socket can already own this port.
+                    retries -= 1;
+                }
+                other => return other,
+            }
+        }
+    }
+
+    socket.bind(&addr.into())
+}
+
 /// Create a dual-stack UDP socket bound to `[::]`, falling back to an IPv4
 /// socket bound to `0.0.0.0` if IPv6 is unavailable. The socket can be reused
 /// for destinations from different address families.
@@ -235,7 +274,7 @@ pub fn new_dual_stack_udp_socket(
         })?;
     }
 
-    socket.bind(&bind_addr.into())?;
+    bind_udp_wildcard(&socket, bind_addr)?;
     trace!(addr = ?bind_addr, iface = ?iface, "dual-stack udp socket bound");
 
     #[cfg(target_os = "linux")]
@@ -290,22 +329,27 @@ async fn effective_interface_for_destination(
     explicit: Option<&OutboundInterface>,
     #[cfg(target_os = "linux")] so_mark: Option<u32>,
 ) -> std::io::Result<Option<OutboundInterface>> {
-    let default_iface = if explicit.is_none() {
-        default_outbound_interface().await?
-    } else {
+    let loopback = destination.is_some_and(|ip| ip.to_canonical().is_loopback());
+    let default_iface = if explicit.is_some() {
         None
+    } else if loopback {
+        crate::app::net::configured_outbound_interface().await
+    } else {
+        default_outbound_interface().await?
     };
     #[cfg(target_os = "macos")]
-    let default_iface =
-        if explicit.is_none() && destination.is_some_and(|ip| ip.is_ipv6()) {
-            crate::app::net::DEFAULT_OUTBOUND_INTERFACE_V6
-                .read()
-                .await
-                .clone()
-                .or(default_iface)
-        } else {
-            default_iface
-        };
+    let default_iface = if !loopback
+        && explicit.is_none()
+        && destination.is_some_and(|ip| ip.is_ipv6())
+    {
+        crate::app::net::DEFAULT_OUTBOUND_INTERFACE_V6
+            .read()
+            .await
+            .clone()
+            .or(default_iface)
+    } else {
+        default_iface
+    };
     if explicit.is_none()
         && crate::app::net::OUTBOUND_INTERFACE_UNAVAILABLE
             .load(std::sync::atomic::Ordering::Acquire)
@@ -315,7 +359,10 @@ async fn effective_interface_for_destination(
             "configured outbound interface is unavailable",
         ));
     }
-    let effective_iface = select_effective_iface(explicit, &default_iface).cloned();
+    let effective_iface = select_effective_iface(explicit, &default_iface);
+    if loopback && effective_iface.is_none() {
+        return Ok(None);
+    }
     #[cfg(feature = "tun")]
     let effective_iface = if let Some(iface) = effective_iface {
         #[cfg(all(
@@ -324,16 +371,17 @@ async fn effective_interface_for_destination(
             any(target_os = "linux", target_os = "macos")
         ))]
         let _ = INTERFACE_LOOKUPS.try_with(|count| count.set(count.get() + 1));
-        Some(
-            crate::app::net::get_interface_by_name(&iface.name).ok_or_else(
-                || {
-                    io::Error::new(
-                        io::ErrorKind::NotFound,
-                        "outbound interface disappeared",
-                    )
-                },
-            )?,
-        )
+        let current = crate::app::net::get_socket_interface(&iface.name, loopback)
+            .ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "outbound interface disappeared")
+        })?;
+        if loopback && iface.index != current.index {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "selected loopback interface changed",
+            ));
+        }
+        Some(current)
     } else {
         None
     };
@@ -738,6 +786,30 @@ async fn new_tcp_stream_with_source(
     }
 }
 
+// Adapted from clash-rs 624b4265 binding_for: automatic TUN defaults
+// yield to the local route. An explicit binding is a hard requirement here.
+fn check_loopback_binding(
+    endpoint: SocketAddr,
+    iface: &OutboundInterface,
+) -> io::Result<()> {
+    let ip = endpoint.ip().to_canonical();
+    if !ip.is_loopback() {
+        return Ok(());
+    }
+    let local = if ip.is_ipv4() {
+        iface.addr_v4.is_some_and(|addr| addr.is_loopback())
+    } else {
+        iface.addr_v6.is_some_and(|addr| addr.is_loopback())
+    };
+    if !local || iface.index == 0 || iface.name.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "selected interface cannot carry the loopback destination",
+        ));
+    }
+    Ok(())
+}
+
 fn prepare_outbound_tcp_socket(
     endpoint: SocketAddr,
     iface: Option<&OutboundInterface>,
@@ -771,7 +843,8 @@ fn prepare_outbound_tcp_socket(
         ));
     }
 
-    if let Some(iface) = iface.filter(|_| !endpoint.ip().is_loopback()) {
+    if let Some(iface) = iface {
+        check_loopback_binding(endpoint, iface)?;
         must_bind_socket_on_interface(&socket, iface, family)?;
         #[cfg(target_os = "windows")]
         if source_address.is_none()
@@ -789,7 +862,7 @@ fn prepare_outbound_tcp_socket(
     maybe_protect_socket(&socket)?;
     #[cfg(not(target_os = "android"))]
     if iface.is_none() {
-        maybe_protect_socket(&socket)?;
+        maybe_protect_socket_for_destination(&socket, Some(endpoint))?;
     }
 
     #[cfg(not(target_os = "android"))]
@@ -860,6 +933,10 @@ pub(crate) fn new_udp_socket_blocking(
         ));
     }
 
+    if let (Some(endpoint), Some(iface)) = (family_hint, iface) {
+        check_loopback_binding(endpoint, iface)?;
+    }
+
     // Determine the socket family based on the source address or interface
     // logic:
     // - If family_hint is provided, use it.
@@ -900,14 +977,9 @@ pub(crate) fn new_udp_socket_blocking(
 
     #[cfg(not(target_os = "android"))]
     {
-        // Skip interface binding for loopback destinations; binding to a
-        // physical outbound interface prevents localhost routes from working.
-        let dst_is_loopback = family_hint
-            .map(|addr| addr.ip().is_loopback())
-            .unwrap_or(false);
         // Interface and source binding are independent guarantees. A selected
         // NIC must not silently suppress the caller's requested source IP.
-        if let Some(iface) = iface.filter(|_| !dst_is_loopback) {
+        if let Some(iface) = iface {
             must_bind_socket_on_interface(&socket, iface, family).inspect_err(
                 |error| error!("failed to bind socket to interface: {error}"),
             )?;
@@ -923,7 +995,6 @@ pub(crate) fn new_udp_socket_blocking(
             #[cfg(target_os = "windows")]
             {
                 let bind_addr = iface
-                    .filter(|_| !dst_is_loopback)
                     .and_then(|iface| bind_addr_for_iface(iface, family))
                     .unwrap_or_else(|| match family {
                         socket2::Domain::IPV6 => "[::]:0".parse().unwrap(),
@@ -946,7 +1017,7 @@ pub(crate) fn new_udp_socket_blocking(
     maybe_protect_socket(&socket)?;
     #[cfg(not(target_os = "android"))]
     if iface.is_none() {
-        maybe_protect_socket(&socket)?;
+        maybe_protect_socket_for_destination(&socket, family_hint)?;
     }
 
     socket.set_broadcast(true)?;
@@ -1008,6 +1079,30 @@ pub async fn new_protected_udp_socket(
 }
 
 #[cfg(test)]
+pub(crate) fn find_loopback_iface() -> Option<OutboundInterface> {
+    use network_interface::{Addr, NetworkInterface, NetworkInterfaceConfig};
+
+    let iface = NetworkInterface::show().ok()?.into_iter().find(|iface| {
+        iface.addr.iter().any(|addr| match addr {
+            Addr::V4(v4) => v4.ip.is_loopback(),
+            _ => false,
+        })
+    })?;
+
+    Some(OutboundInterface {
+        name: iface.name,
+        addr_v4: Some(Ipv4Addr::LOCALHOST),
+        addr_v6: Some(Ipv4Addr::LOCALHOST.to_ipv6_mapped()),
+        index: iface.index,
+        netmask_v4: None,
+        broadcast_v4: None,
+        netmask_v6: None,
+        broadcast_v6: None,
+        mac_addr: None,
+    })
+}
+
+#[cfg(test)]
 mod tests {
     #[tokio::test]
     async fn tcp_listener_retries_only_while_previous_bind_is_active() {
@@ -1062,7 +1157,8 @@ mod tests {
     ))]
     use super::should_auto_bind_destination;
     use super::{
-        new_dual_stack_udp_socket, new_udp_socket, should_prefer_ipv4_udp_socket,
+        find_loopback_iface, new_dual_stack_udp_socket, new_udp_socket,
+        should_prefer_ipv4_udp_socket,
     };
     use crate::app::net::OutboundInterface;
     use crate::proxy::utils::{
@@ -1071,6 +1167,53 @@ mod tests {
 
     struct CountingProtector {
         calls: Arc<AtomicUsize>,
+    }
+
+    #[tokio::test]
+    async fn explicit_physical_binding_cannot_be_skipped_for_loopback() {
+        let uplink = OutboundInterface {
+            name: "test-uplink".to_owned(),
+            index: 53,
+            addr_v4: Some(Ipv4Addr::new(192, 0, 2, 4)),
+            addr_v6: Some("2001:db8::4".parse().unwrap()),
+            netmask_v4: None,
+            broadcast_v4: None,
+            netmask_v6: None,
+            broadcast_v6: None,
+            mac_addr: None,
+        };
+        for addr in [
+            "127.0.0.1:80",
+            "127.1.2.3:80",
+            "[::1]:80",
+            "[::ffff:127.0.0.1]:80",
+        ] {
+            let endpoint = addr.parse().unwrap();
+            let tcp = super::prepare_outbound_tcp_socket(
+                endpoint,
+                Some(&uplink),
+                None,
+                #[cfg(target_os = "linux")]
+                None,
+            );
+            assert_eq!(
+                tcp.unwrap_err().kind(),
+                std::io::ErrorKind::PermissionDenied
+            );
+            let udp = new_udp_socket(
+                None,
+                Some(&uplink),
+                #[cfg(target_os = "linux")]
+                None,
+                true,
+                Some(endpoint),
+            )
+            .await;
+            assert_eq!(
+                udp.unwrap_err().kind(),
+                std::io::ErrorKind::PermissionDenied
+            );
+        }
     }
 
     #[cfg(all(feature = "tun", any(target_os = "linux", target_os = "macos")))]
@@ -1107,6 +1250,20 @@ mod tests {
                 assert_eq!(super::INTERFACE_LOOKUPS.with(std::cell::Cell::get), 2);
                 drop(pinned);
 
+                // Reuse of an interface name must not redirect a bound dial.
+                let mut stale = iface.clone();
+                stale.index = iface.index.wrapping_add(1);
+                let error = super::new_protected_tcp_stream(
+                    endpoint,
+                    Some(&stale),
+                    #[cfg(target_os = "linux")]
+                    None,
+                )
+                .await
+                .unwrap_err();
+                assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+                assert_eq!(super::INTERFACE_LOOKUPS.with(std::cell::Cell::get), 3);
+
                 // The next dial still refreshes the interface and fails closed.
                 iface.name = "__chimera_missing__".to_owned();
                 let error = super::new_protected_tcp_stream(
@@ -1118,7 +1275,7 @@ mod tests {
                 .await
                 .unwrap_err();
                 assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
-                assert_eq!(super::INTERFACE_LOOKUPS.with(std::cell::Cell::get), 3);
+                assert_eq!(super::INTERFACE_LOOKUPS.with(std::cell::Cell::get), 4);
             })
             .await;
     }
@@ -1234,29 +1391,6 @@ mod tests {
 
         clear_socket_protector();
         assert!(calls.load(Ordering::SeqCst) >= 1);
-    }
-
-    fn find_loopback_iface() -> Option<OutboundInterface> {
-        use network_interface::{Addr, NetworkInterface, NetworkInterfaceConfig};
-
-        let iface = NetworkInterface::show().ok()?.into_iter().find(|iface| {
-            iface.addr.iter().any(|addr| match addr {
-                Addr::V4(v4) => v4.ip.is_loopback(),
-                _ => false,
-            })
-        })?;
-
-        Some(OutboundInterface {
-            name: iface.name,
-            addr_v4: Some(Ipv4Addr::LOCALHOST),
-            addr_v6: Some(Ipv4Addr::LOCALHOST.to_ipv6_mapped()),
-            index: iface.index,
-            netmask_v4: None,
-            broadcast_v4: None,
-            netmask_v6: None,
-            broadcast_v6: None,
-            mac_addr: None,
-        })
     }
 
     /// A non-loopback family hint forces the explicit NIC-binding branch,
@@ -1409,6 +1543,30 @@ mod tests {
             ),
             "unexpected selected-source binding failure: {error}"
         );
+    }
+
+    /// Darwin can allocate [::]:0 over an existing IPv4 wildcard socket.
+    /// The older socket will then receive this session's IPv4 replies.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn dual_stack_udp_keeps_live_ipv4_ports_exclusive() {
+        let occupied: Vec<_> = (0..32)
+            .map(|_| std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap())
+            .collect();
+        let ports: Vec<_> = occupied
+            .iter()
+            .map(|socket| socket.local_addr().unwrap().port())
+            .collect();
+        // Exercise the real ephemeral allocator with bounded descriptor use.
+        // No traffic is sent to a port belonging to another session.
+        for _ in 0..4096 {
+            let socket = new_dual_stack_udp_socket(None).unwrap();
+            let local = socket.local_addr().unwrap();
+            assert!(
+                !ports.contains(&local.port()),
+                "new UDP association overlaps a live IPv4 port at {local}"
+            );
+        }
     }
 
     #[tokio::test]

@@ -32,6 +32,10 @@ pub static TUN_ENABLED: AtomicBool = AtomicBool::new(false);
 #[cfg(feature = "tun")]
 pub(crate) static OUTBOUND_INTERFACE_UNAVAILABLE: AtomicBool =
     AtomicBool::new(false);
+// Mutated with DEFAULT_OUTBOUND_INTERFACE locked. Recovery can replace the
+// observed NIC, but cannot turn a configured interface into an automatic one.
+#[cfg(feature = "tun")]
+static OUTBOUND_INTERFACE_DETECTED: AtomicBool = AtomicBool::new(false);
 #[cfg(all(feature = "tun", target_os = "linux"))]
 static ROUTE_NETLINK_HANDLE: tokio::sync::OnceCell<rtnetlink::Handle> =
     tokio::sync::OnceCell::const_new();
@@ -505,7 +509,12 @@ pub async fn init_net_config(
     };
     #[cfg(target_os = "windows")]
     let should_cache_fallback = configured_interface.is_none();
-    *DEFAULT_OUTBOUND_INTERFACE.write().await = configured_interface;
+    {
+        let mut default = DEFAULT_OUTBOUND_INTERFACE.write().await;
+        *default = configured_interface;
+        OUTBOUND_INTERFACE_DETECTED
+            .store(tun_enabled && interface.is_none(), Ordering::Release);
+    }
     #[cfg(target_os = "macos")]
     {
         *DEFAULT_OUTBOUND_INTERFACE_V6.write().await = ipv6_interface;
@@ -548,7 +557,11 @@ fn select_macos_tun_outbound_interface(
 pub async fn clear_net_config() {
     OUTBOUND_INTERFACE_UNAVAILABLE.store(false, Ordering::Release);
     TUN_ENABLED.store(false, Ordering::Release);
-    *DEFAULT_OUTBOUND_INTERFACE.write().await = None;
+    {
+        let mut default = DEFAULT_OUTBOUND_INTERFACE.write().await;
+        *default = None;
+        OUTBOUND_INTERFACE_DETECTED.store(false, Ordering::Release);
+    }
     #[cfg(target_os = "macos")]
     {
         *DEFAULT_OUTBOUND_INTERFACE_V6.write().await = None;
@@ -646,14 +659,64 @@ impl std::fmt::Display for OutboundInterface {
 }
 
 #[cfg(feature = "tun")]
+pub(crate) fn default_interface_is_detected() -> bool {
+    OUTBOUND_INTERFACE_DETECTED.load(Ordering::Acquire)
+}
+
+/// Only a configured default belongs in a Session as a hard constraint.
+/// Automatic TUN selection stays in the socket dialer, where the destination
+/// (including a local hosts override) is finally known.
+#[cfg(feature = "tun")]
+pub(crate) async fn configured_outbound_interface() -> Option<OutboundInterface> {
+    let default = DEFAULT_OUTBOUND_INTERFACE.read().await;
+    if default_interface_is_detected() {
+        None
+    } else {
+        default.clone()
+    }
+}
+
+#[cfg(feature = "tun")]
 pub fn get_interface_by_name(name: &str) -> Option<OutboundInterface> {
+    get_socket_interface(name, false)
+}
+
+#[cfg(feature = "tun")]
+pub(crate) fn get_socket_interface(
+    name: &str,
+    loopback: bool,
+) -> Option<OutboundInterface> {
     let now = std::time::Instant::now();
 
-    let outbound = network_interface::NetworkInterface::show()
+    let iface = NetworkInterface::show()
         .ok()?
         .into_iter()
-        .find(|iface| iface.name == name)?
-        .into();
+        .find(|iface| iface.name == name)?;
+    // The normal outbound filter deliberately excludes loopback addresses.
+    // For a pinned local dial use the same enumeration, but verify the local
+    // family without making these addresses eligible for ordinary routing.
+    let outbound = if loopback {
+        let mut v4 = None;
+        let mut v6 = None;
+        for addr in &iface.addr {
+            match addr {
+                network_interface::Addr::V4(a) if a.ip.is_loopback() => {
+                    v4 = Some(a.ip)
+                }
+                network_interface::Addr::V6(a) if a.ip.is_loopback() => {
+                    v6 = Some(a.ip)
+                }
+                _ => {}
+            }
+        }
+        OutboundInterface {
+            addr_v4: v4,
+            addr_v6: v6,
+            ..iface.into()
+        }
+    } else {
+        iface.into()
+    };
 
     trace!(
         "found interface by name: {:?}, took: {}ms",

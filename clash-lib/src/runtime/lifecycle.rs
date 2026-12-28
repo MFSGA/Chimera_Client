@@ -629,6 +629,9 @@ async fn start_with_shutdown_token(
                     if let Err(err) = active_api_listener.join().await {
                         warn!("failed waiting for api listener shutdown: {}", err);
                     }
+                    // Prove the bindings now, but leave HTTP and IPC requests
+                    // queued until the data plane and its version are committed.
+                    new_api_listener.pause_publication();
                     new_api_listener.run_async();
                     if let Err(err) = new_api_listener.wait_ready().await {
                         network_status.write().await.set_component(
@@ -857,7 +860,10 @@ async fn start_with_shutdown_token(
                     )
                     .await;
 
-                    if finish_reload_status(&network_status, done, Ok(())).await.is_err() {
+                    let response = finish_reload_status(&network_status, done, Ok(())).await;
+                    // A disconnected reload caller does not undo the commit.
+                    active_api_listener.publish();
+                    if response.is_err() {
                         warn!("config reload response channel dropped before completion");
                     }
                 }

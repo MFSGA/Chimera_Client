@@ -10377,6 +10377,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn static_hosts_precede_node_dns_for_real_dials_only_when_enabled() {
+        let mut resolver = EnhancedResolver::from_clients(vec![], false);
+        let node_hits = Arc::new(AtomicUsize::new(0));
+        let mut nodes = crate::common::trie::StringTrie::new();
+        let host = "proxy.example.com";
+        nodes.insert(host, Arc::new(true));
+        resolver.proxy_server_domains = Some(nodes);
+        let dedicated = Ipv4Addr::new(192, 0, 2, 77);
+        resolver.proxy_resolver = Some(vec![Arc::new(CountingClient {
+            response: response_with_a(dedicated),
+            hits: node_hits.clone(),
+            id: "node-dns",
+        })]);
+        resolver.hosts = Some(Arc::new(
+            Config::parse_hosts(&std::collections::HashMap::from([(
+                "+.example.com".to_owned(),
+                "127.0.0.1".to_owned(),
+            )]))
+            .unwrap(),
+        ));
+        assert_eq!(
+            resolver.resolve_all(host, false).await.unwrap(),
+            vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]
+        );
+        assert_eq!(
+            resolver.resolve(host, false).await.unwrap(),
+            Some(Ipv4Addr::LOCALHOST.into())
+        );
+        assert_eq!(node_hits.load(Ordering::SeqCst), 0);
+
+        resolver.hosts = None;
+        assert_eq!(
+            resolver.resolve_all(host, false).await.unwrap(),
+            vec![IpAddr::V4(dedicated)]
+        );
+        assert_eq!(node_hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
     async fn proxy_server_nameserver_precedes_nameserver_policy_without_leaking() {
         let mut resolver = EnhancedResolver::from_clients(vec![], false);
         let proxy_hits = Arc::new(AtomicUsize::new(0));

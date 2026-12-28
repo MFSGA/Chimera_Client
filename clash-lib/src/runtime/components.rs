@@ -342,8 +342,7 @@ impl RuntimeComponents {
             self.ipv6_allowed,
         )
         .with_probe_policy(self.probe_policy.clone());
-        // A replacement controller can accept requests before the previous
-        // data plane stops. Bind it only to the runner it will serve.
+        // Each controller reports only its own generation's TUN runner.
         #[cfg(feature = "tun")]
         let listener = listener.with_tun_runtime(self.tun_runner.runtime.clone());
         Arc::new(listener)

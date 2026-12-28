@@ -28,7 +28,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_tungstenite::{client_async, tungstenite::Message};
 
 #[cfg(feature = "tun")]
-use crate::app::net::DEFAULT_OUTBOUND_INTERFACE;
+use crate::app::net::configured_outbound_interface;
 #[cfg(feature = "tls")]
 use crate::common::tls::GLOBAL_ROOT_STORE;
 use crate::common::utils::serialize_duration;
@@ -533,7 +533,7 @@ impl ProxyManager {
         });
 
         #[cfg(feature = "tun")]
-        let iface = DEFAULT_OUTBOUND_INTERFACE.read().await.clone();
+        let iface = configured_outbound_interface().await;
         #[cfg(not(feature = "tun"))]
         let iface = None;
         let sess = Session {
@@ -699,8 +699,7 @@ impl ProxyManager {
 
         let timeout = timeout.unwrap_or(Duration::from_secs(5));
         #[cfg(feature = "tun")]
-        let default_outbound_interface =
-            DEFAULT_OUTBOUND_INTERFACE.read().await.clone();
+        let default_outbound_interface = configured_outbound_interface().await;
         #[cfg(not(feature = "tun"))]
         let default_outbound_interface = None;
 

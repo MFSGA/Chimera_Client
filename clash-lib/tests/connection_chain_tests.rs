@@ -2236,4 +2236,49 @@ rules:
         http::StatusCode::INTERNAL_SERVER_ERROR
     );
     verify(api, socks, "after-reload", 85).await;
+
+    // A second failure happens *after* a new Controller has successfully
+    // bound, while the candidate SOCKS listener retries its occupied port.
+    // Observe an actual connection to that distinct Controller so a test
+    // that never reached the pre-commit window cannot silently pass.
+    let committed = get_api_json(api, "/diagnostics").await["configVersion"]
+        .as_u64()
+        .unwrap();
+    let candidate = available_port();
+    let failed = config(candidate, "not-committed", 110).replace(
+        &format!("socks-port: {socks}"),
+        &format!("socks-port: {}", blocked.local_addr().unwrap().port()),
+    );
+    let reload = tokio::spawn(common::reload_config_payload(api, failed));
+    let observed = tokio::time::timeout(Duration::from_secs(6), async {
+        let mut client = loop {
+            if let Ok(client) = TcpStream::connect(("127.0.0.1", candidate)).await {
+                break client;
+            }
+            assert!(!reload.is_finished(), "candidate Controller never bound");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        client
+            .write_all(
+                b"GET /diagnostics HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer clash-rs\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut response = Vec::new();
+        // Both a clean close and a reset are valid when rolling back.
+        let _ = client.read_to_end(&mut response).await;
+        response
+    })
+    .await
+    .expect("candidate connection outlived rollback");
+    assert_eq!(
+        reload.await.unwrap(),
+        http::StatusCode::INTERNAL_SERVER_ERROR
+    );
+    assert!(observed.is_empty(), "candidate answered before commit");
+    assert_eq!(
+        get_api_json(api, "/diagnostics").await["configVersion"],
+        committed
+    );
+    verify(api, socks, "after-reload", 85).await;
 }

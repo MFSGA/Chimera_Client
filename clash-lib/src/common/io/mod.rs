@@ -602,7 +602,9 @@ async fn copy_bidirectional_with_report_standard(
     b_to_a_timeout_duration: Duration,
     shutdown_mode: ShutdownMode,
 ) -> Result<BidirectionalCopyReport, CopyBidirectionalError> {
-    let size = size.into();
+    // A native TCP splice may never allocate a CopyBuffer. Enforce the
+    // same explicit-size contract before choosing the relay implementation.
+    let size = size.into().validate()?;
     // Linux splice is only available when both ends are raw TCP streams.
     #[cfg(all(target_os = "linux", feature = "zero_copy"))]
     {
@@ -959,6 +961,46 @@ mod tests {
 
     #[cfg(feature = "hysteria")]
     use super::copy_bidirectional_with_report;
+
+    #[tokio::test]
+    async fn zero_size_is_rejected_before_raw_tcp_can_enter_splice() {
+        use crate::app::dispatcher::{
+            ChainedStreamWrapper, StatisticsManager, TrackedStream,
+        };
+        use tokio::net::{TcpListener, TcpStream};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _left_peer = TcpStream::connect(addr).await.unwrap();
+        let (left, _) = listener.accept().await.unwrap();
+        let _right_peer = TcpStream::connect(addr).await.unwrap();
+        let (right, _) = listener.accept().await.unwrap();
+        let mut tracked = TrackedStream::new(
+            Box::new(ChainedStreamWrapper::new(right)),
+            StatisticsManager::new(),
+            crate::session::Session::default(),
+            None,
+        )
+        .await;
+        // Both peers stay open and idle. A splice entered before validation
+        // would wait for traffic instead of returning the configuration error.
+        let error = timeout(
+            Duration::from_secs(2),
+            super::copy_bidirectional_with_report(
+                Box::new(left),
+                &mut tracked,
+                0,
+                Duration::from_secs(10),
+                Duration::from_secs(10),
+                ShutdownMode::HalfClose,
+            ),
+        )
+        .await
+        .expect("zero size must fail before polling I/O")
+        .unwrap_err();
+        assert!(matches!(error, super::CopyBidirectionalError::Other(e)
+            if e.kind() == io::ErrorKind::InvalidInput));
+    }
 
     struct ChunkFeed {
         batches: VecDeque<Vec<Bytes>>,

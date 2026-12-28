@@ -16,7 +16,7 @@ use axum::{
 };
 
 use http::{HeaderValue, Method, header};
-use tokio::sync::{Mutex, broadcast::Sender, oneshot};
+use tokio::sync::{Mutex, broadcast::Sender, oneshot, watch};
 use tower::{Layer, ServiceBuilder, util::MapRequestLayer};
 use tower_http::{
     cors::{AllowOrigin, Any, CorsLayer},
@@ -125,11 +125,14 @@ pub struct ApiRunner {
     /// startup/reload coordinator before reporting success.
     ready_tx: std::sync::Mutex<Option<oneshot::Sender<Result<(), String>>>>,
     ready_rx: Mutex<Option<oneshot::Receiver<Result<(), String>>>>,
+    // Like the DNS listener, a reload candidate binds before it can serve.
+    publication: watch::Sender<bool>,
 }
 
 #[derive(Clone)]
 pub(super) struct ApiReadySignal {
     state: Arc<std::sync::Mutex<ApiReadyState>>,
+    publication: watch::Receiver<bool>,
 }
 
 struct ApiReadyState {
@@ -141,8 +144,10 @@ impl ApiReadySignal {
     pub(super) fn new(
         sender: Option<oneshot::Sender<Result<(), String>>>,
         remaining: usize,
+        publication: watch::Receiver<bool>,
     ) -> Self {
         Self {
+            publication,
             state: Arc::new(std::sync::Mutex::new(ApiReadyState {
                 remaining,
                 sender,
@@ -150,7 +155,18 @@ impl ApiReadySignal {
         }
     }
 
-    pub(super) fn ready(&self) {
+    // The listener's outer select cancels this wait on rollback or shutdown.
+    // No request middleware, lock or per-connection task is needed for staging.
+    pub(super) async fn ready_to_serve(&self) -> crate::Result<()> {
+        self.ready();
+        let mut published = self.publication.clone();
+        published.wait_for(|ready| *ready).await.map_err(|_| {
+            crate::Error::Operation("API listener retired before publication".into())
+        })?;
+        Ok(())
+    }
+
+    fn ready(&self) {
         let mut state = self
             .state
             .lock()
@@ -341,6 +357,7 @@ impl ApiRunner {
             task: std::sync::Mutex::new(None),
             ready_tx: std::sync::Mutex::new(Some(ready_tx)),
             ready_rx: Mutex::new(Some(ready_rx)),
+            publication: watch::channel(true).0,
         }
     }
 
@@ -359,6 +376,16 @@ impl ApiRunner {
     ) -> Self {
         self.tun_runtime = runtime;
         self
+    }
+
+    /// Call before starting a candidate. Only binding and validation can run
+    /// until the runtime has committed both the data plane and its version.
+    pub(crate) fn pause_publication(&self) {
+        self.publication.send_replace(false);
+    }
+
+    pub(crate) fn publish(&self) {
+        self.publication.send_replace(true);
     }
 
     /// Wait until the API listener has completed its bind and security checks.
@@ -439,7 +466,11 @@ impl Runner for ApiRunner {
         let tcp_addr = controller_cfg.external_controller;
         let endpoint_count =
             tcp_addr.is_some() as usize + ipc_addr.is_some() as usize;
-        let ready_signal = ApiReadySignal::new(ready_tx, endpoint_count.max(1));
+        let ready_signal = ApiReadySignal::new(
+            ready_tx,
+            endpoint_count.max(1),
+            self.publication.subscribe(),
+        );
 
         let (cors, valid_cors_origin_count) =
             build_cors_layer(controller_cfg.cors_allow_origins.as_deref());
@@ -666,7 +697,7 @@ impl Runner for ApiRunner {
                         listener.local_addr().map_err(crate::Error::Io)?.is_ipv6();
                     controller_listener_ipv6.store(actual_ipv6, Ordering::Relaxed);
                     drop(patch_guard);
-                    tcp_ready_signal.ready();
+                    tcp_ready_signal.ready_to_serve().await?;
                     axum::serve(
                         listener,
                         router_clone
@@ -897,9 +928,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bound_http_and_ipc_wait_for_the_same_committed_generation() {
+        let (ready_tx, mut ready_rx) = oneshot::channel();
+        let (publish, publication) = watch::channel(false);
+        let ready = ApiReadySignal::new(Some(ready_tx), 2, publication);
+        let http = ready.ready_to_serve();
+        let ipc = ready.ready_to_serve();
+        tokio::pin!(http, ipc);
+        assert!(futures::poll!(&mut http).is_pending());
+        assert!(ready_rx.try_recv().is_err());
+        assert!(futures::poll!(&mut ipc).is_pending());
+        assert_eq!(ready_rx.try_recv(), Ok(Ok(())));
+        publish.send_replace(true);
+        http.await.unwrap();
+        ipc.await.unwrap();
+        // A late wakeup cannot miss a commit.
+        ready.ready_to_serve().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn abandoned_candidate_does_not_start_serving() {
+        let (ready_tx, mut ready_rx) = oneshot::channel();
+        let (publish, publication) = watch::channel(false);
+        let ready = ApiReadySignal::new(Some(ready_tx), 1, publication);
+        let pending = ready.ready_to_serve();
+        tokio::pin!(pending);
+        assert!(futures::poll!(&mut pending).is_pending());
+        assert_eq!(ready_rx.try_recv(), Ok(Ok(())));
+        drop(publish);
+        assert!(pending.await.is_err());
+    }
+
+    #[tokio::test]
     async fn readiness_waits_for_all_configured_endpoints() {
         let (ready_tx, mut ready_rx) = oneshot::channel();
-        let ready = ApiReadySignal::new(Some(ready_tx), 2);
+        let ready = ApiReadySignal::new(Some(ready_tx), 2, watch::channel(true).1);
 
         ready.ready();
         assert!(ready_rx.try_recv().is_err());
@@ -911,7 +974,7 @@ mod tests {
     #[tokio::test]
     async fn readiness_failure_wins_before_all_endpoints_are_ready() {
         let (ready_tx, ready_rx) = oneshot::channel();
-        let ready = ApiReadySignal::new(Some(ready_tx), 2);
+        let ready = ApiReadySignal::new(Some(ready_tx), 2, watch::channel(true).1);
 
         ready.ready();
         ready.fail("ipc bind failed");

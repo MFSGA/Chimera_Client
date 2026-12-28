@@ -5,7 +5,7 @@ use hyper_util::rt::TokioIo;
 use tracing::{trace, warn};
 
 #[cfg(feature = "tun")]
-use crate::app::net::DEFAULT_OUTBOUND_INTERFACE;
+use crate::app::net::configured_outbound_interface;
 use crate::{
     app::dns::ThreadSafeDNSResolver,
     config::internal::proxy::PROXY_DIRECT,
@@ -178,8 +178,7 @@ impl HttpClient {
 
         trace!(outbound = %outbound.name(), "using outbound");
         #[cfg(feature = "tun")]
-        let default_outbound_interface =
-            DEFAULT_OUTBOUND_INTERFACE.read().await.clone();
+        let default_outbound_interface = configured_outbound_interface().await;
         #[cfg(not(feature = "tun"))]
         let default_outbound_interface = None;
         let sess = Session {

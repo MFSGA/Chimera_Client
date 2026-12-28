@@ -417,11 +417,13 @@ mod tests {
     }
 
     fn loopback_path(source: Ipv4Addr) -> NetworkPath {
+        let iface = crate::proxy::utils::socket_helpers::find_loopback_iface()
+            .expect("a real loopback interface is required for binding");
         NetworkPath {
             id: NetworkPathId {
                 interface: InterfaceId {
-                    name: "loopback-test".to_string(),
-                    index: 0,
+                    name: iface.name,
+                    index: iface.index,
                 },
                 family: AddressFamily::Ipv4,
                 source_address: Some(source.into()),
@@ -455,7 +457,6 @@ mod tests {
         assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
     }
 
-    #[cfg(not(feature = "tun"))]
     #[tokio::test]
     async fn direct_tcp_selected_path_binds_its_source_address() {
         use tokio::net::TcpListener;
@@ -463,6 +464,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = listener.local_addr().unwrap();
         let mut resolver = MockClashResolver::new();
+        resolver.expect_ipv6().return_const(true);
         resolver
             .expect_resolve_all()
             .withf(|host, enhanced| host == "path.test" && !enhanced)
@@ -502,7 +504,6 @@ mod tests {
         drop(stream);
     }
 
-    #[cfg(not(feature = "tun"))]
     #[tokio::test]
     async fn direct_tcp_advances_to_an_alternate_eligible_path_after_bind_failure() {
         use tokio::net::TcpListener;
@@ -644,7 +645,6 @@ mod tests {
         assert_eq!(pkt.data, b"hello-v4");
     }
 
-    #[cfg(not(feature = "tun"))]
     #[tokio::test]
     async fn direct_udp_selected_path_binds_its_source_address() {
         let echo = spawn_udp_echo("127.0.0.1:0").await;
