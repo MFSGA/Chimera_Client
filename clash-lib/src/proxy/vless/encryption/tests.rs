@@ -676,6 +676,60 @@ fn one_rtt_server_tail_rejects_wrong_field_lengths() {
 
 #[cfg(feature = "vless-encryption")]
 #[test]
+fn one_rtt_server_tail_rejects_tampering_and_wrong_nonce_order() {
+    let session = PreparedOneRttSession {
+        united_key: vec![0u8; 96],
+        write_aead_context: vec![0u8; PFS_PUBLIC_KEY_LEN],
+        read_aead_context: vec![0u8; SERVER_PFS_PUBLIC_KEY_LEN],
+        write_aead_key: [0x23u8; 32],
+        read_aead_key: [0x42u8; 32],
+    };
+    let mut server_aead =
+        EncryptionAead::new(&session.read_aead_key).expect("server AEAD");
+    let ticket = [0x55u8; 16];
+    let encrypted_ticket = server_aead.seal(&ticket).expect("ticket");
+    let encrypted_padding = server_aead
+        .seal(&encode_length(96).expect("padding length"))
+        .expect("padding length ciphertext");
+
+    let valid = session
+        .decrypt_server_tail(&encrypted_ticket, &encrypted_padding)
+        .expect("authenticated server tail");
+    assert_eq!(valid.ticket, ticket);
+    assert_eq!(valid.peer_padding_ciphertext_len, 96);
+
+    let mut corrupted_ticket = encrypted_ticket.clone();
+    corrupted_ticket[0] ^= 1;
+    assert!(
+        session
+            .decrypt_server_tail(&corrupted_ticket, &encrypted_padding)
+            .is_err()
+    );
+
+    let mut corrupted_padding = encrypted_padding;
+    *corrupted_padding.last_mut().expect("authentication tag") ^= 1;
+    assert!(
+        session
+            .decrypt_server_tail(&encrypted_ticket, &corrupted_padding)
+            .is_err()
+    );
+
+    // The padding field must use nonce 1, following the ticket's nonce 0.
+    // Authentic ciphertext encrypted with nonce 0 is not interchangeable.
+    let mut wrong_nonce_aead =
+        EncryptionAead::new(&session.read_aead_key).expect("fresh AEAD");
+    let wrong_nonce_padding = wrong_nonce_aead
+        .seal(&encode_length(96).expect("padding length"))
+        .expect("wrong-nonce padding");
+    assert!(
+        session
+            .decrypt_server_tail(&encrypted_ticket, &wrong_nonce_padding)
+            .is_err()
+    );
+}
+
+#[cfg(feature = "vless-encryption")]
+#[test]
 fn encryption_aead_nonce_exhaustion_fails_closed_without_wrapping() {
     let key = [0x6du8; 32];
     let near_limit = [
@@ -825,6 +879,7 @@ async fn encryption_stream_one_rtt_round_trips_records(appearance: &str, udp: bo
         stream::VlessStream,
     };
     use crate::{proxy::datagram::UdpPacket, session::SocksAddr};
+    use chimera_reality_core::TargetAddr;
 
     // The spawned server task must own this value ('static future).
     let appearance = appearance.to_owned();
@@ -957,11 +1012,12 @@ async fn encryption_stream_one_rtt_round_trips_records(appearance: &str, udp: bo
         )
         .expect("server record codec");
 
-        // Five TCP records or two records carrying a >8 KiB framed UDP
-        // packet cross AES-CTR block boundaries. Reference bytes are derived
+        // Five TCP records cross AES-CTR header-mask blocks. UDP uses three
+        // records: the separate VLESS request handshake plus two records
+        // carrying the >8 KiB UDP frame. Reference bytes are derived
         // independently of runtime mask state.
         let mut received_udp = Vec::new();
-        for index in 0..if udp { 2 } else { 5 } {
+        for index in 0..if udp { 3 } else { 5 } {
             let mut header = [0u8; RECORD_HEADER_LEN];
             server
                 .read_exact(&mut header)
@@ -1063,10 +1119,16 @@ async fn encryption_stream_one_rtt_round_trips_records(appearance: &str, udp: bo
         EncryptionStream::new(Box::new(client), prepared).expect("stream");
     if udp {
         let remote: SocksAddr = "1.1.1.1:53".parse().expect("test endpoint");
+        let vless_destination = match &remote {
+            SocksAddr::Ip(address) => TargetAddr::Ip(*address),
+            SocksAddr::Domain(domain, port) => {
+                TargetAddr::Domain(domain.clone(), *port)
+            }
+        };
         let vless = VlessStream::new(
             Box::new(stream),
             "b831381d-6324-4d53-ad4f-8cda48b30811",
-            &remote,
+            &vless_destination,
             true,
             None,
         )
