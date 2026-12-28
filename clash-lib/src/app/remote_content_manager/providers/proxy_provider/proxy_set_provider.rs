@@ -104,13 +104,7 @@ impl ProxySetProvider {
     ) -> anyhow::Result<Self> {
         let hc = Arc::new(hc);
 
-        if hc.auto() {
-            let hc = hc.clone();
-            debug!("kicking off healthcheck for: {}", &name);
-            tokio::spawn(async move {
-                hc.kick_off().await;
-            });
-        }
+        hc.start();
 
         let inner = Arc::new(tokio::sync::RwLock::new(Inner {
             proxies: vec![],
@@ -360,10 +354,9 @@ impl ProxySetProvider {
                 // cancellation from stranding the publication gate.
                 admission.lock().await.take();
                 let proxies = inner.read().await.proxies.clone();
+                // The scheduler follows published revisions and owns the
+                // probe. A refresh alone must not wake an idle lazy provider.
                 hc.update(proxies).await;
-                tokio::spawn(async move {
-                    hc.check().await;
-                });
             })
         });
         let fetcher = Fetcher::new(name, interval, vehicle, parser, Some(updater))
@@ -467,6 +460,10 @@ impl ProxyProvider for ProxySetProvider {
 
     async fn touch(&self) {
         self.hc.touch().await;
+    }
+
+    async fn resume_healthcheck(&self) {
+        self.hc.resume();
     }
 
     async fn healthcheck(&self) {

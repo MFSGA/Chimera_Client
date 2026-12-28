@@ -422,3 +422,75 @@ cargo test --offline --locked -p clash-lib --lib -- proxy::group:: app::remote_c
 cargo test --offline --locked -p clash-lib --lib -- proxy::group::smart:: app::remote_content_manager::tests:: smart_group_parses
 cargo test --offline --locked -p clash-lib --lib --features extended-health-check,ws,tls,ring -- proxy::group::smart:: app::remote_content_manager::tests:: smart_group_parses
 ```
+
+#### 第三批 · 按需健康检查
+
+从 `5be4fd89` 继续。原调度会在启动时立即探测，非 lazy 会重复，真实使用又可能不断延迟周期检查。另有动态发布绕过开关、URLTest 普通连接未唤醒、GLOBAL 唤醒未选订阅、静态组忽略自定义 URL 等问题。旧实现上五项调度和三项入口回归失败。
+
+- 按 meow-rs `1e6664b1` 的首次流量与空闲后唤醒行为实现。每个启用的提供者由一个任务管理。保留原有配置默认值。`lazy: true` 时首次使用唤醒，不等待测速。检查完成后至少间隔配置的秒数，期间的使用最多产生一次待查需求，无需求时等通知。空闲超过间隔后首次使用立即再查。首条连接可能先用原选择。非 lazy 首轮一次，后续按间隔执行。`interval: 0` 仅保留手动检查。
+- 订阅更新替换名单并取消旧轮次。手动和自动检查串行，HTTP 与下载类检查每个提供者最多同时测 32 个成员，SSE 与 WebSocket 仍逐个执行。遵守 DNS 所有者发布门禁，提交后唤醒待测任务，停用或空闲组不会被强制测一轮。预览和上层探测不唤醒嵌套 lazy 提供者。选择组只触碰实际选中的来源。
+- 静态组使用各自配置的健康检查地址。未指定可选地址时仍用原有缺省值。此批不实现 meow-rs 的全组失效加速、父子组联动恢复或独立故障切换事务。
+
+以下命令分别通过 33 项精简、40 项扩展、154 项默认定向单测及 25 项集成测试，含本机的 macOS 保护态检查和 UDP 路径回归。各组有重叠。全功能 Clippy、格式与默认 CLI 构建通过。
+
+```sh
+cargo test --offline --locked -p clash-lib --lib --no-default-features -- proxy::group::smart:: app::remote_content_manager::healthcheck:: static_groups_probe_the_configured_target only_connections_wake_lazy_providers global_only_wakes_the_selected_provider smart_group_parses --test-threads=3
+cargo test --offline --locked -p clash-lib --lib --no-default-features --features port,ring,tls,ws,extended-health-check -- app::remote_content_manager::tests:: proxy::group::smart:: app::remote_content_manager::healthcheck:: static_groups_probe_the_configured_target only_connections_wake_lazy_providers global_only_wakes_the_selected_provider smart_group_parses --test-threads=3
+cargo test --offline --locked -p clash-lib --lib -- proxy::group:: app::remote_content_manager:: app::outbound::manager::tests::temporary_udp_relays static_groups_probe_the_configured_target protected_candidate_file_provider_health_check_has_no_precommit_egress smart_group_parses app::api::handlers::probes:: app::api::handlers::diagnostics:: --test-threads=3
+cargo test --offline --locked -p clash-lib --test api_delay_tests --test api_selector_tests --test api_provider_tests --test api_probe_tests --test connection_chain_tests -- --test-threads=1
+cargo clippy --offline --locked -p clash-lib --all-targets --all-features -- -D warnings
+cargo fmt --all -- --check
+cargo build --offline --locked -p clash-rs
+```
+
+macOS 断开外网访问的本机回环环境，真实 CLI 配置两个模拟 SOCKS5 节点，`lazy: true`、间隔 2 秒。启动及 30 次只读 GET 均无探测。首个请求后每节点 1 次，16 个并发请求后到期合并为第 2 次。再闲置 4.2 秒仍为 2 次，恢复使用后才有第 3 次。快节点返回 503 后选择慢节点，快节点首次恢复 204 后仍保留慢节点。未测公网真实节点、特权 TUN、跨平台或完整工作区回归。下一步可对比不同订阅规模下的实际吞吐、CPU 和内存，再评估全失效后的限频重试。
+
+### v0.33.0 · 第四批，全组失效后的恢复
+
+在 `codex/ai-evolution@c8e30550` 开始，`master` 与 `origin/master` 为 `91bd4909`，两个工作树干净。参考本地 meow-rs `1e6664b1` 的 `meow-tunnel/src/health_check.rs`、clash-rs `b6f4f7bd` 的健康检查调度，Mihomo 保持 `95492550`。未更改上游目录。按 L2 分两步验证。
+
+1. 在 Provider 现有单任务调度上，按当前非空整轮探测结果决定是否缩短等待。全部失败时按 10、20、40 秒递增，受原间隔限制。部分成功时使用正常间隔。空闲 lazy、关闭、未发布和未实际测量时不增加自动流量。
+2. 子组恢复后允许失效的父组验证自己的路径。测试嵌套、并发合并、旧名单取消、手动检查、DNS 发布门禁与资源释放。保留 Smart 的全失效拒绝策略。不开启额外后台扫描，不涉及模型、磁盘、自动改配置或发行。
+
+开始前默认定向基线 154 项通过。
+
+#### 4A · 失败重试
+
+原版三项单测失败，双节点在配置间隔 90 秒、两者均返回 503 时，超过 12 秒仍没有第二次探测。现在按提供者独立统计本轮结果，失败后从 10 秒开始翻倍并封顶于配置间隔，短间隔不延长。延迟从整轮结束计算。lazy 组仍需新需求，重试计时器只限制最短间隔。一次成功（含耗时为零）、名单变化或无效结果会重置退避。无效输入、未编译能力和权限拒绝不能作为节点全灭的证据。错误按轮汇总，不包含探测地址。未改变流量选路、手动固定和失败时的拒绝语义。
+
+以下定向单测分别通过 17、38、159 项（有重叠），格式及 CLI 构建通过。macOS 隔离回环实测双节点约 10 秒复测并开始转发，随后恢复 90 秒间隔。此时单独运行嵌套场景，子组恢复后父组仍等待原定时器，作为下一步的回归样本。
+
+```sh
+cargo test --offline --locked -p clash-lib --lib -- app::remote_content_manager::healthcheck:: --test-threads=3
+cargo test --offline --locked -p clash-lib --lib --no-default-features -- proxy::group::smart:: app::remote_content_manager::healthcheck:: static_groups_probe_the_configured_target only_connections_wake_lazy_providers global_only_wakes_the_selected_provider smart_group_parses --test-threads=3
+cargo test --offline --locked -p clash-lib --lib -- proxy::group:: app::remote_content_manager:: app::outbound::manager::tests::temporary_udp_relays static_groups_probe_the_configured_target protected_candidate_file_provider_health_check_has_no_precommit_egress smart_group_parses app::api::handlers::probes:: app::api::handlers::diagnostics:: --test-threads=3
+cargo fmt --all -- --check
+cargo build --offline --locked -p clash-rs
+```
+
+#### 4B · 嵌套代理组恢复
+
+从 `d8914562` 继续。双层 Smart 回环在子组恢复时仍无法提前选回父路径。两层都是 lazy 时，即使来了新流量，父组也可能在选出子组前就拒绝连接，导致子组一直收不到检查请求。
+
+- 自动检查仅订阅本轮实际触及的自动检查调度器，每个子调度器只订阅一次。父组全败时，子组从全败恢复到至少一个成功才会请求提前复测。父组必须通过自己的目标检查才能恢复转发。手动检查成功也会结束该组的提前重试。
+- 常规轮次最多跟一次提前复测。若复测仍失败，后续恢复事件不能连续跳过冷却。模拟子组反复恢复五次，修复前父组测六轮，修复后两轮。在冷却结束前，即使有新需求也不测第三轮。
+- 仅在父组有新流量且此前全败时，向检查中触及的未恢复子组传递需求。刷新名单取消旧探测和旧监听，重置计时。保留待恢复状态，防止同名节点换地址后被旧失败记录挡住。刷新本身不启动空闲 lazy 组。没有修改手动选择、重放业务请求或新增轮询任务。
+- 与 `ref-meow/crates/meow-tunnel/src/health_check.rs` 的区别是沿当前探测调用链订阅，未构建全局依赖图。重试按配置间隔封顶，未采用上游最长 640 秒的额外限制。不保证覆盖所有跨任务的中继和前置代理组合。
+
+macOS arm64、Rust 1.100.1，调度测试 23 项通过。按第三批命令重跑，精简 44、扩展 51、默认定向 165、集成 25 项通过。以下全功能定向测试 52 项通过。各组合有重叠。全功能 Clippy、格式检查与默认 CLI 构建通过。
+
+```sh
+cargo test --offline --locked -p clash-lib --lib --all-features -- proxy::group::smart:: app::remote_content_manager::healthcheck:: app::remote_content_manager::tests:: static_groups_probe_the_configured_target only_connections_wake_lazy_providers global_only_wakes_the_selected_provider protected_candidate_file_provider_health_check_has_no_precommit_egress smart_group_parses --test-threads=3
+```
+
+在本机沙盒内启动 CLI 和模拟 SOCKS5 节点，限制网络为回环 TCP。90 秒检查间隔，两个节点均失败后约 10 秒复测，恢复后实测下轮间隔约 90 秒。子组成功约 1 毫秒后父组开始验证，暂缓父组响应时仍无可用路径。双层 lazy 和文件订阅同名换端口两种场景均能恢复。全败时触发检查的请求仍可能立即收到 HTTP 502，恢复后的下一次请求为 200。未使用的兄弟组没有探测。
+
+隔离副本中以 `opt-level=1` 对 `HealthCheck::touch` 预热 3 轮后测 31 轮，每轮 50 万次。与 `c8e30550` 相比，常规定时组的每次调用耗时中位数由 2.56 增至 5.10 纳秒，已有待检请求的 lazy 组由 4.83 增至 5.97 纳秒。只测通知入口，未测转发吞吐、长期内存、真实公网节点、嵌套 UDP 恢复、特权 TUN、其他平台或全工作区。整批回退先撤销 4B，再撤销 4A。下一步评估实际连接质量对 Smart 的贡献，先测开销再接入选路。
+
+#### 4C · 拨号被拒绝后的按需恢复
+
+在 `d9392981` 复现独立审查发现的边界情况。实际拨号返回 `PermissionDenied` 时，`ProxyManager::record_probe` 记录了失败，Smart 因此排除了该节点。子组没有资格加速重试，也丢掉了接收父组新需求的机会。
+
+现在区分两件事。没有成功结果的已完成检查保留待验证标记，允许转交真实需求。只有整轮明确全败才缩短等待。未发布的 DNS 所有者和无效检查地址仍不能拨号。新增的虚拟时钟测试分别模拟实际拨号返回 `PermissionDenied`、`Unsupported` 和 `InvalidInput`，新需求到达后第 89 秒仍只有一次拨号，第 90 秒才由子组复测并触发父组独立验证。没有通过改变系统权限复现这些错误。
+
+沿用 4A、4B 及第三批验证命令，调度 24、精简 45、扩展 52、默认定向 166、全功能定向 53、集成 25 项均通过。四种回环场景、默认 CLI 构建、全功能 Clippy 和格式检查通过。Cargo 仍报告清单告警。本次无配置、接口、依赖或数据格式变动。整批回退先撤销 4C，再按上一节的顺序处理。

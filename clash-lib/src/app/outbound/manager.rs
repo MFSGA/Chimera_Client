@@ -736,14 +736,14 @@ impl OutboundManager {
     }
 
     /// Initial provider health probes may be suppressed while the candidate
-    /// DNS owner is unpublished. Run a fresh probe after the successful
-    /// protected runtime commit, without blocking the reload control loop.
+    /// DNS owner is unpublished. Resume the configured schedule after commit
+    /// without forcing a manual probe of disabled or idle providers.
     #[cfg(all(target_os = "macos", feature = "tun"))]
     pub(crate) fn resume_provider_health_checks_after_commit(&self) {
         for provider in self.proxy_providers.values() {
             let provider = Arc::clone(provider);
             tokio::spawn(async move {
-                provider.read().await.healthcheck().await;
+                provider.read().await.resume_healthcheck().await;
             });
         }
     }
@@ -1166,6 +1166,7 @@ impl OutboundManager {
         fn make_provider_from_proxies(
             name: &str,
             proxies: &[String],
+            url: &str,
             interval: u64,
             lazy: bool,
             handlers: &HashMap<String, AnyOutboundHandler>,
@@ -1193,7 +1194,7 @@ impl OutboundManager {
 
             let hc = HealthCheck::new(
                 proxies.clone(),
-                DEFAULT_LATENCY_TEST_URL.to_owned(),
+                url.to_owned(),
                 interval,
                 lazy,
                 proxy_manager,
@@ -1256,6 +1257,7 @@ impl OutboundManager {
                         providers.push(make_provider_from_proxies(
                             &proto.name,
                             proxies,
+                            proto.url.as_deref().unwrap_or(DEFAULT_LATENCY_TEST_URL),
                             proto.interval.unwrap_or(300),
                             proto.lazy.unwrap_or_default(),
                             handlers,
@@ -1299,6 +1301,7 @@ impl OutboundManager {
                         providers.push(make_provider_from_proxies(
                             &proto.name,
                             proxies,
+                            &proto.url,
                             proto.interval,
                             proto.lazy.unwrap_or_default(),
                             handlers,
@@ -1344,6 +1347,7 @@ impl OutboundManager {
                         providers.push(make_provider_from_proxies(
                             &proto.name,
                             proxies,
+                            &proto.url,
                             proto.interval,
                             proto.lazy.unwrap_or_default(),
                             handlers,
@@ -1387,6 +1391,7 @@ impl OutboundManager {
                         providers.push(make_provider_from_proxies(
                             &proto.name,
                             proxies,
+                            &proto.url,
                             proto.interval,
                             proto.lazy.unwrap_or_default(),
                             handlers,
@@ -1432,6 +1437,7 @@ impl OutboundManager {
                         providers.push(make_provider_from_proxies(
                             &proto.name,
                             proxies,
+                            proto.url.as_deref().unwrap_or(DEFAULT_LATENCY_TEST_URL),
                             0,
                             true,
                             handlers,
@@ -1476,6 +1482,7 @@ impl OutboundManager {
                         providers.push(make_provider_from_proxies(
                             &proto.name,
                             proxies,
+                            proto.url.as_deref().unwrap_or(DEFAULT_LATENCY_TEST_URL),
                             0,
                             true,
                             handlers,
@@ -2131,6 +2138,66 @@ ip: not-an-ip
             pool_reset_gate: Mutex::new(()),
             pool_network_generation: Mutex::new(None),
             pool_retirement: Mutex::new(PoolRetirementState::default()),
+        }
+    }
+
+    #[tokio::test]
+    async fn static_groups_probe_the_configured_target() {
+        use crate::{
+            config::internal::proxy::OutboundGroupProtocol, session::SocksAddr,
+        };
+
+        #[derive(Debug)]
+        struct Recorder(tokio::sync::mpsc::UnboundedSender<SocksAddr>);
+        impl DialWithConnector for Recorder {}
+        #[async_trait]
+        impl OutboundHandler for Recorder {
+            fn name(&self) -> &str {
+                "node"
+            }
+            fn proto(&self) -> OutboundType {
+                OutboundType::Direct
+            }
+            async fn connect_stream(
+                &self,
+                session: &Session,
+                _: ThreadSafeDNSResolver,
+            ) -> io::Result<BoxedChainedStream> {
+                self.0.send(session.destination.clone()).unwrap();
+                Err(io::Error::other("recorded test probe"))
+            }
+            async fn connect_datagram(
+                &self,
+                _: &Session,
+                _: ThreadSafeDNSResolver,
+            ) -> io::Result<BoxedChainedDatagram> {
+                unreachable!()
+            }
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut manager = isolated_pool_manager(vec![Arc::new(Recorder(tx))]).await;
+        let mut handlers = manager.registry.read().await.clone();
+        for kind in ["smart", "url-test", "fallback", "load-balance"] {
+            let group: OutboundGroupProtocol = serde_yaml::from_str(&format!(
+                "type: {kind}\nname: {kind}\nproxies: [node]\nurl: http://{kind}.test:8080/check\ninterval: 0"
+            )).unwrap();
+            manager
+                .load_group_outbounds(
+                    &mut handlers,
+                    vec![group],
+                    manager.cache_store.clone(),
+                )
+                .await
+                .unwrap();
+            manager.proxy_providers[kind]
+                .read()
+                .await
+                .healthcheck()
+                .await;
+            assert_eq!(
+                rx.try_recv().unwrap(),
+                SocksAddr::Domain(format!("{kind}.test"), 8080)
+            );
         }
     }
 

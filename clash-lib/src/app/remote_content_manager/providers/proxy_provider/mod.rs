@@ -30,6 +30,8 @@ pub trait ProxyProvider: Provider {
         None
     }
     async fn touch(&self);
+    /// Resume pending automatic probes once a protected runtime is published.
+    async fn resume_healthcheck(&self) {}
     // this is a blocking call, you may want to spawn a new task to run this
     async fn healthcheck(&self);
 }

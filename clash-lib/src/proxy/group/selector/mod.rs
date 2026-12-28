@@ -234,7 +234,7 @@ impl Handler {
         providers: Vec<ThreadSafeProxyProvider>,
         selected: Option<String>,
     ) -> Self {
-        let mut proxies = get_proxies_from_providers(&providers, false).await;
+        let mut proxies = get_proxies_from_providers(&providers).await;
         if proxies.is_empty() {
             warn!("selector `{}` initialized with empty providers", opts.name);
         }
@@ -253,40 +253,53 @@ impl Handler {
     }
 
     async fn selected_proxy(&self, touch: bool) -> io::Result<AnyOutboundHandler> {
-        let proxies = get_proxies_from_providers(&self.providers, touch).await;
-        if proxies.is_empty() {
+        // GLOBAL may include every subscription. Resolve the flat selection
+        // index without waking unrelated providers or cloning later lists.
+        let current_index =
+            self.current_selected_index.load(Ordering::Relaxed) as usize;
+        let mut offset = current_index;
+        let mut fallback = None;
+        for source in &self.providers {
+            let provider = source.read().await;
+            let proxies = provider.proxies().await;
+            if let Some(proxy) = proxies.get(offset) {
+                if touch {
+                    provider.touch().await;
+                }
+                return Ok(proxy.clone());
+            }
+            if fallback.is_none()
+                && let Some(first) = proxies.first()
+            {
+                fallback = Some((source, first.clone()));
+            }
+            offset -= proxies.len();
+        }
+
+        let Some((source, first)) = fallback else {
             return Err(io::Error::other(format!(
                 "selector `{}` has no proxies",
                 self.name()
             )));
-        }
-
-        let current_index =
-            self.current_selected_index.load(Ordering::Relaxed) as usize;
-        if let Some(proxy) = proxies.get(current_index) {
-            return Ok(proxy.clone());
-        }
-
+        };
         warn!(
             "selector `{}` selected index {} out of bounds, fallback to first proxy",
             self.name(),
             current_index
         );
-        Ok(proxies[0].clone())
+        if touch {
+            source.read().await.touch().await;
+        }
+        Ok(first)
     }
 }
 
 async fn get_proxies_from_providers(
     providers: &[ThreadSafeProxyProvider],
-    touch: bool,
 ) -> Vec<AnyOutboundHandler> {
     let mut proxies = Vec::new();
     for provider in providers {
-        let provider = provider.read().await;
-        if touch {
-            provider.touch().await;
-        }
-        proxies.extend(provider.proxies().await);
+        proxies.extend(provider.read().await.proxies().await);
     }
     proxies
 }
@@ -296,7 +309,7 @@ impl DialWithConnector for Handler {}
 #[async_trait]
 impl SelectorControl for Handler {
     async fn select(&self, name: &str) -> Result<(), Error> {
-        let proxies = get_proxies_from_providers(&self.providers, false).await;
+        let proxies = get_proxies_from_providers(&self.providers).await;
         if let Some(index) = proxies.iter().position(|p| p.name() == name) {
             self.current_selected_index
                 .store(index as u16, Ordering::Relaxed);
@@ -308,7 +321,7 @@ impl SelectorControl for Handler {
 
     #[cfg(test)]
     async fn current(&self) -> String {
-        let proxies = get_proxies_from_providers(&self.providers, false).await;
+        let proxies = get_proxies_from_providers(&self.providers).await;
         proxies
             .get(self.current_selected_index.load(Ordering::Relaxed) as usize)
             .map(|p| p.name().to_owned())
@@ -429,7 +442,7 @@ impl GroupProxyAPIResponse for Handler {
     }
 
     async fn get_proxies(&self) -> Vec<AnyOutboundHandler> {
-        get_proxies_from_providers(&self.providers, false).await
+        get_proxies_from_providers(&self.providers).await
     }
 
     async fn get_active_proxy(&self) -> Option<AnyOutboundHandler> {
@@ -500,7 +513,10 @@ mod path_selection_tests {
 
     use super::{Handler, HandlerOptions, PinnedOutbound, SelectorControl};
 
-    struct TestProvider(Vec<AnyOutboundHandler>);
+    struct TestProvider {
+        nodes: Vec<AnyOutboundHandler>,
+        touches: AtomicUsize,
+    }
 
     #[async_trait]
     impl Provider for TestProvider {
@@ -527,9 +543,11 @@ mod path_selection_tests {
     #[async_trait]
     impl ProxyProvider for TestProvider {
         async fn proxies(&self) -> Vec<AnyOutboundHandler> {
-            self.0.clone()
+            self.nodes.clone()
         }
-        async fn touch(&self) {}
+        async fn touch(&self) {
+            self.touches.fetch_add(1, Ordering::Relaxed);
+        }
         async fn healthcheck(&self) {}
     }
 
@@ -587,8 +605,57 @@ mod path_selection_tests {
         })
     }
 
-    fn provider_for(nodes: Vec<AnyOutboundHandler>) -> ThreadSafeProxyProvider {
-        Arc::new(RwLock::new(TestProvider(nodes)))
+    fn provider_for(nodes: Vec<AnyOutboundHandler>) -> Arc<RwLock<TestProvider>> {
+        Arc::new(RwLock::new(TestProvider {
+            nodes,
+            touches: AtomicUsize::new(0),
+        }))
+    }
+
+    #[tokio::test]
+    async fn global_only_wakes_the_selected_provider() {
+        use crate::proxy::group::GroupProxyAPIResponse;
+        let first = provider_for(vec![mock_node("A"), mock_node("B")]);
+        let second = provider_for(vec![mock_node("C")]);
+        let selector = Handler::new(
+            HandlerOptions {
+                name: "GLOBAL".into(),
+                udp: true,
+                ..Default::default()
+            },
+            vec![provider_for(vec![]), first.clone(), second.clone()],
+            None,
+        )
+        .await;
+        selector.select("C").await.unwrap();
+        let _ = selector.as_map().await;
+        let _ = selector.support_udp().await;
+        assert_eq!(first.read().await.touches.load(Ordering::Relaxed), 0);
+        assert_eq!(second.read().await.touches.load(Ordering::Relaxed), 0);
+        let session = Session::default();
+        assert_eq!(
+            selector
+                .select_proxy_for_connection(&session)
+                .await
+                .unwrap()
+                .name(),
+            "C"
+        );
+        assert_eq!(first.read().await.touches.load(Ordering::Relaxed), 0);
+        assert_eq!(second.read().await.touches.load(Ordering::Relaxed), 1);
+
+        // A provider refresh invalidates the index. Only wake the fallback.
+        second.write().await.nodes.clear();
+        assert_eq!(
+            selector
+                .select_proxy_for_connection(&session)
+                .await
+                .unwrap()
+                .name(),
+            "A"
+        );
+        assert_eq!(first.read().await.touches.load(Ordering::Relaxed), 1);
+        assert_eq!(second.read().await.touches.load(Ordering::Relaxed), 1);
     }
 
     impl DialWithConnector for PathMock {}
@@ -689,10 +756,7 @@ mod path_selection_tests {
             udp_path_calls: AtomicUsize::new(0),
         });
         let provider: ThreadSafeProxyProvider =
-            Arc::new(RwLock::new(TestProvider(vec![
-                direct.clone(),
-                proxy.clone(),
-            ])));
+            provider_for(vec![direct.clone(), proxy.clone()]);
         let selector = Handler::new(
             HandlerOptions {
                 name: "SELECT".to_owned(),
@@ -766,10 +830,7 @@ mod path_selection_tests {
             udp_path_calls: AtomicUsize::new(0),
         });
         let provider: ThreadSafeProxyProvider =
-            Arc::new(RwLock::new(TestProvider(vec![
-                direct.clone(),
-                proxy.clone(),
-            ])));
+            provider_for(vec![direct.clone(), proxy.clone()]);
         let selector = Arc::new(
             Handler::new(
                 HandlerOptions {
@@ -875,7 +936,7 @@ mod path_selection_tests {
                     udp: true,
                     ..Default::default()
                 },
-                vec![Arc::new(RwLock::new(TestProvider(vec![direct, proxy])))],
+                vec![provider_for(vec![direct, proxy])],
                 Some("DIRECT".to_owned()),
             )
             .await,
@@ -887,7 +948,7 @@ mod path_selection_tests {
                     udp: true,
                     ..Default::default()
                 },
-                vec![Arc::new(RwLock::new(TestProvider(vec![inner.clone()])))],
+                vec![provider_for(vec![inner.clone()])],
                 None,
             )
             .await,

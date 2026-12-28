@@ -2,7 +2,6 @@ use std::{collections::HashMap, sync::Arc};
 
 use async_trait::async_trait;
 use erased_serde::Serialize;
-use tracing::debug;
 
 use crate::{
     Error,
@@ -38,13 +37,7 @@ impl PlainProvider {
             );
         }
 
-        if hc.auto() {
-            debug!("kicking off healthcheck: {}", name);
-            let hc = hc.clone();
-            tokio::spawn(async move {
-                hc.kick_off().await;
-            });
-        }
+        hc.start();
 
         Ok(Self { name, proxies, hc })
     }
@@ -101,6 +94,10 @@ impl ProxyProvider for PlainProvider {
 
     async fn touch(&self) {
         self.hc.touch().await;
+    }
+
+    async fn resume_healthcheck(&self) {
+        self.hc.resume();
     }
 
     async fn healthcheck(&self) {

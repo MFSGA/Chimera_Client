@@ -65,6 +65,15 @@ fn sanitize_delay_history_url(value: &str) -> String {
 pub mod healthcheck;
 pub mod providers;
 
+tokio::task_local! {
+    static PROBING: ();
+}
+
+// A parent group's health check is not user traffic for a nested lazy group.
+fn probing() -> bool {
+    PROBING.try_with(|_| ()).is_ok()
+}
+
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct TrafficStats {
     /// Total bytes uploaded in this session
@@ -436,10 +445,17 @@ impl ProxyManager {
         expected_echo: &str,
     ) -> std::io::Result<(Duration, Duration)> {
         let timeout = timeout.unwrap_or(Duration::from_secs(5));
-        let uri: http::Uri = url.parse().map_err(std::io::Error::other)?;
+        let uri: http::Uri = url.parse().map_err(|error| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, error)
+        })?;
         let host = uri
             .host()
-            .ok_or_else(|| std::io::Error::other("url has no host"))?
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "url has no host",
+                )
+            })?
             .to_owned();
         match uri.scheme_str() {
             Some("ws") => {}
@@ -591,7 +607,7 @@ impl ProxyManager {
                 "probe owner is not active",
             ));
         }
-        let result = probe.await;
+        let result = PROBING.scope((), probe).await;
         let delay = result.as_ref().map_or(Duration::ZERO, |(delay, _)| *delay);
         self.report_delay_for_url(name, url, result.is_ok(), Some(delay))
             .await;
@@ -606,10 +622,17 @@ impl ProxyManager {
         minimum_bytes: Option<usize>,
         sse: Option<(usize, Duration)>,
     ) -> std::io::Result<(Duration, Duration)> {
-        let uri: http::Uri = url.parse().map_err(std::io::Error::other)?;
+        let uri: http::Uri = url.parse().map_err(|error| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, error)
+        })?;
         let host = uri
             .host()
-            .ok_or_else(|| std::io::Error::other("url has no host"))?
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "url has no host",
+                )
+            })?
             .to_owned();
         match uri.scheme_str() {
             Some("http") => {}

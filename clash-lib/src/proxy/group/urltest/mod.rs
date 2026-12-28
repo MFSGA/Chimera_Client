@@ -27,12 +27,10 @@ pub struct HandlerOptions {
     pub udp: bool,
 }
 
-// Pinned and connector-based dials have different provider-touch semantics.
-// Neither capability reads nor the displayed candidate commit a selection.
+// Only a real selection wakes lazy providers and commits the tolerance baseline.
 enum Pick {
     Preview,
     Connect,
-    ConnectAndTouch,
 }
 
 pub struct Handler {
@@ -75,9 +73,7 @@ impl Handler {
     async fn fastest(&self, pick: Pick) -> Option<AnyOutboundHandler> {
         let proxy_manager = self.proxy_manager.clone();
 
-        let proxies = self
-            .get_proxies(matches!(pick, Pick::ConnectAndTouch))
-            .await;
+        let proxies = self.get_proxies(matches!(pick, Pick::Connect)).await;
         if proxies.is_empty() {
             return None;
         }
@@ -218,7 +214,7 @@ impl OutboundHandler for Handler {
         connector: &dyn RemoteConnector,
     ) -> io::Result<BoxedChainedStream> {
         let s = self
-            .fastest(Pick::ConnectAndTouch)
+            .fastest(Pick::Connect)
             .await
             .ok_or_else(|| {
                 io::Error::other(format!("no proxy found for {}", self.name()))
@@ -236,7 +232,7 @@ impl OutboundHandler for Handler {
         resolver: ThreadSafeDNSResolver,
         connector: &dyn RemoteConnector,
     ) -> io::Result<BoxedChainedDatagram> {
-        self.fastest(Pick::ConnectAndTouch)
+        self.fastest(Pick::Connect)
             .await
             .ok_or_else(|| {
                 io::Error::other(format!("no proxy found for {}", self.name()))
@@ -280,7 +276,14 @@ impl GroupProxyAPIResponse for Handler {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashMap, sync::Arc, time::Duration};
+    use std::{
+        collections::HashMap,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
 
     use async_trait::async_trait;
     use erased_serde::Serialize;
@@ -291,11 +294,11 @@ mod tests {
             ProxyManager,
             providers::{
                 Provider, ProviderType, ProviderVehicleType,
-                proxy_provider::{ProxyProvider, ThreadSafeProxyProvider},
+                proxy_provider::ProxyProvider,
             },
         },
         proxy::{
-            AnyOutboundHandler,
+            AnyOutboundHandler, OutboundHandler,
             group::GroupProxyAPIResponse,
             utils::test_utils::noop::{NoopOutboundHandler, NoopResolver},
         },
@@ -303,6 +306,7 @@ mod tests {
 
     struct TestProxyProvider {
         proxies: Vec<AnyOutboundHandler>,
+        touches: AtomicUsize,
     }
 
     #[async_trait]
@@ -338,13 +342,48 @@ mod tests {
             self.proxies.clone()
         }
 
-        async fn touch(&self) {}
+        async fn touch(&self) {
+            self.touches.fetch_add(1, Ordering::Relaxed);
+        }
 
         async fn healthcheck(&self) {}
     }
 
-    fn provider(proxies: Vec<AnyOutboundHandler>) -> ThreadSafeProxyProvider {
-        Arc::new(RwLock::new(TestProxyProvider { proxies }))
+    fn provider(proxies: Vec<AnyOutboundHandler>) -> Arc<RwLock<TestProxyProvider>> {
+        Arc::new(RwLock::new(TestProxyProvider {
+            proxies,
+            touches: AtomicUsize::new(0),
+        }))
+    }
+
+    #[tokio::test]
+    async fn only_connections_wake_lazy_providers() {
+        let member =
+            provider(vec![Arc::new(NoopOutboundHandler { name: "a".into() })]);
+        let resolver = Arc::new(NoopResolver);
+        let handler = super::Handler::new(
+            super::HandlerOptions::default(),
+            0,
+            vec![member.clone()],
+            ProxyManager::new(resolver.clone(), None),
+        );
+        let _ = handler.as_map().await;
+        let _ = handler.support_udp().await;
+        let _ = handler.support_connector().await;
+        assert_eq!(member.read().await.touches.load(Ordering::Relaxed), 0);
+
+        let session = crate::session::Session::default();
+        let _ = handler.select_proxy_for_connection(&session).await.unwrap();
+        assert_eq!(member.read().await.touches.load(Ordering::Relaxed), 1);
+        // Failed direct dials count as demand too. The mock never opens a socket.
+        assert!(
+            handler
+                .connect_stream(&session, resolver.clone())
+                .await
+                .is_err()
+        );
+        assert!(handler.connect_datagram(&session, resolver).await.is_err());
+        assert_eq!(member.read().await.touches.load(Ordering::Relaxed), 3);
     }
 
     #[tokio::test]
