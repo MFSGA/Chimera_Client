@@ -120,8 +120,6 @@ impl Config {
 
 pub struct GlobalState {
     log_level: LogLevel,
-    #[cfg(feature = "tun")]
-    tunnel_runner: ArcRunner,
     dns_listener: ArcRunner,
     reload_tx: mpsc::Sender<(Config, oneshot::Sender<Result<()>>)>,
     network_reset_tx:

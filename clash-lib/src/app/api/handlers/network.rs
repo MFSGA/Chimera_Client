@@ -231,8 +231,6 @@ mod tests {
         let (network_reset_tx, _) = tokio::sync::mpsc::channel(1);
         let global = Arc::new(tokio::sync::Mutex::new(GlobalState {
             log_level: crate::config::def::LogLevel::Info,
-            #[cfg(feature = "tun")]
-            tunnel_runner: Arc::new(NoopRunner),
             dns_listener: Arc::new(NoopRunner),
             reload_tx: tokio::sync::mpsc::channel(1).0,
             network_reset_tx,

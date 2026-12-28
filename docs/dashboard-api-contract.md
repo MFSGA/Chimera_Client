@@ -39,6 +39,37 @@ matching TypeScript model and add or adjust the focused contract assertion in
 the same change. Preserve the existing route and field names unless a separate
 compatibility change is intended.
 
+## TUN status in GET /configs
+
+The read-only `tun` object describes the current instance. Clients talking to
+older cores should treat a missing object as unknown. A disabled, starting,
+failed, stopped or uncompiled TUN returns the following shape.
+
+```json
+{"enable": false, "device": "", "auto-route": false, "route-address": []}
+```
+
+The runner publishes `enable: true` after device and route setup, when its
+packet handlers are ready. Each replacement or rollback runner owns its own
+status. The controller reads only its own runner, including during listener
+replacement. Shutdown, cancellation and task exit invalidate that status.
+
+| Runtime setup | `device` | `auto-route` | `route-address` |
+| --- | --- | --- | --- |
+| Default capture (`route-all`) | OS interface name | `true` | `[]` for the desktop's default route check |
+| Specific routes installed by the core | OS interface name | `true` | Effective IPv4 and IPv6 CIDRs, including injected Fake-IP routes |
+| Named device without managed routes | OS interface name | `false` | `[]` |
+| External descriptor or unsupported routing platform | `""` | `false` | `[]` |
+
+An unavailable device name is empty. Device URLs, query parameters and file
+descriptors stay private. Here `auto-route` tells the desktop whether to check
+routes managed by the core. Explicit YAML routes still use `tun.routes`.
+The response field `route-address` is read-only. PATCH ignores `tun` and can
+return 202 without changing it. Reload the configuration and read back the
+status to check a change. The response cannot prove that host routes still
+exist or that packets traverse the tunnel. The [Windows host probe](https://github.com/MFSGA/Chimera/blob/f8d6e5a466726dfc43a329e27c414cf0f1460d08/backend/tauri/src/features/agent/tun_host_probe.rs#L66-L184)
+checks the adapter and routes separately.
+
 ## Iteration record
 
 ### 2026-10-25 — establish an executable Dashboard API contract

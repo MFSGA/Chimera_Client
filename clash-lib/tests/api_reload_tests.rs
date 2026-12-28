@@ -142,6 +142,7 @@ async fn put_configs_reloads_runtime_from_file() {
     let initial_json: serde_json::Value = serde_json::from_slice(&initial_body)
         .expect("failed to parse initial response");
     assert_eq!(initial_json["mode"], "global");
+    assert_eq!(initial_json["tun"]["enable"], false);
 
     let mode_url = format!("http://127.0.0.1:{api_port}/configs/mode");
     let mode_override_request = hyper::Request::builder()
@@ -192,6 +193,7 @@ async fn put_configs_reloads_runtime_from_file() {
     let reloaded_json: serde_json::Value = serde_json::from_slice(&reloaded_body)
         .expect("failed to parse reloaded response");
     assert_eq!(reloaded_json["mode"], "rule");
+    assert_eq!(reloaded_json["tun"], initial_json["tun"]);
 
     let reloaded_mode_request = hyper::Request::builder()
         .uri(&mode_url)
@@ -418,6 +420,7 @@ async fn data_plane_bind_failure_restores_existing_runtime() {
         serde_json::from_slice(&body).expect("failed to parse restored config");
     assert_eq!(config["mode"], "global");
     assert_eq!(config["socks-port"], patched_socks_port);
+    assert_eq!(config["tun"]["enable"], false);
 
     drop(blocked_socks);
     assert!(clash_lib::shutdown());
@@ -502,6 +505,7 @@ async fn failed_reload_keeps_existing_runtime_available() {
     let body = response.collect().await.unwrap().to_bytes();
     let config: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(config["mode"], "global");
+    assert_eq!(config["tun"]["enable"], false);
     wait_port_ready(socks_port);
 
     assert!(clash_lib::shutdown());

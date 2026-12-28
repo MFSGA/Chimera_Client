@@ -53,6 +53,8 @@ external-controller: 127.0.0.1:{api_port}
 secret: clash-rs
 tun:
   enable: false
+  device: "dev://utun1989?guid=unused"
+  routes: ["192.0.2.0/24"]
 proxies:
   - {{name: DIRECT_alias, type: direct}}
   - {{name: REJECT_alias, type: reject}}
@@ -193,6 +195,16 @@ async fn test_dashboard_controller_response_shapes() {
     assert!(config["ipv6"].is_boolean());
     assert!(config["allow-lan"].is_boolean());
     assert!(config["listeners"].is_array());
+    assert_eq!(
+        config["tun"],
+        serde_json::json!({
+            "enable": false,
+            "device": "",
+            "auto-route": false,
+            "route-address": []
+        }),
+        "disabled TUN must not expose dormant device or route settings"
+    );
 
     let response = get(api_port, "/proxies", true).await;
     assert_eq!(response.status(), http::StatusCode::OK);
@@ -271,4 +283,86 @@ async fn test_auth_required() {
     let (_clash, api_port) = start_client();
     let response = get(api_port, "/", false).await;
     assert_eq!(response.status(), http::StatusCode::UNAUTHORIZED);
+}
+
+#[cfg(all(feature = "tun", target_os = "macos"))]
+#[tokio::test(flavor = "current_thread")]
+#[serial_test::serial]
+async fn tun_readback_tracks_reload_and_failed_controller_replacement() {
+    use std::os::{fd::IntoRawFd, unix::net::UnixDatagram};
+
+    async fn reload(port: u16, payload: String) -> http::StatusCode {
+        let url = format!("http://127.0.0.1:{port}/configs");
+        let request = hyper::Request::put(&url)
+            .header(http::header::AUTHORIZATION, "Bearer clash-rs")
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .body(http_body_util::Full::new(Bytes::from(
+                serde_json::json!({"payload": payload}).to_string(),
+            )))
+            .unwrap();
+        send_http_request(url.parse().unwrap(), request)
+            .await
+            .unwrap()
+            .status()
+    }
+
+    let (api_port, socks_port) = available_ports();
+    let config = |port: u16| {
+        format!(
+            "external-controller: 127.0.0.1:{port}\nsecret: clash-rs\n\
+         allow-lan: false\nbind-address: 127.0.0.1\n\
+         socks-port: {socks_port}\nmmdb: null\ndns: {{enable: false}}\n\
+         rules: [\"MATCH,DIRECT\"]\n"
+        )
+    };
+    let cwd = tempfile::tempdir().unwrap();
+    let _clash = ClashInstance::start(
+        Options {
+            config: Config::Str(config(api_port)),
+            cwd: Some(cwd.path().to_string_lossy().into_owned()),
+            rt: None,
+            log_file: None,
+            config_path: None,
+        },
+        vec![api_port, socks_port],
+    )
+    .unwrap();
+
+    // Transfer ownership once. No system adapter or route is created.
+    let (device, _peer) = UnixDatagram::pair().unwrap();
+    let enabled = format!(
+        "{}tun: {{enable: true, device: \"fd://{}\", auto-route: false}}\n",
+        config(api_port),
+        device.into_raw_fd()
+    );
+    assert_eq!(
+        reload(api_port, enabled).await,
+        http::StatusCode::NO_CONTENT
+    );
+    let active = serde_json::json!({
+        "enable": true, "device": "", "auto-route": false, "route-address": []
+    });
+    assert_eq!(
+        response_json(get(api_port, "/configs", true).await).await["tun"],
+        active
+    );
+
+    // A failed controller bind leaves the active data plane running.
+    let blocked = TcpListener::bind("127.0.0.1:0").unwrap();
+    assert_eq!(
+        reload(api_port, config(blocked.local_addr().unwrap().port())).await,
+        http::StatusCode::INTERNAL_SERVER_ERROR
+    );
+    assert_eq!(
+        response_json(get(api_port, "/configs", true).await).await["tun"],
+        active
+    );
+    assert_eq!(
+        reload(api_port, config(api_port)).await,
+        http::StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        response_json(get(api_port, "/configs", true).await).await["tun"]["enable"],
+        false
+    );
 }
