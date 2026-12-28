@@ -41,6 +41,19 @@ pub struct DnsUpstreamHealth {
     pub last_error: Option<String>,
 }
 
+impl DnsUpstreamHealth {
+    fn current_status(&self, now: u64) -> &DnsHealthStatus {
+        let last_observed = self.last_success_at.max(self.last_failure_at);
+        if last_observed.is_none_or(|timestamp| {
+            now.saturating_sub(timestamp) > OBSERVATION_MAX_AGE_SECS
+        }) {
+            &DnsHealthStatus::Unknown
+        } else {
+            &self.status
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DnsGroupHealth {
@@ -167,79 +180,103 @@ impl DnsHealthTracker {
         }
     }
 
+    /// Read the primary path without copying upstream names or error details.
+    pub(crate) fn status(&self) -> DnsHealthStatus {
+        let state = self.lock();
+        let now = unix_timestamp();
+        let mut main = GroupStatus::default();
+        let mut fallback = GroupStatus::default();
+        for (group, client) in &state.clients {
+            let target = match group.as_str() {
+                "main" => &mut main,
+                "fallback" => &mut fallback,
+                _ => continue,
+            };
+            target.observe(client.current_status(now));
+        }
+        overall_status(main.finish(), fallback.finish())
+    }
+
     pub(crate) fn snapshot(&self) -> DnsHealthSnapshot {
         let state = self.lock();
         let mut groups: BTreeMap<String, Vec<DnsUpstreamHealth>> = BTreeMap::new();
         let now = unix_timestamp();
         for (group, client) in &state.clients {
             let mut current = client.clone();
-            let last_observed = current.last_success_at.max(current.last_failure_at);
-            if last_observed.is_none_or(|timestamp| {
-                now.saturating_sub(timestamp) > OBSERVATION_MAX_AGE_SECS
-            }) {
-                current.status = DnsHealthStatus::Unknown;
-            }
+            current.status = client.current_status(now).clone();
             groups.entry(group.clone()).or_default().push(current);
         }
+        drop(state);
         let groups: Vec<_> = groups
             .into_iter()
             .map(|(name, upstreams)| {
-                let status =
-                    status_of(upstreams.iter().map(|client| &client.status));
+                let mut group = GroupStatus::default();
+                for client in &upstreams {
+                    group.observe(&client.status);
+                }
                 DnsGroupHealth {
                     name,
-                    status,
+                    status: group.finish().unwrap_or(DnsHealthStatus::Unknown),
                     upstreams,
                 }
             })
             .collect();
 
-        let main = groups.iter().find(|g| g.name == "main");
-        let fallback = groups.iter().find(|g| g.name == "fallback");
-        let status = match (main, fallback) {
-            (None, _) => DnsHealthStatus::Unknown,
-            (Some(main), None) => main.status.clone(),
-            (Some(main), Some(fallback)) => match (&main.status, &fallback.status) {
-                (
-                    DnsHealthStatus::Healthy,
-                    DnsHealthStatus::Unavailable | DnsHealthStatus::Degraded,
-                ) => DnsHealthStatus::Degraded,
-                (DnsHealthStatus::Healthy, _) => DnsHealthStatus::Healthy,
-                (DnsHealthStatus::Unavailable, DnsHealthStatus::Unavailable) => {
-                    DnsHealthStatus::Unavailable
-                }
-                (DnsHealthStatus::Unknown, _) | (_, DnsHealthStatus::Unknown) => {
-                    DnsHealthStatus::Unknown
-                }
-                _ => DnsHealthStatus::Degraded,
-            },
+        let status_for = |name: &str| {
+            groups
+                .iter()
+                .find(|g| g.name == name)
+                .map(|g| g.status.clone())
         };
         DnsHealthSnapshot {
             enabled: true,
-            status,
+            status: overall_status(status_for("main"), status_for("fallback")),
             passive: true,
             groups,
         }
     }
 }
 
-fn status_of<'a>(
-    states: impl IntoIterator<Item = &'a DnsHealthStatus>,
-) -> DnsHealthStatus {
-    let states: Vec<_> = states.into_iter().collect();
-    if states.is_empty() || states.iter().any(|s| **s == DnsHealthStatus::Unknown) {
-        return DnsHealthStatus::Unknown;
+#[derive(Default)]
+struct GroupStatus {
+    healthy: bool,
+    unavailable: bool,
+    unknown: bool,
+}
+
+impl GroupStatus {
+    fn observe(&mut self, status: &DnsHealthStatus) {
+        match status {
+            DnsHealthStatus::Unknown => self.unknown = true,
+            DnsHealthStatus::Healthy => self.healthy = true,
+            _ => self.unavailable = true,
+        }
     }
-    let healthy = states
-        .iter()
-        .filter(|s| ***s == DnsHealthStatus::Healthy)
-        .count();
-    if healthy == states.len() {
-        DnsHealthStatus::Healthy
-    } else if healthy == 0 {
-        DnsHealthStatus::Unavailable
-    } else {
-        DnsHealthStatus::Degraded
+
+    fn finish(self) -> Option<DnsHealthStatus> {
+        match (self.unknown, self.healthy, self.unavailable) {
+            (true, _, _) => Some(DnsHealthStatus::Unknown),
+            (false, true, true) => Some(DnsHealthStatus::Degraded),
+            (false, true, false) => Some(DnsHealthStatus::Healthy),
+            (false, false, true) => Some(DnsHealthStatus::Unavailable),
+            (false, false, false) => None,
+        }
+    }
+}
+
+fn overall_status(
+    main: Option<DnsHealthStatus>,
+    fallback: Option<DnsHealthStatus>,
+) -> DnsHealthStatus {
+    use DnsHealthStatus::{Degraded, Healthy, Unavailable, Unknown};
+    match (main, fallback) {
+        (None, _) => Unknown,
+        (Some(main), None) => main,
+        (Some(Healthy), Some(Unavailable | Degraded)) => Degraded,
+        (Some(Healthy), _) => Healthy,
+        (Some(Unavailable), Some(Unavailable)) => Unavailable,
+        (Some(Unknown), _) | (_, Some(Unknown)) => Unknown,
+        _ => Degraded,
     }
 }
 
@@ -298,6 +335,44 @@ pub(crate) fn observe_clients(
 mod tests {
     use super::*;
     use hickory_proto::op::{Message, OpCode};
+
+    #[test]
+    fn status_matches_snapshot_across_path_changes_and_expiry() {
+        use DnsHealthStatus::{Degraded, Healthy, Unavailable, Unknown};
+
+        let tracker = DnsHealthTracker::default();
+        let check = |expected| {
+            assert_eq!(tracker.status(), expected);
+            assert_eq!(tracker.snapshot().status, expected);
+        };
+        let success = Ok(Message::response(0, OpCode::Query));
+        let failure = Err(anyhow::anyhow!("timeout"));
+        check(Unknown);
+        let bootstrap = tracker.register("bootstrap", "bootstrap".into());
+        tracker.record(bootstrap, &success);
+        let main = tracker.register("main", "primary".into());
+        tracker.record(main, &failure);
+        check(Unavailable);
+        let backup = tracker.register("fallback", "backup".into());
+        check(Unknown);
+        tracker.record(backup, &failure);
+        check(Unavailable);
+        tracker.record(main, &success);
+        check(Degraded);
+        tracker.lock().clients[backup].1.last_failure_at = Some(0);
+        check(Healthy);
+        tracker.record(backup, &success);
+        let second = tracker.register("main", "secondary".into());
+        check(Unknown);
+        tracker.record(second, &failure);
+        check(Degraded);
+        tracker.lock().clients[second].1.last_failure_at = Some(0);
+        check(Unknown);
+        tracker.record(second, &success);
+        check(Healthy);
+        tracker.invalidate();
+        check(Unknown);
+    }
 
     #[test]
     fn new_health_is_unknown_and_not_assumed_healthy() {

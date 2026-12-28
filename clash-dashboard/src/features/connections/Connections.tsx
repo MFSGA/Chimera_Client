@@ -1,6 +1,9 @@
 import { Fragment, useState } from 'react';
+import { Link } from 'react-router-dom';
 import { useMutation } from '@tanstack/react-query';
 import { closeAllConnections, closeConnection } from '@/lib/api/connections';
+import { isFlowId } from '@/lib/flowId';
+import { useDiagnosticLink } from '@/lib/diagnosticLink';
 import { getWsUrl } from '@/lib/api/client';
 import { ConnectionExplanation } from './ConnectionExplanation';
 import { useApiSettingsRevision } from '@/hooks/useApiSettingsRevision';
@@ -33,6 +36,7 @@ function IconBadge({ bg, children }: { bg: string; children: React.ReactNode }) 
 }
 
 export function Connections() {
+  const diagnose = useDiagnosticLink();
   const [search, setSearch] = useState('');
   const revision = useApiSettingsRevision();
   const [selected, setSelected] = useState<{ id: string; revision: number } | null>(null);
@@ -189,6 +193,16 @@ export function Connections() {
                           <Route size={12} aria-hidden="true" />
                           {expanded === conn.id ? 'Hide route' : 'Explain route'}
                         </button>
+                        {readyState === 'OPEN' && isFlowId(conn.id) && (
+                          <Link
+                            to="/diagnostics"
+                            onClick={event => diagnose(event, conn.id)}
+                            aria-label={`Diagnose connection to ${conn.metadata.host || conn.metadata.destinationIP || conn.id} from port ${conn.metadata.sourcePort}`}
+                            className="shrink-0 py-1 font-medium text-[#0071e3] hover:underline"
+                          >
+                            Diagnose
+                          </Link>
+                        )}
                         {conn.metadata.process && (
                           <span className="truncate" style={{ color: 'var(--color-text-tertiary)' }}>{conn.metadata.process}</span>
                         )}

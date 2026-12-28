@@ -7,6 +7,7 @@ pub use dispatcher_impl::Dispatcher;
 pub use statistics_manager::{
     FlowEndReason, StatisticsManager, set_closed_flows_cap,
 };
+pub(crate) use statistics_manager::{FlowLifecycle, RecentClosure};
 
 #[cfg(feature = "hysteria")]
 pub(crate) use tracked::OwnedChunkChainedStreamWrapper;

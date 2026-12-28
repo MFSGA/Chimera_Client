@@ -9,6 +9,11 @@ export interface Capabilities {
   };
   outboundProtocols: string[];
   features: string[];
+  diagnostics?: {
+    schemaVersion: number;
+    instanceId: string;
+    features: string[];
+  };
 }
 export interface MemoryData {
   inuse: number;

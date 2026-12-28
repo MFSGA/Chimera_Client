@@ -18,6 +18,17 @@ pub struct RoundRobin {
 }
 
 impl RoundRobin {
+    pub(super) fn peek(
+        &self,
+        proxies: &[AnyOutboundHandler],
+    ) -> Option<AnyOutboundHandler> {
+        if proxies.is_empty() {
+            return None;
+        }
+        let index = self.next.load(Ordering::Relaxed) % proxies.len();
+        Some(proxies[index].clone())
+    }
+
     pub fn select(
         &self,
         proxies: &[AnyOutboundHandler],
@@ -66,6 +77,23 @@ impl StickySession {
         proxies: &[AnyOutboundHandler],
         session: &Session,
     ) -> io::Result<AnyOutboundHandler> {
+        self.choose(proxies, session, true).await
+    }
+
+    pub(super) async fn peek(
+        &self,
+        proxies: &[AnyOutboundHandler],
+        session: &Session,
+    ) -> Option<AnyOutboundHandler> {
+        self.choose(proxies, session, false).await.ok()
+    }
+
+    async fn choose(
+        &self,
+        proxies: &[AnyOutboundHandler],
+        session: &Session,
+        remember: bool,
+    ) -> io::Result<AnyOutboundHandler> {
         if proxies.is_empty() {
             return Err(io::Error::other("load-balance group has no proxies"));
         }
@@ -73,7 +101,8 @@ impl StickySession {
             format!("{}-{}", session.source.ip(), destination_key(session))
                 .as_bytes(),
         );
-        if let Some(index) = self.cache.lock().await.get(&key).copied()
+        let cached = self.cache.lock().await.get(&key).copied();
+        if let Some(index) = cached
             && let Some(proxy) = proxies.get(index)
             && self.proxy_manager.alive(proxy.name()).await
         {
@@ -85,6 +114,9 @@ impl StickySession {
             let index = (start + offset) % proxies.len();
             let proxy = &proxies[index];
             if self.proxy_manager.alive(proxy.name()).await {
+                if !remember {
+                    return Ok(proxy.clone());
+                }
                 let mut cache = self.cache.lock().await;
                 if cache.len() >= 1024 && !cache.contains_key(&key) {
                     cache.clear();
@@ -199,6 +231,23 @@ mod tests {
     #[test]
     fn consistent_hash_rejects_empty_proxy_lists() {
         assert!(ConsistentHash.select(&[], &Session::default()).is_err());
+    }
+
+    #[tokio::test]
+    async fn sticky_preview_does_not_seed_or_evict_sessions() {
+        let manager = ProxyManager::new(Arc::new(NoopResolver), None);
+        let proxies = proxies(&["a", "b"]);
+        let strategy = StickySession::new(manager);
+        let session = Session::default();
+        let preview = strategy.peek(&proxies, &session).await.unwrap();
+        assert!(strategy.cache.lock().await.is_empty());
+        let selected = strategy.select(&proxies, &session).await.unwrap();
+        assert_eq!(preview.name(), selected.name());
+        let mut full = HashMap::new();
+        full.extend((0..1024).map(|i| (i, 0)));
+        *strategy.cache.lock().await = full.clone();
+        assert!(strategy.peek(&proxies, &session).await.is_some());
+        assert_eq!(*strategy.cache.lock().await, full);
     }
 
     #[tokio::test]

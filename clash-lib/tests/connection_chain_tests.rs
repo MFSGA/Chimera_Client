@@ -421,6 +421,18 @@ async fn ref_compat_connections_report_proxy_chain_names() {
     assert_eq!(decision["outcome"], "connected");
     assert_eq!(decision["route"]["rule"], "Match");
     assert_eq!(decision["route"]["outbound"], "selector");
+    let caps = get_api_json(api_port, "/capabilities").await;
+    let instance = caps["diagnostics"]["instanceId"].as_str().unwrap();
+    let active =
+        get_api_json(api_port, &format!("/flows/{id}?instanceId={instance}")).await;
+    assert_eq!(active["instanceId"], instance);
+    assert_eq!(active["flowId"], id);
+    assert_eq!(active["lifecycle"]["id"], id);
+    assert_eq!(active["lifecycle"]["state"], "active");
+    assert_eq!(active["lifecycle"]["protocol"], "tcp");
+    assert_eq!(active["decision"]["flowId"], id);
+    assert_eq!(active["decision"]["outboundKind"], "named");
+    assert!(!active.to_string().contains("selector"));
     release.send(()).unwrap();
     request_task.await.expect("proxy request task failed");
     target_task.await.expect("HTTP target task failed");
@@ -531,6 +543,35 @@ async fn direct_tcp_flow_is_queryable_from_path_explain() {
     )
     .await;
     assert_eq!(detail, connected_decision);
+    drop(stream);
+    let closed = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let snapshot =
+                get_api_json(api_port, &format!("/flows/{flow_id}")).await;
+            if snapshot["lifecycle"]["state"] == "closed" {
+                break snapshot;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("missing closed tracker");
+    assert_eq!(closed["lifecycle"]["id"], flow_id);
+    assert!(closed["lifecycle"]["closedAt"].is_string());
+    assert!(closed["lifecycle"]["endReason"].is_string());
+    assert_eq!(closed["decision"]["outboundKind"], "direct");
+    assert_eq!(closed["decision"]["flowId"], flow_id);
+    assert!(!closed.to_string().contains("127.0.0.1"));
+    let overview = get_api_json(api_port, "/diagnostics").await;
+    let event = overview["closures"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["flowId"] == flow_id)
+        .unwrap();
+    assert_eq!(event["endReason"], closed["lifecycle"]["endReason"]);
+    assert!(event["closedAtMs"].is_i64());
+    assert!(!overview.to_string().contains("127.0.0.1"));
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -617,6 +658,26 @@ async fn direct_tcp_dial_failure_is_queryable_from_path_explain() {
     .await
     .expect("timed out querying the failed DIRECT Explain detail");
     assert_eq!(detail, failed_decision);
+    let attempt = get_api_json(api_port, &format!("/flows/{flow_id}")).await;
+    assert!(attempt["lifecycle"].is_null());
+    assert_eq!(attempt["decision"]["outcome"], "dialFailed");
+    assert_eq!(attempt["decision"]["flowId"], flow_id);
+    assert!(attempt["decision"].get("reason").is_none());
+    assert!(attempt["decision"].get("destination").is_none());
+    let overview = get_api_json(api_port, "/diagnostics").await;
+    assert!(
+        overview["attempts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| {
+                entry["flowId"] == flow_id && entry["outcome"] == "dialFailed"
+            })
+    );
+    assert_eq!(
+        get_api_json(api_port, &format!("/flows/{flow_id}")).await,
+        attempt
+    );
 }
 
 #[cfg(feature = "tun")]
@@ -1547,6 +1608,10 @@ async fn assert_connected_udp_flow_explain(
     )
     .await;
     assert_eq!(detail, decision);
+    let udp = get_api_json(api_port, &format!("/flows/{flow_id}")).await;
+    assert_eq!(udp["lifecycle"]["id"], flow_id);
+    assert_eq!(udp["lifecycle"]["protocol"], "udp");
+    assert_eq!(udp["decision"]["flowId"], flow_id);
 }
 
 #[tokio::test(flavor = "current_thread")]

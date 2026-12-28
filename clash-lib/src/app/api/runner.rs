@@ -446,10 +446,15 @@ impl Runner for ApiRunner {
 
         let handle = tokio::spawn(async move {
             info!("Starting API server");
+            // One identity per controller lifetime, shared by its HTTP and IPC routes.
+            let instance_id = uuid::Uuid::new_v4();
             let rule_routes = handlers::rule::routes(router.clone());
             let router = Router::new()
                 .route("/", get(handlers::hello::handle))
-                .route("/capabilities", get(handlers::capabilities::get))
+                .route(
+                    "/capabilities",
+                    get(move || handlers::capabilities::get(instance_id)),
+                )
                 .route("/traffic", get(handlers::traffic::handle))
                 .route("/user-stats", get(handlers::user_stats::handle))
                 .route("/version", get(handlers::version::handle))
@@ -476,7 +481,7 @@ impl Runner for ApiRunner {
                         dispatcher.clone(),
                         global_state.clone(),
                         #[cfg(feature = "tun")]
-                        tun_runtime,
+                        tun_runtime.clone(),
                         dns_resolver.clone(),
                         control_plane_dns_resolver.clone(),
                         dns_listen_addr,
@@ -499,6 +504,14 @@ impl Runner for ApiRunner {
                     handlers::provider::rule_routes(router.clone()),
                 )
                 .nest("/group", handlers::group::routes(outbound_manager.clone()))
+                .merge(handlers::diagnostics::routes(
+                    instance_id,
+                    statistics_manager.clone(),
+                    global_state.clone(),
+                    dns_resolver.clone(),
+                    #[cfg(feature = "tun")]
+                    tun_runtime,
+                ))
                 .nest("/flows", handlers::flows::routes(statistics_manager))
                 .nest("/dns", handlers::dns::routes(dns_resolver.clone()))
                 .nest("/network", handlers::network::routes(global_state.clone()))

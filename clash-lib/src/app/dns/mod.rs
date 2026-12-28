@@ -219,6 +219,12 @@ pub trait ClashResolver: Sync + Send {
     fn dns_health_snapshot(&self) -> Option<DnsHealthSnapshot> {
         None
     }
+
+    /// Overall passive health, or Disabled when the resolver has no tracker.
+    fn dns_health_status(&self) -> DnsHealthStatus {
+        self.dns_health_snapshot()
+            .map_or(DnsHealthStatus::Disabled, |snapshot| snapshot.status)
+    }
 }
 
 /// Returns the IP address if `host` is a valid IP literal, otherwise `None`.

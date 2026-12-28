@@ -1,4 +1,5 @@
 import { Fragment, useMemo, useState } from 'react';
+import { Link } from 'react-router-dom';
 import { ResponsiveSankey } from '@nivo/sankey';
 import type { SankeyLinkDatum, SankeyNodeDatum } from '@nivo/sankey';
 import { Activity, ArrowUp, ArrowDown, GitBranch, ChevronUp, ChevronDown, Search } from 'lucide-react';
@@ -6,6 +7,8 @@ import { SummaryPreview } from '@/features/connections/SummaryPreview';
 import { useApiSettingsRevision } from '@/hooks/useApiSettingsRevision';
 import { useFlows } from '@/hooks/useFlows';
 import type { FlowRecord } from '@/hooks/useFlows';
+import { isFlowId } from '@/lib/flowId';
+import { useDiagnosticLink } from '@/lib/diagnosticLink';
 import { buildSankeyData, countryFlag, formatBytes, formatRelative, protocolColor } from './flowModel';
 import { summarizeFlow } from './flowSummary';
 import type { FlowLink, FlowNode } from './flowModel';
@@ -69,6 +72,46 @@ function SortIcon({ field, active, dir }: { field: SortField; active: SortField;
 // Match the controller's aggregation key, independent of sort order.
 function groupKey(flow: FlowRecord) {
   return JSON.stringify([flow.dstHost, flow.dstPort, flow.protocol]);
+}
+
+const FLOW_IDS_PER_PAGE = 8;
+
+function FlowDiagnostics({ ids }: { ids: FlowRecord['flowIds'] }) {
+  const diagnose = useDiagnosticLink();
+  const [page, setPage] = useState(0);
+  if (!Array.isArray(ids) || ids.length === 0) {
+    return <p className="mt-3">No individual flow IDs were reported for this group.</p>;
+  }
+
+  // Group membership and order can change on every update. Link by ID, never by position.
+  const pages = Math.ceil(ids.length / FLOW_IDS_PER_PAGE);
+  const current = Math.min(page, pages - 1);
+  const start = current * FLOW_IDS_PER_PAGE;
+  const visible = ids.slice(start, start + FLOW_IDS_PER_PAGE).filter(isFlowId);
+  return (
+    <details className="mt-3">
+      <summary className="cursor-pointer font-medium text-[#0071e3]">Diagnose an individual flow</summary>
+      <p className="mt-2">Choose the exact flow ID. Connections in this group can have different outcomes.</p>
+      {visible.length === 0 && <p>No valid flow IDs on this page.</p>}
+      {visible.map(flowId => (
+        <Link
+          key={flowId}
+          to="/diagnostics"
+          onClick={event => diagnose(event, flowId)}
+          className="block w-fit break-all py-1 font-mono text-[12px] text-[#0071e3] hover:underline"
+        >
+          {flowId}
+        </Link>
+      ))}
+      {pages > 1 && (
+        <div className="mt-2 flex items-center gap-3">
+          <button type="button" disabled={current === 0} onClick={() => setPage(current - 1)} className="text-[#0071e3] disabled:opacity-50">Previous</button>
+          <span aria-live="polite">{current + 1} / {pages}</span>
+          <button type="button" disabled={current + 1 === pages} onClick={() => setPage(current + 1)} className="text-[#0071e3] disabled:opacity-50">Next</button>
+        </div>
+      )}
+    </details>
+  );
 }
 
 export function Flows() {
@@ -434,6 +477,7 @@ function FlowView() {
                         <div className="sticky left-0 w-fit max-w-[85vw] border-l-2 border-[#0071e3] px-4 py-3 text-[13px] text-(--color-text-secondary)">
                           <p>{summary.hint}</p>
                           <SummaryPreview key={summary.prompt} prompt={summary.prompt} />
+                          <FlowDiagnostics key={String(includeClosed)} ids={flow.flowIds} />
                         </div>
                       </td>
                     </tr>

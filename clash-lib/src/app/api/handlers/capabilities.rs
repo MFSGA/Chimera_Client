@@ -7,6 +7,15 @@ pub struct Capabilities {
     platform: Platform,
     outbound_protocols: Vec<&'static str>,
     features: Vec<&'static str>,
+    diagnostics: Diagnostics,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Diagnostics {
+    schema_version: u8,
+    instance_id: uuid::Uuid,
+    features: &'static [&'static str],
 }
 
 #[derive(Serialize)]
@@ -16,7 +25,7 @@ struct Platform {
     architecture: &'static str,
 }
 
-pub async fn get() -> Json<Capabilities> {
+pub async fn get(instance_id: uuid::Uuid) -> Json<Capabilities> {
     use crate::config::internal::proxy::OPTIONAL_OUTBOUNDS;
 
     let mut outbound_protocols = vec!["direct", "reject", "socks5", "vless"];
@@ -62,6 +71,17 @@ pub async fn get() -> Json<Capabilities> {
         },
         outbound_protocols,
         features,
+        diagnostics: Diagnostics {
+            schema_version: 1,
+            instance_id,
+            features: &[
+                "pathDecision",
+                "dnsHealth",
+                "tunStatus",
+                "flowDetail",
+                "overview",
+            ],
+        },
     })
 }
 
@@ -71,7 +91,7 @@ mod tests {
 
     #[tokio::test]
     async fn client_capability_reports_protocols_that_are_always_compiled() {
-        let axum::Json(capabilities) = get().await;
+        let axum::Json(capabilities) = get(uuid::Uuid::new_v4()).await;
         for protocol in ["direct", "reject", "socks5", "vless"] {
             assert!(capabilities.outbound_protocols.contains(&protocol));
         }

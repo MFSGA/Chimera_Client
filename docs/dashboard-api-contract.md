@@ -17,6 +17,7 @@ and the Dashboard TypeScript build.
 | Proxy and rule providers | `/providers/proxies`, `/providers/rules` and their detail routes | `ProxyProvider`, `RuleProvider` | `api_smoke_tests`, `api_provider_tests` |
 | Rules and connections | `GET /rules`, `GET /connections` | `Rule[]`, `ConnectionsData`, `Connection` | `api_smoke_tests`, `connection_chain_tests` |
 | Explain route for a selected connection | `GET /runtime/network/path-decision/{flow_id}` | `NetworkPathDecisionRecord` | `connection_chain_tests`, `api_smoke_tests` |
+| Diagnostic snapshot and exact flow | `GET /diagnostics`, `GET /flows/{flow_id}?instanceId={uuid}` | `Overview`, `FlowDetail` in `features/diagnostics` | `api_smoke_tests`, `api_reload_tests`, `connection_chain_tests`, `diagnose.test.mjs`, `diagnostic-overview.test.mjs` |
 | DNS lookup | `GET /dns/query` | `DNSQueryResult` | DNS handler tests |
 | Live traffic, connections, logs, and flows | `/ws/traffic`, `/ws/connections`, `/ws/logs`, `/ws/flows` | `TrafficData`, `ConnectionsData`, `LogEntry`, `FlowRecord` | WebSocket contract tests, log WebSocket integration test, logging and flow handler tests |
 
@@ -62,6 +63,41 @@ when the next instance binds the same address. The Dashboard clears the
 last snapshot and its summary on disconnect. It waits for the first frame
 from the replacement before showing flows again. The HTTP response format,
 WebSocket payload and authentication requirements remain unchanged.
+
+## Passive diagnostics
+
+`GET /capabilities` has an optional `diagnostics` object with `schemaVersion`,
+`instanceId` and `features`. Version 1 supports `overview` and `flowDetail`.
+A controller replacement generates a new UUID even when the address is reused.
+The Dashboard reads the version and ID from the overview itself, saving a
+separate capabilities request. Legacy controllers may omit these fields.
+
+Both reads use normal controller authentication. The overview returns the
+instance, capture time, config, policy and network versions, network phase,
+passive DNS status, TUN task readiness and two bounded event lists. Each list
+holds up to 16 entries. A discarded attempt and a closure may share an ID.
+The lists cover different retention windows and cannot establish an error rate.
+
+The detail route checks an optional instance UUID and requires one flow UUID.
+Its lifecycle and decision can expire independently. A 404 means neither is
+available at lookup time, including a possible handoff to closed history.
+An instance conflict (409) or access denial invalidates the snapshot.
+An individual timeout or missing record keeps the overview available for retry.
+Refresh, leaving the page or changing controller settings cancels pending reads.
+The snapshot is discarded after five minutes. No diagnostic polling, WebSocket
+or active probe is required. The existing layout version check is unchanged.
+
+Links from Connections, Network and Flows transfer the ID once in memory.
+Only an opaque ticket enters browser history. The source settings and
+revision must still match when the new view opens. Reloading the page,
+opening a new tab or revisiting a consumed history entry displays the
+overview without requesting the previous ID. A known HTTP denial or
+instance conflict takes priority over a timeout reading its error body.
+
+Only the redacted text shown in the preview reaches the clipboard. Local
+evidence can include IDs, timestamps, byte counts and version numbers.
+The preview uses fixed descriptions of recognized categories. Unknown labels
+and raw errors never become prompt text.
 
 ## TUN status in GET /configs
 

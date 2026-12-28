@@ -105,12 +105,16 @@ impl TunRuntime {
         }
     }
 
+    fn live_status(&self) -> Option<&TunStatus> {
+        self.ready.get().filter(|_| !self.stopped.is_cancelled())
+    }
+
+    pub(crate) fn is_ready(&self) -> bool {
+        self.live_status().is_some_and(|status| status.enable)
+    }
+
     pub(crate) fn snapshot(&self) -> TunStatus {
-        self.ready
-            .get()
-            .filter(|_| !self.stopped.is_cancelled())
-            .cloned()
-            .unwrap_or_default()
+        self.live_status().cloned().unwrap_or_default()
     }
 
     fn publish(&self, status: TunStatus) -> Option<DropGuard> {

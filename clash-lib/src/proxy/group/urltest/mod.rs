@@ -27,6 +27,14 @@ pub struct HandlerOptions {
     pub udp: bool,
 }
 
+// Pinned and connector-based dials have different provider-touch semantics.
+// Neither capability reads nor the displayed candidate commit a selection.
+enum Pick {
+    Preview,
+    Connect,
+    ConnectAndTouch,
+}
+
 pub struct Handler {
     opts: HandlerOptions,
     tolerance: u16,
@@ -64,10 +72,12 @@ impl Handler {
         get_proxies_from_providers(&self.providers, touch).await
     }
 
-    async fn fastest(&self, touch: bool) -> Option<AnyOutboundHandler> {
+    async fn fastest(&self, pick: Pick) -> Option<AnyOutboundHandler> {
         let proxy_manager = self.proxy_manager.clone();
 
-        let proxies = self.get_proxies(touch).await;
+        let proxies = self
+            .get_proxies(matches!(pick, Pick::ConnectAndTouch))
+            .await;
         if proxies.is_empty() {
             return None;
         }
@@ -114,8 +124,10 @@ impl Handler {
             current_fastest_index
         };
 
-        self.fastest_proxy_index
-            .store(selected_index as u16, std::sync::atomic::Ordering::Relaxed);
+        if !matches!(pick, Pick::Preview) {
+            self.fastest_proxy_index
+                .store(selected_index as u16, std::sync::atomic::Ordering::Relaxed);
+        }
 
         let selected = &proxies[selected_index];
         let selected_delay = if selected_index == fastest_index {
@@ -154,7 +166,7 @@ impl OutboundHandler for Handler {
         if self.opts.udp {
             return true;
         }
-        match self.fastest(false).await {
+        match self.fastest(Pick::Preview).await {
             Some(fastest) => fastest.support_udp().await,
             None => false,
         }
@@ -166,7 +178,7 @@ impl OutboundHandler for Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<BoxedChainedStream> {
-        let fastest = self.fastest(false).await.ok_or_else(|| {
+        let fastest = self.fastest(Pick::Connect).await.ok_or_else(|| {
             io::Error::other(format!("no proxy found for {}", self.name()))
         })?;
         let s = fastest.connect_stream(sess, resolver).await?;
@@ -182,7 +194,7 @@ impl OutboundHandler for Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<BoxedChainedDatagram> {
-        let fastest = self.fastest(false).await.ok_or_else(|| {
+        let fastest = self.fastest(Pick::Connect).await.ok_or_else(|| {
             io::Error::other(format!("no proxy found for {}", self.name()))
         })?;
         let d = fastest.connect_datagram(sess, resolver).await?;
@@ -193,7 +205,7 @@ impl OutboundHandler for Handler {
     }
 
     async fn support_connector(&self) -> ConnectorType {
-        match self.fastest(false).await {
+        match self.fastest(Pick::Preview).await {
             Some(fastest) => fastest.support_connector().await,
             None => ConnectorType::Tcp,
         }
@@ -206,7 +218,7 @@ impl OutboundHandler for Handler {
         connector: &dyn RemoteConnector,
     ) -> io::Result<BoxedChainedStream> {
         let s = self
-            .fastest(true)
+            .fastest(Pick::ConnectAndTouch)
             .await
             .ok_or_else(|| {
                 io::Error::other(format!("no proxy found for {}", self.name()))
@@ -224,7 +236,7 @@ impl OutboundHandler for Handler {
         resolver: ThreadSafeDNSResolver,
         connector: &dyn RemoteConnector,
     ) -> io::Result<BoxedChainedDatagram> {
-        self.fastest(true)
+        self.fastest(Pick::ConnectAndTouch)
             .await
             .ok_or_else(|| {
                 io::Error::other(format!("no proxy found for {}", self.name()))
@@ -245,14 +257,14 @@ impl GroupProxyAPIResponse for Handler {
     }
 
     async fn get_active_proxy(&self) -> Option<AnyOutboundHandler> {
-        self.fastest(false).await
+        self.fastest(Pick::Preview).await
     }
 
     async fn select_proxy_for_connection(
         &self,
         _session: &Session,
     ) -> io::Result<AnyOutboundHandler> {
-        self.fastest(false).await.ok_or_else(|| {
+        self.fastest(Pick::Connect).await.ok_or_else(|| {
             io::Error::other(format!("url-test `{}` has no proxies", self.name()))
         })
     }
@@ -376,6 +388,18 @@ mod tests {
         );
 
         assert_eq!(handler.get_active_proxy().await.unwrap().name(), "b");
+        assert_eq!(
+            handler
+                .fastest_proxy_index
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+        // Real selection establishes the baseline used by the tolerance check.
+        let selected = handler
+            .select_proxy_for_connection(&crate::session::Session::default())
+            .await
+            .unwrap();
+        assert_eq!(selected.name(), "b");
 
         proxy_manager
             .report_delay("a", true, Some(Duration::from_millis(40)))

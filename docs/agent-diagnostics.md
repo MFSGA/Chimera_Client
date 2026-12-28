@@ -153,3 +153,105 @@
 - 用两条同目标不同 ID 的模拟连接交替选择。14 次主动查询对应 14 个请求，覆盖迟到响应、过滤、ID 不符、401、404、超时恢复和控制器设置切换。未做吞吐或内存基准。
 - 在 `3bd17857`，同地址重载两秒后旧连接流仍未关闭，模拟重连首帧前仍显示两条旧连接。修复后 `cargo test --locked -p clash-lib --features ws --test dashboard_websocket_contract_tests` 5 项通过。Chromium 通过首帧延迟测试，真实回环连接也验证了重载后清空选择并重连。仅调整了连接流的生命周期。
 - 下一步在独立桌面端复用同一读取逻辑，先验证切核、权限撤销和脱敏。另需在 Windows Service 及 Linux 实机验证 TUN 和路由。外部描述符测试覆盖控制器替换失败，未验证旧数据面销毁后重新获取外部描述符。
+
+## v0.33.0 独立 AI 分支
+
+从 `91bd4909` 开始，参考本地 clash-rs `04a85af4` 和 meow-rs `a69472d7`，另记录 Mihomo `95492550`。只修改 Client。按连接 ID 解释已观察到的事件，保持既有聚合接口，诊断不发起探测、不切换节点、不调用模型。
+
+### 第一批 · Smart 预览和实例身份
+
+Smart 查询沿用选择策略，结果是预览。只有实际选路才触碰惰性提供者和写回容差判断所用的节点。相同节点省去重复分配。未改变其他组或手动测速的语义。鉴权后的 `GET /capabilities` 新增 `diagnostics`，含版本、每次 Controller 启动生成的 UUID 和可用接口列表。这个 ID 只用来区分实例，不能替代鉴权。相同地址重载后也会更新。协议支持与 DNS/TUN 实际就绪分开报告。
+
+用例先在原始 Smart 实现复现两处失败。修复后在仅含第一批代码的隔离副本运行以下检查，默认与无默认功能的单测各通过 12 项，回环接口测试通过 2 项。
+
+```sh
+cargo test --offline --locked -p clash-lib --lib -- proxy::group::smart:: app::api::handlers::capabilities::
+cargo test --offline --locked -p clash-lib --lib --no-default-features -- proxy::group::smart:: app::api::handlers::capabilities::
+cargo test --offline --locked -p clash-lib --test api_smoke_tests --test api_reload_tests -- test_capabilities_endpoint_matches_dashboard_contract put_configs_reloads_runtime_from_file --test-threads=1
+cargo fmt --all -- --check
+```
+
+### 第二批 · 单条连接
+
+`GET /flows/{flow_id}` 复用 Controller 鉴权和 UUID。可附加 `?instanceId={uuid}` 核对实例。返回 `flowId`、`instanceId`、三项当前版本和可分别为空的 `lifecycle`、`decision`。活动表按键查找，未命中再逆序扫描关闭历史（默认 50 条，可配置）。只复制选中记录的必要字段。关闭时增加一次时间观测，批量清理复用一个时间戳。`closedAt` 表示内核观察到离开活动表的时间。路径记录在共享读锁内过滤单调时钟超时项，仍保留 300 秒、最多 256 条，故障标签按白名单归类。未增设转发事件队列、磁盘写入和定时器。
+
+旧 `/flows` 保留。两者都缺失时返回 404，可能是关闭交接窗口、淘汰或从未记录。格式错误返回 400，未鉴权返回 401，实例冲突返回 409。不要根据时间、域名或聚合顺序推断单条连接的结局。借鉴本地 clash-rs 的结束时刻和 meow-rs 的按 ID 查询，未引入额外日志存储。
+
+首轮默认集成测试通过 19 项。补充未知出口和错误类别白名单后在隔离副本运行后两项，分别通过 20 和 10 项。包含同目标不同 ID、锁释放、关闭交接、UDP、TCP 及拨号失败。
+
+```sh
+cargo test --offline --locked -p clash-lib --test connection_chain_tests --test api_smoke_tests -- --test-threads=1
+cargo test --offline --locked -p clash-lib --lib --test connection_chain_tests --test api_smoke_tests -- app::api::handlers::diagnostics:: app::dispatcher::statistics_manager::tests:: app::runtime_state::tests::path_decisions flow_detail direct_tcp socks5_udp --test-threads=1
+cargo test --offline --locked -p clash-lib --no-default-features --lib -- app::api::handlers::diagnostics:: app::dispatcher::statistics_manager::tests:: app::runtime_state::tests::path_decisions
+```
+
+### 第三批 · 被动概览与本地诊断
+
+`GET /diagnostics` 与详情共用鉴权。读取最多 16 条未成功的近期路径决策及 16 条最近入库的关闭记录。两者可重叠，按事件展示，不能相加当成失败连接总数。增强 DNS 一次扫描已有主备观测，跳过辅助组，无需复制服务器地址或错误文本。TUN 只读就绪信号，区分未编译、未运行与任务就绪。没有新健康检查、配置写入或后台采样。
+
+Dashboard 纯函数校验实例、UUID、版本、时间和记录类型，按固定词表解释规划失败、拒连、失效决策、TCP/UDP 和关闭触发条件。即使连接已建立，也没有业务响应成功的证据。概览只提供采样时上下文，版本变化时提示重新获取。默认复制不会包含输入自由文本、域名、IP、UUID、节点名、原始错误、流量计数或时间戳。
+
+普通构建首次发现 `phase()` 只在单测可用，改为 crate 内只读访问后复跑。以下分别通过 51、28、17 和 36 项测试。TUN 使用模拟描述符，没有修改系统路由。
+
+```sh
+cargo test --offline --locked -p clash-lib --lib -- app::api::handlers::diagnostics:: app::dispatcher::statistics_manager:: app::dns::health:: health_only_observes_real_upstream_exchanges proxy::tun::runner:: app::runtime_state:: proxy::group::smart:: --test-threads=2
+cargo test --offline --locked -p clash-lib --test api_smoke_tests --test api_reload_tests --test connection_chain_tests -- --test-threads=1
+cargo test --offline --locked -p clash-lib --no-default-features --features port,ring --test api_smoke_tests --test connection_chain_tests -- --test-threads=1
+(cd clash-dashboard && node --experimental-strip-types --test tests/*.test.mjs)
+cargo clippy --offline --locked -p clash-lib --all-targets --all-features -- -D warnings
+cargo fmt --all -- --check
+```
+
+#### 本机性能抽样
+
+macOS arm64 回环，基线 `91bd4909` 与第三批同参数。使用 `CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_PROFILE_RELEASE_OPT_LEVEL=2 cargo build --offline --locked --release -p clash-rs --no-default-features --features aws-lc-rs-crypto`。只允许连接本机随机目标。两版按 ABBA 顺序各跑 6 轮，另对新接口各跑 4 轮。每轮预热后 384 个独立连接、3 次 64 MiB 下载、在 1 条活动连接上传输时做 384 次 GET。表内为各轮统计值的中位数，查询阶段独立于建连和下载阶段。
+
+| 版本与查询 | SOCKS 至目标首字节 p95 | 单流下载 MiB/s | GET p95 |
+| --- | ---: | ---: | ---: |
+| 基线 /flows | 0.151 ms | 9444 | 0.067 ms |
+| 本批 /flows | 0.150 ms | 9506 | 0.070 ms |
+| 本批 /diagnostics | 0.151 ms | 9416 | 0.068 ms |
+| 本批 /flows/{id} | 0.151 ms | 9351 | 0.071 ms |
+
+共计 8100 次预期目标连接，未观察到额外目标连接。原聚合查询 p95 中位数增加约 3 微秒，样本范围重叠。该抽样只能用于发现明显回归，不能证明提速或等同于真实网络。未测多节点、真实 TUN、加密代理、长时 CPU/RSS、磁盘写入和其他平台。
+
+### 第四批 · 按需诊断页
+
+独立入口为 `/ui/#/diagnostics`。Connections 和 Network 的 Diagnose 直接定位单条记录。Flows 在 AI summary 中展开 Diagnose an individual flow，按 8 条分页选择。路由状态只携带一次性随机标记。UUID 和来源设置仅用于页面内存中的单次交接。页面懒加载，打开读取概览一次，选中后读取该 ID 一次。无新增轮询或订阅，原有全局版本检查保留。刷新、切换设置、离开或五分钟到期时清空旧证据。实例变化在下次查询时核对，静态快照不会自动发现控制器替换。
+
+用 Rust 1.100.1、Node 22.23.3、pnpm 11.27.0 验证。前端首次构建发现重复的无障碍标签，收紧日期上限后又发现类型收窄不足，修复后重跑通过。
+
+```sh
+(cd clash-dashboard && pnpm run lint && pnpm run build && node --experimental-strip-types --test tests/*.test.mjs)
+cargo build --offline --locked -p clash-rs
+cargo check --offline --locked --workspace
+CARGO_NET_OFFLINE=true bash ci/check-feature-profiles.sh
+CARGO_NET_OFFLINE=true bash ci/test-dashboard-api-contract.sh
+```
+
+- 36 项前端单测、6 个编译组合、58 项 API 契约测试通过。编译时保留既有清单警告。
+- Chromium 打开真实回环内核的内嵌页面，使用隔离配置及临时令牌。同一目标端口先成功后拒连，按 ID 分别显示正常完成和拒连，仅有一次概览与两次详情读取。
+- Chromium 在拦截外部请求的夹具中回放真实响应。桌面和 390px 宽度下三处入口、17 条记录分页、选中后切换、超时重试、旧实例迟到结果、鉴权失败、404、409、旧内核、空闲与复制预览均通过。未在 Windows、Linux 或真实 TUN 路由验证。
+- 回退时先按逆序撤销两项复核补充，再依次撤销第四至第一批。后续先做用户授权的有限目标对照探测，验证不触碰选择和延迟历史后再讨论恢复动作。本批未增加模型、主动探测或自动修复。
+
+### 复核补充 · 嵌套自动组
+
+对 `08312b22` 的独立复核发现 Smart 预览仍会通过子组的能力查询影响选择。在两个组合中先复现只读查询使下一次选择由 a 变为 b。参考本地 meow-rs `a69472d7` 的 `unwrap_peek_does_not_advance_round_robin`，并核对 clash-rs `04a85af4` URLTest 的最快节点与提供者触碰逻辑。轮询预览只读计数器，粘性会话预览不填充也不清空缓存，URLTest 在真正选路时才更新容差参考。保留原有直连和连接器入口各自的提供者触碰语义。独立 URLTest 展示候选也不再推进选择，原容差测试明确以真实选路建立初始值。
+
+以下分别通过 64、35、16 项测试，另通过格式和全功能 Clippy。实际测试包括嵌套轮询和 URLTest、空缓存及满缓存预览、选择器和 TCP/UDP 链路。
+
+```sh
+cargo test --offline --locked -p clash-lib --lib -- proxy::group:: app::outbound:: --test-threads=2
+cargo test --offline --locked -p clash-lib --lib --no-default-features -- proxy::group:: --test-threads=2
+cargo test --offline --locked -p clash-lib --test api_selector_tests --test connection_chain_tests --test ref_api_compat_tests -- --test-threads=1
+cargo clippy --offline --locked -p clash-lib --all-targets --all-features -- -D warnings
+cargo fmt --all -- --check
+```
+
+### 复核补充 · 页面交接与错误优先级
+
+复核中用真实双标签、模拟 Controller，在三个入口复现重载后把旧 UUID 发往新实例的问题。修复后，点击才生成一次性标记。来源凭据、地址及修订号只在内存核对。历史记录不含 UUID，重载、前进后退、跨标签切换后不重放选择。连接列表更新期间复用同一设置版本的快照。已收到的 401、403、409 优先于读取错误正文时的超时，避免保留过期证据。
+
+重新运行第四批的前端单测、lint、build、默认 CLI 构建和工作区编译，均通过。Chromium 验证三个入口重新加载时只取新概览，401 慢正文也会清空旧概览。真实内核与内嵌页面再次完成同一端口先成功后拒连的回环测试。另在一次正常关闭后连续拒连 261 次，确认路径决策只保留 256 项、概览只给 16 项失败、最早拒连返回 404、正常关闭的生命周期仍可查询。
+
+以修复后的内核再跑相同的 20 轮回环抽样，基线与本批的首字节 p95 中位数为 0.188 和 0.152 ms，下载为 9057 和 9217 MiB/s。概览及详情查询 p95 中位数为 0.070 和 0.067 ms。基线各轮首字节 p95 在 0.148 至 0.393 ms 之间，存在明显波动，不据此宣称提速。此项只覆盖 DIRECT，嵌套自动组以行为测试验证。

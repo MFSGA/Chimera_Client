@@ -60,6 +60,42 @@ pub enum FlowEndReason {
     Unknown,
 }
 
+/// Small projection used for a bounded diagnostic timeline.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RecentClosure {
+    pub flow_id: uuid::Uuid,
+    closed_at_ms: i64,
+    end_reason: FlowEndReason,
+}
+
+/// Minimal per-tracker evidence. Never serialize the session or proxy chain.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct FlowLifecycle {
+    id: uuid::Uuid,
+    protocol: String,
+    started_at: DateTime<Utc>,
+    upload: u64,
+    download: u64,
+    #[serde(flatten)]
+    state: FlowLifecycleState,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(
+    tag = "state",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+enum FlowLifecycleState {
+    Active,
+    Closed {
+        closed_at: DateTime<Utc>,
+        end_reason: FlowEndReason,
+    },
+}
+
 /// Lightweight snapshot kept after a connection closes.
 ///
 /// Unlike `TrackerInfo`, this does not retain the full `Session` or
@@ -75,6 +111,9 @@ pub struct ClosedFlowInfo {
     pub download_total: u64,
     #[serde(rename = "start")]
     pub start_time: DateTime<Utc>,
+    /// When the core observed this tracker leaving the active table.
+    #[serde(rename = "closedAt")]
+    pub closed_at: DateTime<Utc>,
     #[serde(rename = "chains")]
     pub proxy_chain: Vec<String>,
     /// Physical local paths actually reported by the outbound connector.
@@ -94,22 +133,23 @@ pub struct ClosedFlowInfo {
 }
 
 impl ClosedFlowInfo {
-    pub async fn from_tracker_info(info: &TrackerInfo) -> Self {
+    async fn from_tracker_info(
+        info: &TrackerInfo,
+        closed_at: DateTime<Utc>,
+    ) -> Self {
         Self {
             uuid: info.uuid,
             upload_total: info.upload_total.load(Ordering::Acquire),
             download_total: info.download_total.load(Ordering::Acquire),
             start_time: info.start_time,
+            closed_at,
             proxy_chain: info.proxy_chain_holder.snapshot().await,
             network_paths: info.network_paths.clone(),
             rule: info.rule.clone(),
             rule_payload: info.rule_payload.clone(),
             host: info.session_holder.destination.host(),
             destination_port: info.session_holder.destination.port(),
-            network: match info.session_holder.network {
-                crate::session::Network::Tcp => "tcp".to_string(),
-                crate::session::Network::Udp => "udp".to_string(),
-            },
+            network: info.protocol().to_owned(),
             source_ip: info.session_holder.source.ip().to_string(),
             country: info.session_holder.country.clone(),
             asn: info.session_holder.asn.clone(),
@@ -190,10 +230,10 @@ impl StatisticsManager {
             return;
         };
 
-        self.record_closed(tracked).await;
+        self.record_closed(tracked, Utc::now()).await;
     }
 
-    async fn record_closed(&self, tracked: Tracked) {
+    async fn record_closed(&self, tracked: Tracked, closed_at: DateTime<Utc>) {
         let info = tracked.tracker_info();
         let upload = info.user_upload.swap(0, Ordering::AcqRel);
         let download = info.user_download.swap(0, Ordering::AcqRel);
@@ -206,7 +246,7 @@ impl StatisticsManager {
             entry.download += download;
         }
 
-        let flow = ClosedFlowInfo::from_tracker_info(&info).await;
+        let flow = ClosedFlowInfo::from_tracker_info(&info, closed_at).await;
         drop(info);
 
         let mut closed_flows = self.closed_flows.lock().await;
@@ -228,6 +268,57 @@ impl StatisticsManager {
     pub async fn closed_flows_snapshot(&self) -> Vec<ClosedFlowInfo> {
         let closed_flows = self.closed_flows.lock().await;
         closed_flows.iter().cloned().collect()
+    }
+
+    pub(crate) async fn recent_closures(&self, limit: usize) -> Vec<RecentClosure> {
+        self.closed_flows
+            .lock()
+            .await
+            .iter()
+            .rev()
+            .take(limit)
+            .map(|entry| RecentClosure {
+                flow_id: entry.uuid,
+                closed_at_ms: entry.closed_at.timestamp_millis(),
+                end_reason: entry.end_reason,
+            })
+            .collect()
+    }
+
+    /// Read one tracker without copying either table or joining by destination.
+    /// A miss can also occur during handoff to closed history or after eviction.
+    pub(crate) async fn flow_lifecycle(
+        &self,
+        id: uuid::Uuid,
+    ) -> Option<FlowLifecycle> {
+        {
+            let connections = self.connections.lock().await;
+            if let Some((tracked, _)) = connections.get(&id) {
+                let info = tracked.tracker_info();
+                return Some(FlowLifecycle {
+                    id,
+                    protocol: info.protocol().to_owned(),
+                    started_at: info.start_time,
+                    upload: info.upload_total.load(Ordering::Acquire),
+                    download: info.download_total.load(Ordering::Acquire),
+                    state: FlowLifecycleState::Active,
+                });
+            }
+        }
+
+        let closed = self.closed_flows.lock().await;
+        let info = closed.iter().rev().find(|entry| entry.uuid == id)?;
+        Some(FlowLifecycle {
+            id,
+            protocol: info.network.clone(),
+            started_at: info.start_time,
+            upload: info.upload_total,
+            download: info.download_total,
+            state: FlowLifecycleState::Closed {
+                closed_at: info.closed_at,
+                end_reason: info.end_reason,
+            },
+        })
     }
 
     pub async fn drain_user_stats(&self) -> HashMap<String, UserTraffic> {
@@ -309,7 +400,7 @@ impl StatisticsManager {
                     .tracker_info()
                     .set_end_reason(FlowEndReason::ControllerRequested);
                 let _ = tx.send(());
-                self.record_closed(tracked).await;
+                self.record_closed(tracked, Utc::now()).await;
                 true
             }
             None => false,
@@ -325,13 +416,16 @@ impl StatisticsManager {
                 .collect::<Vec<_>>()
         };
 
+        // All trackers left the table together. Waiting on earlier snapshots
+        // must not shift the observed close time of later entries.
+        let closed_at = Utc::now();
         let count = tracked_connections.len();
         for (tracked, tx) in tracked_connections {
             tracked
                 .tracker_info()
                 .set_end_reason(FlowEndReason::ControllerRequested);
             let _ = tx.send(());
-            self.record_closed(tracked).await;
+            self.record_closed(tracked, closed_at).await;
         }
         count
     }
@@ -463,6 +557,13 @@ pub struct TrackerInfo {
 }
 
 impl TrackerInfo {
+    fn protocol(&self) -> &'static str {
+        match self.session_holder.network {
+            crate::session::Network::Tcp => "tcp",
+            crate::session::Network::Udp => "udp",
+        }
+    }
+
     pub fn set_end_reason(&self, reason: FlowEndReason) {
         if let Ok(mut current) = self.end_reason.write() {
             *current = reason;
@@ -496,12 +597,18 @@ pub struct Snapshot {
 
 #[cfg(test)]
 mod tests {
-    use std::{net::SocketAddr, sync::atomic::AtomicU64};
+    use std::{
+        net::SocketAddr,
+        sync::{Arc, atomic::AtomicU64},
+    };
 
     use chrono::Utc;
 
     use crate::{
-        app::flow::{AddressFamily, InterfaceId, NetworkPathId},
+        app::{
+            dispatcher::{ChainedStreamWrapper, TrackedStream},
+            flow::{AddressFamily, InterfaceId, NetworkPathId},
+        },
         session::{Network, Session, SocksAddr},
     };
 
@@ -568,9 +675,11 @@ mod tests {
             ..Default::default()
         };
 
-        let flow = ClosedFlowInfo::from_tracker_info(&info).await;
+        let closed_at = Utc::now();
+        let flow = ClosedFlowInfo::from_tracker_info(&info, closed_at).await;
 
         assert_eq!(flow.uuid, info.uuid);
+        assert_eq!(flow.closed_at, closed_at);
         assert_eq!(flow.upload_total, 12);
         assert_eq!(flow.download_total, 34);
         assert_eq!(flow.host, "example.com");
@@ -606,6 +715,101 @@ mod tests {
         assert_eq!(closed[0].end_reason, FlowEndReason::ControllerRequested);
         let json = serde_json::to_value(&closed[0]).unwrap();
         assert_eq!(json["endReason"], "controllerRequested");
+    }
+
+    async fn tracked_pair(
+        manager: &Arc<StatisticsManager>,
+    ) -> (TrackedStream, tokio::io::DuplexStream) {
+        let (io, peer) = tokio::io::duplex(64);
+        let stream = TrackedStream::new(
+            Box::new(ChainedStreamWrapper::new(io)),
+            manager.clone(),
+            Session {
+                network: Network::Tcp,
+                source: "127.0.0.1:54321".parse().unwrap(),
+                destination: SocksAddr::Domain("private.example".to_owned(), 443),
+                inbound_user: Some("private-user".to_owned()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await;
+        (stream, peer)
+    }
+
+    #[tokio::test]
+    async fn flow_lifecycle_reports_only_the_selected_tracker() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let manager = StatisticsManager::new();
+        let (mut first, mut peer) = tracked_pair(&manager).await;
+        let (second, _peer) = tracked_pair(&manager).await;
+        let id = first.id();
+        let info = first.tracker_info();
+        info.proxy_chain_holder
+            .push("private-proxy".to_owned())
+            .await;
+        first.write_all(b"abc").await.unwrap();
+        peer.write_all(b"reply").await.unwrap();
+        first.read_exact(&mut [0; 5]).await.unwrap();
+        info.set_end_reason(FlowEndReason::IdleTimeout);
+        let active = manager.flow_lifecycle(id).await.unwrap();
+        let mut expected = serde_json::json!({
+            "id": id, "state": "active", "protocol": "tcp",
+            "startedAt": info.start_time, "upload": 3, "download": 5,
+        });
+        assert_eq!(serde_json::to_value(active).unwrap(), expected);
+
+        manager.untrack(id).await;
+        assert!(manager.close(second.id()).await);
+        let first_closed = manager.flow_lifecycle(id).await.unwrap();
+        let closed_at = manager.closed_flows.lock().await[0].closed_at;
+        expected["state"] = "closed".into();
+        expected["endReason"] = "idleTimeout".into();
+        expected["closedAt"] = serde_json::json!(closed_at);
+        assert_eq!(serde_json::to_value(first_closed).unwrap(), expected);
+        let second_closed = manager.flow_lifecycle(second.id()).await.unwrap();
+        let other = serde_json::to_value(second_closed).unwrap();
+        let recent = manager.recent_closures(1).await;
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].flow_id, second.id());
+        assert_eq!(other["endReason"], "controllerRequested");
+        assert_eq!(other["upload"], 0);
+    }
+
+    #[tokio::test]
+    async fn flow_lifecycle_waiting_for_history_releases_the_active_table() {
+        let manager = StatisticsManager::new();
+        let history = manager.closed_flows.lock().await;
+        let read = manager.flow_lifecycle(uuid::Uuid::new_v4());
+        tokio::pin!(read);
+        assert!(futures::poll!(&mut read).is_pending());
+        assert!(manager.connections.try_lock().is_ok());
+        drop(history);
+        assert!(read.await.is_none());
+    }
+
+    #[tokio::test]
+    async fn flow_lifecycle_misses_during_handoff_and_after_eviction() {
+        let manager = StatisticsManager::new();
+        let (stream, _peer) = tracked_pair(&manager).await;
+        let id = stream.id();
+        let info = stream.tracker_info();
+        // Pause history publication after the active entry has been removed.
+        let chain = info.proxy_chain_holder.0.write().await;
+        let finish = manager.untrack(id);
+        tokio::pin!(finish);
+        assert!(futures::poll!(&mut finish).is_pending());
+        assert!(manager.flow_lifecycle(id).await.is_none());
+        drop(chain);
+        finish.await;
+        assert!(manager.flow_lifecycle(id).await.is_some());
+        // Fill this manager's ring without changing the process-wide cap.
+        for _ in 0..super::closed_flows_cap() {
+            let (next, _peer) = tracked_pair(&manager).await;
+            manager.untrack(next.id()).await;
+        }
+        assert!(manager.flow_lifecycle(id).await.is_none());
     }
 
     #[tokio::test]

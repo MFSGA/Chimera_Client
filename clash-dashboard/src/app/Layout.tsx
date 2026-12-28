@@ -3,7 +3,7 @@ import { NavLink, Outlet } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import { getVersion } from '@/lib/api/system';
 import {
-  LayoutDashboard, Activity, Filter, Terminal,
+  LayoutDashboard, Activity, Filter, Terminal, Stethoscope,
   Server, SlidersHorizontal, GitBranch, Shield, Radio,
 } from 'lucide-react';
 import logoUrl from '@/assets/logo.png';
@@ -11,6 +11,7 @@ import { ThemeToggle } from '@/app/components/ThemeToggle';
 
 const navItems = [
   { to: '/', label: 'Overview', icon: LayoutDashboard, end: true },
+  { to: '/diagnostics', label: 'Diagnostics', icon: Stethoscope },
   { to: '/flows', label: 'Flows', icon: GitBranch },
   { to: '/connections', label: 'Connections', icon: Activity },
   { to: '/proxies', label: 'Proxies', icon: Shield },

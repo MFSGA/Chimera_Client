@@ -40,6 +40,23 @@ enum Strategy {
 }
 
 impl Strategy {
+    // Match the same default-session capability check without consuming a
+    // turn or installing a sticky mapping for a synthetic connection.
+    async fn peek(
+        &self,
+        proxies: &[AnyOutboundHandler],
+    ) -> Option<AnyOutboundHandler> {
+        match self {
+            Self::RoundRobin(strategy) => strategy.peek(proxies),
+            Self::ConsistentHash(strategy) => {
+                strategy.select(proxies, &Session::default()).ok()
+            }
+            Self::StickySession(strategy) => {
+                strategy.peek(proxies, &Session::default()).await
+            }
+        }
+    }
+
     async fn select(
         &self,
         proxies: &[AnyOutboundHandler],
@@ -97,10 +114,9 @@ impl Handler {
 
     async fn selected_proxy(
         &self,
-        touch: bool,
         session: &Session,
     ) -> io::Result<AnyOutboundHandler> {
-        let proxies = self.get_proxies(touch).await;
+        let proxies = self.get_proxies(true).await;
         self.strategy.select(&proxies, session).await
     }
 }
@@ -121,9 +137,10 @@ impl OutboundHandler for Handler {
         if !self.opts.udp {
             return false;
         }
-        match self.selected_proxy(false, &Session::default()).await {
-            Ok(proxy) => proxy.support_udp().await,
-            Err(_) => false,
+        let proxies = self.get_proxies(false).await;
+        match self.strategy.peek(&proxies).await {
+            Some(proxy) => proxy.support_udp().await,
+            None => false,
         }
     }
 
@@ -132,7 +149,7 @@ impl OutboundHandler for Handler {
         session: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<BoxedChainedStream> {
-        let proxy = self.selected_proxy(true, session).await?;
+        let proxy = self.selected_proxy(session).await?;
         let stream = proxy.connect_stream(session, resolver).await?;
         stream.append_to_chain(self.name()).await;
         Ok(stream)
@@ -143,7 +160,7 @@ impl OutboundHandler for Handler {
         session: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<BoxedChainedDatagram> {
-        let proxy = self.selected_proxy(true, session).await?;
+        let proxy = self.selected_proxy(session).await?;
         let datagram = proxy.connect_datagram(session, resolver).await?;
         datagram.append_to_chain(self.name()).await;
         Ok(datagram)
@@ -160,7 +177,7 @@ impl OutboundHandler for Handler {
         connector: &dyn RemoteConnector,
     ) -> io::Result<BoxedChainedStream> {
         let stream = self
-            .selected_proxy(true, session)
+            .selected_proxy(session)
             .await?
             .connect_stream_with_connector(session, resolver, connector)
             .await?;
@@ -174,7 +191,7 @@ impl OutboundHandler for Handler {
         resolver: ThreadSafeDNSResolver,
         connector: &dyn RemoteConnector,
     ) -> io::Result<BoxedChainedDatagram> {
-        self.selected_proxy(true, session)
+        self.selected_proxy(session)
             .await?
             .connect_datagram_with_connector(session, resolver, connector)
             .await
@@ -199,7 +216,7 @@ impl GroupProxyAPIResponse for Handler {
         &self,
         session: &Session,
     ) -> io::Result<AnyOutboundHandler> {
-        self.selected_proxy(true, session).await
+        self.selected_proxy(session).await
     }
 
     fn get_latency_test_url(&self) -> Option<String> {

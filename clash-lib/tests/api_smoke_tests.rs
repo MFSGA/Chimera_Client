@@ -196,6 +196,21 @@ async fn test_capabilities_endpoint_matches_dashboard_contract() {
     let response = get(api_port, "/capabilities", true).await;
     assert_eq!(response.status(), http::StatusCode::OK);
     let json = response_json(response).await;
+    assert_eq!(
+        get(api_port, "/capabilities", false).await.status(),
+        http::StatusCode::UNAUTHORIZED
+    );
+    let next = response_json(get(api_port, "/capabilities", true).await).await;
+    let diagnostics = &json["diagnostics"];
+    assert_eq!(diagnostics, &next["diagnostics"]);
+    assert_eq!(diagnostics["schemaVersion"], 1);
+    uuid::Uuid::parse_str(diagnostics["instanceId"].as_str().unwrap()).unwrap();
+    assert!(
+        diagnostics["features"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("pathDecision"))
+    );
     assert!(json["platform"]["os"].is_string());
     assert!(json["platform"]["architecture"].is_string());
     let outbound_protocols = json["outboundProtocols"]
@@ -215,6 +230,34 @@ async fn test_capabilities_endpoint_matches_dashboard_contract() {
         json["features"]
             .as_array()
             .is_some_and(|items| items.iter().all(serde_json::Value::is_string))
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[serial_test::serial]
+async fn flow_detail_is_authenticated_and_scoped_to_its_controller() {
+    let (_clash, api_port) = start_client();
+    let path = format!("/flows/{}", uuid::Uuid::new_v4());
+    assert_eq!(
+        get(api_port, &path, false).await.status(),
+        http::StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        get(api_port, "/flows/bad-id", true).await.status(),
+        http::StatusCode::BAD_REQUEST
+    );
+    let missing = get(api_port, &path, true).await;
+    assert_eq!(missing.status(), http::StatusCode::NOT_FOUND);
+    assert_eq!(missing.headers()[http::header::CACHE_CONTROL], "no-store");
+    assert_eq!(
+        get(
+            api_port,
+            &format!("{path}?instanceId={}", uuid::Uuid::new_v4()),
+            true
+        )
+        .await
+        .status(),
+        http::StatusCode::CONFLICT
     );
 }
 
@@ -396,6 +439,11 @@ async fn tun_readback_tracks_reload_and_failed_controller_replacement() {
         active
     );
 
+    assert_eq!(
+        response_json(get(api_port, "/diagnostics", true).await).await["tunStatus"],
+        "ready"
+    );
+
     // A failed controller bind leaves the active data plane running.
     let blocked = TcpListener::bind("127.0.0.1:0").unwrap();
     assert_eq!(
@@ -422,7 +470,7 @@ async fn diagnostic_reads_require_auth_and_distinguish_missing_evidence() {
     let (_clash, api_port) = start_client();
     let missing =
         "/runtime/network/path-decision/00000000-0000-0000-0000-000000000000";
-    for path in [missing, "/dns/health"] {
+    for path in [missing, "/dns/health", "/diagnostics"] {
         assert_eq!(
             get(api_port, path, false).await.status(),
             http::StatusCode::UNAUTHORIZED
@@ -432,6 +480,24 @@ async fn diagnostic_reads_require_auth_and_distinguish_missing_evidence() {
         get(api_port, missing, true).await.status(),
         http::StatusCode::NOT_FOUND
     );
+    let caps = response_json(get(api_port, "/capabilities", true).await).await;
+    let overview = get(api_port, "/diagnostics", true).await;
+    assert_eq!(overview.headers()[http::header::CACHE_CONTROL], "no-store");
+    let snapshot = response_json(overview).await;
+    assert_eq!(snapshot["schemaVersion"], 1);
+    assert_eq!(snapshot["instanceId"], caps["diagnostics"]["instanceId"]);
+    assert_eq!(snapshot["dnsStatus"], "disabled");
+    assert_eq!(
+        snapshot["tunStatus"],
+        if cfg!(feature = "tun") {
+            "inactive"
+        } else {
+            "unsupported"
+        }
+    );
+    assert_eq!(snapshot["attempts"], serde_json::json!([]));
+    assert_eq!(snapshot["closures"], serde_json::json!([]));
+    assert!(!snapshot.to_string().contains("utun1989"));
     let response = get(api_port, "/dns/health", true).await;
     assert_eq!(response.status(), http::StatusCode::OK);
     assert_eq!(

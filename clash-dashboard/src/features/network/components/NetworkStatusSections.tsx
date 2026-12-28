@@ -1,7 +1,10 @@
 import { useState } from 'react';
+import { Link } from 'react-router-dom';
 import { Badge } from '@/components/ui/badge';
 import { SummaryPreview } from '@/features/connections/SummaryPreview';
 import { describeOutcome, isFailedAttempt, summarizeRoute } from '@/features/connections/routeSummary';
+import { isFlowId } from '@/lib/flowId';
+import { useDiagnosticLink } from '@/lib/diagnosticLink';
 import type { NetworkPathDecisionRecord, RuntimeNetworkStatus } from '@/lib/api/types/network';
 import { formatTimestamp, pathKey, pathLabel, phaseLabel, phaseVariant } from '@/features/network/networkUtils';
 
@@ -103,6 +106,7 @@ function attemptKey(record: NetworkPathDecisionRecord) {
 }
 
 export function DecisionsTable({ records }: { records: NetworkPathDecisionRecord[] }) {
+  const diagnose = useDiagnosticLink();
   const [failuresOnly, setFailuresOnly] = useState(false);
   const [selected, setSelected] = useState<string | null>(null);
   const failures = records.filter(isFailedAttempt);
@@ -220,6 +224,16 @@ export function DecisionsTable({ records }: { records: NetworkPathDecisionRecord
                     )}
                   </div>
                 </details>
+                {isFlowId(record.flowId) && (
+                  <Link
+                    to="/diagnostics"
+                    onClick={event => diagnose(event, record.flowId)}
+                    aria-label={`Diagnose flow ${record.flowId}`}
+                    className="mt-2 mr-3 inline-block text-[12px] font-medium text-[#0071e3] hover:underline"
+                  >
+                    Diagnose
+                  </Link>
+                )}
                 {isFailedAttempt(record) && (
                   <button
                     type="button"

@@ -70,8 +70,10 @@ impl Handler {
         get_proxies_from_providers(&self.providers, touch).await
     }
 
-    async fn select(&self, touch: bool) -> Option<AnyOutboundHandler> {
-        let proxies = self.get_proxies(touch).await;
+    // API and capability queries preview the same policy without touching lazy
+    // providers or changing the hysteresis baseline for the next connection.
+    async fn select(&self, for_connection: bool) -> Option<AnyOutboundHandler> {
+        let proxies = self.get_proxies(for_connection).await;
         let mut observations = Vec::with_capacity(proxies.len());
         for proxy in &proxies {
             let (alive, delay) =
@@ -90,15 +92,14 @@ impl Handler {
         let index =
             policy::choose(&observations, selected_name.as_deref(), self.tolerance)?;
         let selected = proxies[index].clone();
-        *selected_name = Some(selected.name().to_owned());
+        if for_connection && selected_name.as_deref() != Some(selected.name()) {
+            *selected_name = Some(selected.name().to_owned());
+        }
         Some(selected)
     }
 
-    async fn required_selection(
-        &self,
-        touch: bool,
-    ) -> io::Result<AnyOutboundHandler> {
-        self.select(touch).await.ok_or_else(|| {
+    async fn required_selection(&self) -> io::Result<AnyOutboundHandler> {
+        self.select(true).await.ok_or_else(|| {
             io::Error::other(format!(
                 "smart group `{}` has no healthy proxies",
                 self.name()
@@ -134,7 +135,7 @@ impl OutboundHandler for Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<BoxedChainedStream> {
-        let selected = self.required_selection(true).await?;
+        let selected = self.required_selection().await?;
         let stream = selected.connect_stream(sess, resolver).await?;
         stream.append_to_chain(self.name()).await;
         Ok(stream)
@@ -151,7 +152,7 @@ impl OutboundHandler for Handler {
                 "Smart UDP disabled",
             ));
         }
-        let selected = self.required_selection(true).await?;
+        let selected = self.required_selection().await?;
         let datagram = selected.connect_datagram(sess, resolver).await?;
         datagram.append_to_chain(self.name()).await;
         Ok(datagram)
@@ -170,7 +171,7 @@ impl OutboundHandler for Handler {
         resolver: ThreadSafeDNSResolver,
         connector: &dyn RemoteConnector,
     ) -> io::Result<BoxedChainedStream> {
-        let selected = self.required_selection(true).await?;
+        let selected = self.required_selection().await?;
         let stream = selected
             .connect_stream_with_connector(sess, resolver, connector)
             .await?;
@@ -190,7 +191,7 @@ impl OutboundHandler for Handler {
                 "Smart UDP disabled",
             ));
         }
-        let selected = self.required_selection(true).await?;
+        let selected = self.required_selection().await?;
         let datagram = selected
             .connect_datagram_with_connector(sess, resolver, connector)
             .await?;
@@ -223,7 +224,7 @@ impl GroupProxyAPIResponse for Handler {
                 "Smart UDP disabled",
             ));
         }
-        let selected = self.required_selection(true).await?;
+        let selected = self.required_selection().await?;
         if session.network == crate::session::Network::Udp
             && !selected.support_udp().await
         {
@@ -246,7 +247,15 @@ impl GroupProxyAPIResponse for Handler {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashMap, io, sync::Arc, time::Duration};
+    use std::{
+        collections::HashMap,
+        io,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
 
     use async_trait::async_trait;
     use erased_serde::Serialize;
@@ -257,19 +266,25 @@ mod tests {
             ProxyManager,
             providers::{
                 Provider, ProviderType, ProviderVehicleType,
-                proxy_provider::{ProxyProvider, ThreadSafeProxyProvider},
+                proxy_provider::ProxyProvider,
             },
         },
         proxy::{
             AnyOutboundHandler, OutboundHandler, OutboundType,
-            group::{GroupProxyAPIResponse, selector::PinnedOutbound},
+            group::{
+                GroupProxyAPIResponse, loadbalance, selector::PinnedOutbound,
+                urltest,
+            },
             utils::test_utils::noop::{NoopOutboundHandler, NoopResolver},
         },
         session::Session,
     };
 
     #[derive(Debug)]
-    struct TestProvider(Vec<AnyOutboundHandler>);
+    struct TestProvider {
+        proxies: Vec<AnyOutboundHandler>,
+        touches: AtomicUsize,
+    }
 
     #[async_trait]
     impl Provider for TestProvider {
@@ -296,13 +311,15 @@ mod tests {
     #[async_trait]
     impl ProxyProvider for TestProvider {
         async fn proxies(&self) -> Vec<AnyOutboundHandler> {
-            self.0.clone()
+            self.proxies.clone()
         }
-        async fn touch(&self) {}
+        async fn touch(&self) {
+            self.touches.fetch_add(1, Ordering::Relaxed);
+        }
         async fn healthcheck(&self) {}
     }
 
-    fn provider(names: &[&str]) -> ThreadSafeProxyProvider {
+    fn provider(names: &[&str]) -> Arc<RwLock<TestProvider>> {
         let proxies = names
             .iter()
             .map(|name| {
@@ -311,7 +328,150 @@ mod tests {
                 }) as AnyOutboundHandler
             })
             .collect();
-        Arc::new(RwLock::new(TestProvider(proxies)))
+        Arc::new(RwLock::new(TestProvider {
+            proxies,
+            touches: AtomicUsize::new(0),
+        }))
+    }
+
+    async fn inspect_nested_group(child: AnyOutboundHandler, manager: ProxyManager) {
+        let members = provider(&[]);
+        members.write().await.proxies.push(child);
+        let smart = super::Handler::new(
+            super::HandlerOptions {
+                name: "smart".into(),
+                udp: true,
+                ..Default::default()
+            },
+            0,
+            vec![members],
+            manager,
+        );
+        let _ = smart.support_udp().await;
+        let _ = smart.support_connector().await;
+    }
+
+    #[tokio::test]
+    async fn preview_preserves_nested_round_robin_turn() {
+        let manager = ProxyManager::new(Arc::new(NoopResolver), None);
+        let child = Arc::new(loadbalance::Handler::new(
+            loadbalance::HandlerOptions {
+                name: "pool".into(),
+                udp: true,
+                strategy:
+                    crate::config::internal::proxy::LoadBalanceStrategy::RoundRobin,
+                ..Default::default()
+            },
+            vec![provider(&["a", "b"])],
+            manager.clone(),
+        ));
+        for name in ["a", "b"] {
+            inspect_nested_group(child.clone(), manager.clone()).await;
+            assert_eq!(
+                child
+                    .select_proxy_for_connection(&Session::default())
+                    .await
+                    .unwrap()
+                    .name(),
+                name
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn preview_preserves_nested_url_test_tolerance() {
+        let manager = ProxyManager::new(Arc::new(NoopResolver), None);
+        let child = Arc::new(urltest::Handler::new(
+            urltest::HandlerOptions {
+                name: "auto".into(),
+                ..Default::default()
+            },
+            20,
+            vec![provider(&["a", "b"])],
+            manager.clone(),
+        ));
+        manager
+            .report_delay("a", true, Some(Duration::from_millis(100)))
+            .await;
+        manager
+            .report_delay("b", true, Some(Duration::from_millis(50)))
+            .await;
+        inspect_nested_group(child.clone(), manager.clone()).await;
+        manager
+            .report_delay("a", true, Some(Duration::from_millis(40)))
+            .await;
+        assert_eq!(
+            child
+                .select_proxy_for_connection(&Session::default())
+                .await
+                .unwrap()
+                .name(),
+            "a"
+        );
+    }
+
+    #[tokio::test]
+    async fn smart_inspection_does_not_seed_selection_or_touch_providers() {
+        let manager = ProxyManager::new(Arc::new(NoopResolver), None);
+        let members = provider(&["a", "b"]);
+        let smart = super::Handler::new(
+            super::HandlerOptions {
+                name: "SMART".to_owned(),
+                udp: true,
+                ..Default::default()
+            },
+            20,
+            vec![members.clone()],
+            manager.clone(),
+        );
+
+        let snapshot = serde_json::to_value(smart.as_map().await).unwrap();
+        assert_eq!(snapshot["all"], serde_json::json!(["a", "b"]));
+        assert_eq!(snapshot["now"], "a");
+        assert!(!smart.support_udp().await);
+        assert!(matches!(
+            smart.support_connector().await,
+            crate::proxy::ConnectorType::None
+        ));
+        assert!(smart.selected_name.lock().await.is_none());
+        assert_eq!(members.read().await.touches.load(Ordering::Relaxed), 0);
+        assert!(manager.delay_history("a").await.is_empty());
+
+        let chosen = smart
+            .select_proxy_for_connection(&Session::default())
+            .await
+            .unwrap();
+        assert_eq!(chosen.name(), "a");
+        assert_eq!(smart.selected_name.lock().await.as_deref(), Some("a"));
+        assert_eq!(members.read().await.touches.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn smart_preview_cannot_change_the_next_flow_within_tolerance() {
+        let manager = ProxyManager::new(Arc::new(NoopResolver), None);
+        manager
+            .report_delay("a", true, Some(Duration::from_millis(50)))
+            .await;
+        let smart = super::Handler::new(
+            super::HandlerOptions::default(),
+            20,
+            vec![provider(&["a", "b"])],
+            manager.clone(),
+        );
+        let session = Session::default();
+        let first = smart.select_proxy_for_connection(&session).await.unwrap();
+        assert_eq!(first.name(), "a");
+
+        // Only the dashboard observes b temporarily beating the tolerance.
+        manager
+            .report_delay("b", true, Some(Duration::from_millis(10)))
+            .await;
+        assert_eq!(smart.get_active_proxy().await.unwrap().name(), "b");
+        manager
+            .report_delay("b", true, Some(Duration::from_millis(40)))
+            .await;
+        let next = smart.select_proxy_for_connection(&session).await.unwrap();
+        assert_eq!(next.name(), "a");
     }
 
     #[tokio::test]
@@ -334,6 +494,11 @@ mod tests {
             manager.clone(),
         ));
         assert!(matches!(smart.proto(), OutboundType::Smart));
+        let first = smart
+            .select_proxy_for_connection(&Session::default())
+            .await
+            .unwrap();
+        assert_eq!(first.name(), "b");
         assert_eq!(smart.get_active_proxy().await.unwrap().name(), "b");
 
         manager

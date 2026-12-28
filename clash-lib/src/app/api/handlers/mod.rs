@@ -1,6 +1,7 @@
 pub mod capabilities;
 pub mod config;
 pub mod connection;
+pub mod diagnostics;
 pub mod dns;
 pub mod flows;
 pub mod group;

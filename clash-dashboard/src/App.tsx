@@ -3,6 +3,7 @@ import { HashRouter as BrowserRouter, Routes, Route } from 'react-router-dom';
 import { Layout } from './app/Layout';
 import { useApiSettingsRevision } from './hooks/useApiSettingsRevision';
 const Overview = lazy(() => import('./features/overview/Overview').then(({ Overview }) => ({ default: Overview })));
+const Diagnostics = lazy(() => import('./features/diagnostics/Diagnostics'));
 const ProxyList = lazy(() => import('./features/proxies/ProxyList').then(({ ProxyList }) => ({ default: ProxyList })));
 const Connections = lazy(() => import('./features/connections/Connections').then(({ Connections }) => ({ default: Connections })));
 const Flows = lazy(() => import('./features/flows/Flows').then(({ Flows }) => ({ default: Flows })));
@@ -29,6 +30,7 @@ export default function App() {
       <Routes>
         <Route path="/" element={<Layout />}>
           <Route index element={<LazyPage><Overview /></LazyPage>} />
+          <Route path="diagnostics" element={<LazyPage><Diagnostics /></LazyPage>} />
           <Route path="proxies" element={<LazyPage><ProxyList /></LazyPage>} />
           <Route path="providers" element={<LazyPage><ProxyList /></LazyPage>} />
           <Route path="connections" element={<LazyPage><Connections /></LazyPage>} />

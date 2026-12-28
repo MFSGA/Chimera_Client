@@ -1,3 +1,4 @@
+import { isFlowId } from '../flowId';
 import { request } from './client';
 import type { ApiSettingsSnapshot } from './client';
 import type { EffectiveNetworkPaths, NetworkPathDecisionRecord, PathPreferencePriority, PathPreferenceView, RuntimeNetworkStatus } from './types';
@@ -9,7 +10,7 @@ export const getEffectiveNetworkPaths = () =>
 export const getNetworkPathDecisions = () =>
   request<NetworkPathDecisionRecord[]>('/runtime/network/path-decisions');
 export const getNetworkPathDecision = async (id: string, signal: AbortSignal) => {
-  if (!/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id)) {
+  if (!isFlowId(id)) {
     throw new Error('Invalid connection ID');
   }
   const record = await request<NetworkPathDecisionRecord>(

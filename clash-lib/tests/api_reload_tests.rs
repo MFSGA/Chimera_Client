@@ -309,6 +309,23 @@ async fn put_configs_reloads_runtime_from_file() {
     wait_port_ready(api_port);
     wait_port_ready(socks_port);
 
+    let instance = || async {
+        let url = format!("http://127.0.0.1:{api_port}/capabilities");
+        let req = hyper::Request::get(&url)
+            .body(http_body_util::Empty::<Bytes>::new())
+            .unwrap();
+        let body = send_http_request(url.parse().unwrap(), req)
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        let caps: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        uuid::Uuid::parse_str(caps["diagnostics"]["instanceId"].as_str().unwrap())
+            .unwrap()
+    };
+    let original_instance = instance().await;
     let configs_url = format!("http://127.0.0.1:{api_port}/configs");
     let get_request = || {
         hyper::Request::builder()
@@ -380,6 +397,7 @@ async fn put_configs_reloads_runtime_from_file() {
         .to_bytes();
     let reloaded_json: serde_json::Value = serde_json::from_slice(&reloaded_body)
         .expect("failed to parse reloaded response");
+    assert_ne!(instance().await, original_instance);
     assert_eq!(reloaded_json["mode"], "rule");
     assert_eq!(reloaded_json["tun"], initial_json["tun"]);
 

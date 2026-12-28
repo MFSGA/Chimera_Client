@@ -1652,6 +1652,10 @@ impl ClashResolver for EnhancedResolver {
         Some(self.health.snapshot())
     }
 
+    fn dns_health_status(&self) -> crate::app::dns::DnsHealthStatus {
+        self.health.status()
+    }
+
     fn fake_ip_enabled(&self) -> bool {
         self.fake_dns.is_some()
     }
@@ -2103,11 +2107,13 @@ mod tests {
         );
         let health = resolver.dns_health_snapshot().unwrap();
         assert_eq!(health.status, crate::app::dns::DnsHealthStatus::Unknown);
+        assert_eq!(resolver.dns_health_status(), health.status);
         assert_eq!(health.groups[0].upstreams[0].successes, 0);
 
         resolver.exchange_no_cache(&test_query().0).await.unwrap();
         let health = resolver.dns_health_snapshot().unwrap();
         assert_eq!(health.status, crate::app::dns::DnsHealthStatus::Healthy);
+        assert_eq!(resolver.dns_health_status(), health.status);
         assert_eq!(health.groups[0].upstreams[0].successes, 1);
         assert_eq!(health.groups[0].upstreams[0].failures, 0);
     }

@@ -857,6 +857,21 @@ impl RuntimeStatus {
         true
     }
 
+    /// Newest first. Skip expired records without taking a write lock or
+    /// allocating copies of the full candidate lists for a diagnostic read.
+    pub(crate) fn recent_path_decisions(
+        &self,
+    ) -> impl Iterator<Item = &crate::app::flow::PathDecisionRecord> {
+        let now = Instant::now();
+        self.path_decisions
+            .iter()
+            .rev()
+            .filter(move |entry| {
+                now.saturating_duration_since(entry.stored_at) < HEALTH_ENTRY_TTL
+            })
+            .map(|entry| &entry.decision)
+    }
+
     pub(crate) fn path_decision(
         &mut self,
         flow_id: uuid::Uuid,
@@ -1532,8 +1547,7 @@ impl RuntimeStatus {
                 && health.cooldown_until.is_some_and(|until| now < until)
         })
     }
-    #[cfg(test)]
-    pub fn phase(&self) -> NetworkPhase {
+    pub(crate) fn phase(&self) -> NetworkPhase {
         self.phase
     }
 }
@@ -2009,6 +2023,8 @@ mod tests {
             now_ms() + HEALTH_ENTRY_TTL.as_millis() as i64 * 2;
         state.path_decisions[0].stored_at =
             Instant::now() - HEALTH_ENTRY_TTL - Duration::from_millis(1);
+        assert!(state.recent_path_decisions().next().is_none());
+        assert_eq!(state.path_decisions.len(), 1);
         assert!(state.path_decision(flow_id).is_none());
 
         let mut clock_skewed = decision;
