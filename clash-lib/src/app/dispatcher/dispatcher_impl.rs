@@ -3767,6 +3767,7 @@ mod tests {
             registry,
             network_path_source,
             false,
+            false,
         )
         .await
         .expect("failed to construct outbound manager");
@@ -3975,6 +3976,7 @@ mod tests {
             registry,
             network_path_source,
             false,
+            false,
         )
         .await
         .expect("failed to construct outbound manager");
@@ -4119,6 +4121,26 @@ mod tests {
         let primary: ThreadSafeDNSResolver = Arc::new(MockClashResolver::new());
         let selected = Dispatcher::resolver_for_outbound(&primary, "PROXY");
         assert!(Arc::ptr_eq(&selected, &primary));
+    }
+
+    #[tokio::test]
+    async fn proxy_remote_domain_mode_never_invokes_local_resolver() {
+        // An unexpected DNS lookup is a mock panic. Both transports use this
+        // helper after the selected outbound has been determined.
+        let resolver: ThreadSafeDNSResolver = Arc::new(MockClashResolver::new());
+        for (host, port) in [("proxied.example", 443), ("udp-proxy.example", 53)] {
+            let destination = SocksAddr::Domain(host.to_owned(), port);
+            let mut sess = Session {
+                destination: destination.clone(),
+                ..Default::default()
+            };
+            Dispatcher::maybe_resolve_proxy_destination_locally(
+                &resolver, false, "PROXY", &mut sess,
+            )
+            .await;
+            assert_eq!(sess.destination, destination);
+            assert_eq!(sess.resolved_ip, None);
+        }
     }
 
     #[tokio::test]

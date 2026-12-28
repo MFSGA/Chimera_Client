@@ -80,7 +80,7 @@ rule-providers:
     type: inline
     behavior: domain
     payload:
-      - DOMAIN,example.com
+      - example.com
 {proxy_provider}
 {proxy_group}
 rules:

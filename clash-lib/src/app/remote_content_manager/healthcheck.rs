@@ -68,6 +68,19 @@ impl HealthCheck {
         }
     }
 
+    /// Register accepted provider endpoints before a revision becomes visible.
+    /// A privacy-mode refresh may not silently publish new hostnames while the
+    /// resolver still routes them through ordinary nameserver/fallback.
+    pub(crate) async fn replace_provider_dns_domains(
+        &self,
+        provider: &str,
+        proxies: &[AnyOutboundHandler],
+    ) -> anyhow::Result<()> {
+        self.proxy_manager
+            .replace_provider_dns_domains(provider, proxies)
+            .await
+    }
+
     pub fn with_probe(
         mut self,
         probe: HealthCheckProbe,
@@ -98,6 +111,14 @@ impl HealthCheck {
         expected_echo: &str,
         timeout: Option<std::time::Duration>,
     ) {
+        // A health check can dial an IP-literal endpoint and bypass resolver
+        // lookups entirely. Block probes while the owner is an uncommitted
+        // candidate or has been invalidated/retired.
+        if !proxy_manager.permits_background_egress() {
+            tracing::debug!("skipping health check: DNS owner not available");
+            return;
+        }
+
         #[cfg(not(feature = "extended-health-check"))]
         let _ = (
             minimum_bytes,
