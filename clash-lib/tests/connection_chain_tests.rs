@@ -432,6 +432,8 @@ async fn ref_compat_connections_report_proxy_chain_names() {
     assert_eq!(active["lifecycle"]["protocol"], "tcp");
     assert_eq!(active["decision"]["flowId"], id);
     assert_eq!(active["decision"]["outboundKind"], "named");
+    assert_eq!(active["attribution"]["cause"], "opened");
+    assert_eq!(active["attribution"]["certainty"], "observed");
     assert!(!active.to_string().contains("selector"));
     release.send(()).unwrap();
     request_task.await.expect("proxy request task failed");
@@ -662,6 +664,8 @@ async fn direct_tcp_dial_failure_is_queryable_from_path_explain() {
     assert!(attempt["lifecycle"].is_null());
     assert_eq!(attempt["decision"]["outcome"], "dialFailed");
     assert_eq!(attempt["decision"]["flowId"], flow_id);
+    assert_eq!(attempt["attribution"]["cause"], "directDial");
+    assert_eq!(attempt["attribution"]["certainty"], "limited");
     assert!(attempt["decision"].get("reason").is_none());
     assert!(attempt["decision"].get("destination").is_none());
     let overview = get_api_json(api_port, "/diagnostics").await;
@@ -757,6 +761,9 @@ rules:
     );
     assert!(tcp_decision["selectedPath"].is_null());
     let tcp_flow_id = tcp_decision["flowId"].as_str().unwrap();
+    let flow = get_api_json(api_port, &format!("/flows/{tcp_flow_id}")).await;
+    assert_eq!(flow["attribution"]["cause"], "interfaceUnavailable");
+    assert!(!flow.to_string().contains(missing_interface));
     assert_eq!(
         get_api_json(
             api_port,
@@ -787,6 +794,9 @@ rules:
     );
     assert!(udp_decision["selectedPath"].is_null());
     let udp_flow_id = udp_decision["flowId"].as_str().unwrap();
+    let flow = get_api_json(api_port, &format!("/flows/{udp_flow_id}")).await;
+    assert_eq!(flow["attribution"]["cause"], "interfaceUnavailable");
+    assert!(!flow.to_string().contains(missing_interface));
     assert_eq!(
         get_api_json(
             api_port,
@@ -1326,9 +1336,59 @@ rules:
     )
     .await
     .expect("timed out querying failed proxy Explain detail");
+    let flow = get_api_json(api_port, &format!("/flows/{flow_id}")).await;
+    assert_eq!(flow["attribution"]["cause"], "proxyEndpoint");
+    assert!(!flow.to_string().contains("example.test"));
     assert_eq!(detail, failure);
 }
 
+fn start_http_upgrade_client() -> (ClashInstance, u16, u16) {
+    let api_port = available_port();
+    let http_port = available_port();
+    let config = format!(
+        "allow-lan: false\n\
+         bind-address: 127.0.0.1\n\
+         port: {http_port}\n\
+         mode: rule\n\
+         log-level: error\n\
+         mmdb: null\n\
+         external-controller: 127.0.0.1:{api_port}\n\
+         secret: clash-rs\n\
+         authentication:\n\
+           - test-user:test-password\n\
+         tun:\n\
+           enable: false\n\
+         rules:\n\
+           - MATCH,DIRECT\n"
+    );
+    let cwd =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data/config/client");
+    let clash = ClashInstance::start(
+        Options {
+            config: Config::Str(config),
+            cwd: Some(cwd.to_string_lossy().to_string()),
+            rt: None,
+            log_file: None,
+            config_path: None,
+        },
+        vec![api_port, http_port],
+    )
+    .expect("failed to start HTTP proxy client");
+    (clash, api_port, http_port)
+}
+
+#[cfg(not(feature = "http_port"))]
+#[tokio::test(flavor = "current_thread")]
+#[serial_test::serial]
+async fn disabled_http_listener_has_no_port_or_dial_failures() {
+    let (_clash, api_port, _) = start_http_upgrade_client();
+    let config = get_api_json(api_port, "/configs").await;
+    assert_eq!(config.get("port"), Some(&serde_json::Value::Null));
+    let snapshot = get_api_json(api_port, "/diagnostics").await;
+    assert!(snapshot["attempts"].as_array().unwrap().is_empty());
+}
+
+#[cfg(feature = "http_port")]
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial]
 async fn http_inbound_forwards_websocket_upgrade_bidirectionally() {
@@ -1398,38 +1458,9 @@ async fn http_inbound_forwards_websocket_upgrade_bidirectionally() {
             .expect("websocket fixture should return client data");
     });
 
-    let api_port = available_port();
-    let http_port = available_port();
-    let config = format!(
-        "allow-lan: false\n\
-         bind-address: 127.0.0.1\n\
-         port: {http_port}\n\
-         mode: rule\n\
-         log-level: error\n\
-         mmdb: null\n\
-         external-controller: 127.0.0.1:{api_port}\n\
-         secret: clash-rs\n\
-         authentication:\n\
-           - test-user:test-password\n\
-         tun:\n\
-           enable: false\n\
-         rules:\n\
-           - MATCH,DIRECT\n"
-    );
-    let cwd =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data/config/client");
-    let _clash = ClashInstance::start(
-        Options {
-            config: Config::Str(config),
-            cwd: Some(cwd.to_string_lossy().to_string()),
-            rt: None,
-            log_file: None,
-            config_path: None,
-        },
-        vec![api_port, http_port],
-    )
-    .expect("failed to start HTTP proxy client");
-
+    let (_clash, api_port, http_port) = start_http_upgrade_client();
+    wait_for_initial_network_recovery(api_port).await;
+    assert_eq!(get_api_json(api_port, "/configs").await["port"], http_port);
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             match TcpStream::connect(("127.0.0.1", http_port)).await {
@@ -1550,6 +1581,14 @@ async fn http_inbound_forwards_websocket_upgrade_bidirectionally() {
     })
     .await
     .expect("HTTP upgrade connection failure response timed out");
+    let snapshot = get_api_json(api_port, "/diagnostics").await;
+    let failed = &snapshot["attempts"][0];
+    assert_eq!(failed["outcome"], "dialFailed");
+    assert_eq!(failed["cause"], "directDial");
+    let flow_id = failed["flowId"].as_str().unwrap();
+    let event = get_api_json(api_port, &format!("/flows/{flow_id}")).await;
+    assert_eq!(event["attribution"]["certainty"], "limited");
+    assert!(event["decision"].get("smart").is_none());
 }
 
 async fn assert_connected_udp_flow_explain(
@@ -1612,6 +1651,15 @@ async fn assert_connected_udp_flow_explain(
     assert_eq!(udp["lifecycle"]["id"], flow_id);
     assert_eq!(udp["lifecycle"]["protocol"], "udp");
     assert_eq!(udp["decision"]["flowId"], flow_id);
+    if outbound == "chain" {
+        let trace = &udp["decision"]["smart"];
+        assert_eq!(trace["network"], "udp");
+        assert_eq!(trace["scope"], "ip");
+        assert_eq!(trace["position"], 1);
+        assert_eq!(trace["basis"], "onlyHealthy");
+    } else {
+        assert!(udp["decision"].get("smart").is_none());
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -1664,6 +1712,8 @@ rules:
     // Explicit policy and destination refusals must not train. Two general
     // server failures change only the next connection, not the current one.
     tokio::time::timeout(Duration::from_secs(10), async {
+        let mut failures = 0;
+        let mut previous = String::new();
         for (code, next) in [(2, "A"), (5, "A"), (1, "A"), (1, "B"), (0, "B")] {
             let (mut client, status) =
                 socks5_connect_with_status(socks_port, api_port).await;
@@ -1700,6 +1750,81 @@ rules:
             assert_eq!(groups["MANUAL"]["now"], "SMART");
             assert_eq!(groups["A"]["alive"], true);
             assert_eq!(groups["A"]["history"], serde_json::json!([]));
+            failures += u64::from(code == 1);
+            let timeline = get_api_json(api_port, "/diagnostics").await;
+            let latest = &timeline["attempts"][0];
+            if code != 0 {
+                previous = latest["flowId"].as_str().unwrap().to_owned();
+                assert!(latest["current"].as_bool().unwrap());
+            }
+            let detail = get_api_json(api_port, &format!("/flows/{previous}")).await;
+            let cause = match code {
+                2 => "proxyPolicy",
+                5 => "targetRefused",
+                _ => "proxyServer",
+            };
+            assert_eq!(latest["cause"], cause);
+            let old = &detail["decision"]["smart"];
+            assert_eq!(old["network"], "tcp");
+            assert_eq!(old["position"], 1);
+            assert_eq!(old["scores"]["penalty"], 0);
+            assert_eq!(old["basis"], "providerOrder");
+            let finding = &detail["attribution"];
+            assert_eq!(finding["cause"], cause);
+            assert_eq!(finding["certainty"], "observed");
+            assert_eq!(finding["related"]["sameCause"], failures.max(1));
+            assert_eq!(finding["related"]["laterOpened"], code == 0);
+            assert!(!detail.to_string().contains("MANUAL"));
+            assert!(!detail.to_string().contains("127.0.0.1"));
+            assert!(!detail.to_string().contains("SOCKS5"));
+            let same =
+                get_api_json(api_port, "/group/SMART/decision?host=127.0.0.1").await;
+            assert_eq!(same["scope"], "ip");
+            assert_eq!(same["selected"], next);
+            if next == "B" {
+                assert_eq!(same["explanation"]["basis"], "learnedPenalty");
+                assert_eq!(same["explanation"]["scores"]["probePosition"], 1);
+                assert_eq!(same["candidates"][0]["position"], 2);
+                assert_eq!(same["candidates"][1]["position"], 1);
+                assert_eq!(same["explanation"]["position"], 2);
+            }
+            if code == 0 {
+                let current = first_connection(api_port).await;
+                let opened = get_api_json(
+                    api_port,
+                    &format!("/flows/{}", current["id"].as_str().unwrap()),
+                )
+                .await;
+                let route = &opened["decision"]["smart"];
+                assert_eq!(route["basis"], "learnedPenalty");
+                assert_eq!(route["position"], 2);
+                assert_eq!(route["scores"]["scorePosition"], 2);
+                assert_eq!(route["scores"]["probePosition"], 1);
+                assert!(route["scores"]["probeLeaderPenalty"].as_u64().unwrap() > 0);
+                assert!(!route.to_string().contains("SMART"));
+            }
+            let a = same["candidates"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|v| v["name"] == "A")
+                .unwrap();
+            if failures == 0 {
+                assert!(
+                    a["recent"].is_null(),
+                    "a policy or destination rejection must not train"
+                );
+            } else {
+                assert_eq!(a["recent"]["outcomes"], failures);
+                assert_eq!(a["recent"]["failures"], failures);
+            }
+            let other =
+                get_api_json(api_port, "/group/SMART/decision?host=other.example")
+                    .await;
+            assert_eq!(other["scope"], "domain");
+            assert_eq!(other["selected"], "A");
+            assert!(other["candidates"][0]["recent"].is_null());
+            assert!(!other.to_string().contains("other.example"));
         }
     })
     .await
@@ -1968,6 +2093,16 @@ proxies:
         assert_eq!(response, payload);
         assert_eq!(source, target_addr.to_string());
         assert_eq!(get_api_json(api_port, "/proxies/SMART").await["udp"], false);
+        let udp = get_api_json(
+            api_port,
+            "/group/SMART/decision?network=udp&host=127.0.0.1",
+        )
+        .await;
+        assert_eq!(udp["candidates"][0]["recent"]["outcomes"], 1);
+        assert_eq!(udp["candidates"][0]["recent"]["delaySamples"], 1);
+        let tcp =
+            get_api_json(api_port, "/group/SMART/decision?host=127.0.0.1").await;
+        assert!(tcp["candidates"][0]["recent"].is_null());
     }
 
     drop(client);

@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::{
     collections::{HashSet, VecDeque},
     fmt::Debug,
+    io,
     net::{IpAddr, SocketAddr},
     pin::Pin,
     sync::{Arc, LazyLock},
@@ -52,11 +53,74 @@ const PROXY_ENDPOINT_TCP_HEDGE_DELAY: Duration = Duration::from_millis(120);
 const PROXY_ENDPOINT_TCP_TOTAL_BUDGET: Duration = Duration::from_secs(5);
 const PROXY_UDP_PATH_ATTEMPT_LIMIT: usize = 3;
 
+// Adapted from meow-rs 058db74f, crates/meow-common/src/error.rs.
+// No Meow-specific adapter admission limit exists in this runtime.
+// Copyright (c) 2026 Max Lv
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the “Software”), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED “AS IS”, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+#[cfg(unix)]
+fn is_local_resource_io_error(e: &io::Error) -> bool {
+    // `OutOfMemory` covers errno-less synthesized allocation failures.
+    e.kind() == io::ErrorKind::OutOfMemory
+        || matches!(
+            e.raw_os_error(),
+            Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM)
+        )
+}
+
+/// Winsock equivalents of the unix set: `WSAEMFILE` (10024),
+/// `WSAENOBUFS` (10055), `ERROR_NOT_ENOUGH_MEMORY` (8) and
+/// `ERROR_OUTOFMEMORY` (14), which socket/allocation failures surface as
+/// raw os errors.
+#[cfg(windows)]
+fn is_local_resource_io_error(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::OutOfMemory
+        || matches!(e.raw_os_error(), Some(10024 | 10055 | 8 | 14))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn is_local_resource_io_error(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::OutOfMemory
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct LocalResourceError(String);
+
+/// Preserve local exhaustion across aggregated attempts. A later timeout
+/// or refusal must not turn local pressure into evidence against a node.
+pub(crate) fn has_local_resource_error(error: &io::Error) -> bool {
+    is_local_resource_io_error(error)
+        || error.get_ref().is_some_and(|inner| {
+            inner.is::<LocalResourceError>()
+                || inner
+                    .downcast_ref::<ProxyEndpointConnectError>()
+                    .is_some_and(|e| e.local_resource)
+        })
+}
+
+/// Preserve the original I/O kind and text for callers. Diagnostics match
+/// only the type, even when the underlying resolver includes a hostname.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum DialDnsError {
+    #[error("{0}")]
+    Timeout(&'static str),
+    #[error("can't resolve dns: {0}")]
+    Resolve(String),
+    #[error("no dns result")]
+    NoAddress,
+}
+
 /// Structured endpoint-dial diagnostics retained through proxy protocol `?`
 /// propagation so Dispatcher Explain can report the paths that were eligible
 /// and attempted when the endpoint could not be reached.
 #[derive(Debug)]
 pub struct ProxyEndpointConnectError {
+    local_resource: bool,
     kind: std::io::ErrorKind,
     message: String,
     candidate_paths: Vec<NetworkPathId>,

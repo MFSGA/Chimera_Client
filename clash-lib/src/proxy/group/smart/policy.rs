@@ -95,6 +95,32 @@ impl Candidate<'_> {
     }
 }
 
+/// Remember the probe leader while reading health, before adjusting any
+/// scores. Keeping one copy avoids cloning or rescanning a subscription.
+pub(crate) struct ProbeSet<'a> {
+    pub members: Vec<Candidate<'a>>,
+    pub leader: Option<(usize, Candidate<'a>)>,
+}
+
+impl<'a> FromIterator<Candidate<'a>> for ProbeSet<'a> {
+    fn from_iter<I: IntoIterator<Item = Candidate<'a>>>(iter: I) -> Self {
+        let mut leader: Option<(usize, Candidate<'a>)> = None;
+        let members = iter
+            .into_iter()
+            .enumerate()
+            .map(|(index, member)| {
+                if member.alive
+                    && leader.is_none_or(|(_, best)| member.score() < best.score())
+                {
+                    leader = Some((index, member));
+                }
+                member
+            })
+            .collect();
+        Self { members, leader }
+    }
+}
+
 /// Choose an eligible candidate in provider order, returning its index.
 ///
 /// Only alive candidates are eligible. Prefer a lower recent failure penalty, then
@@ -111,28 +137,56 @@ pub fn choose(
     previous_name: Option<&str>,
     tolerance: Duration,
 ) -> Option<usize> {
-    let (best_index, best) = candidates
-        .iter()
-        .enumerate()
-        .filter(|(_, candidate)| candidate.alive)
-        .min_by_key(|(_, candidate)| candidate.score())?;
+    rank(candidates, previous_name, tolerance).map(|rank| rank.winner)
+}
 
-    if let Some(previous_name) = previous_name
-        && let Some((index, previous)) =
-            candidates.iter().enumerate().find(|(_, candidate)| {
-                candidate.alive && candidate.name == previous_name
-            })
-        && previous.penalty == best.penalty
-        && previous.adjusted_delay.unwrap_or(Duration::MAX)
-            <= best
-                .adjusted_delay
-                .unwrap_or(Duration::MAX)
-                .saturating_add(tolerance)
-    {
-        return Some(index);
+#[derive(Clone, Copy)]
+pub(super) struct Ranking {
+    pub best: usize,
+    pub winner: usize,
+    pub tied: bool,
+    pub only_healthy: bool,
+}
+
+// Keep the pre-tolerance leader and the actual choice in a single pass.
+// No sorting, allocation or second policy implementation for Explain.
+pub(super) fn rank(
+    candidates: &[Candidate<'_>],
+    previous_name: Option<&str>,
+    tolerance: Duration,
+) -> Option<Ranking> {
+    let mut eligible = candidates.iter().enumerate().filter(|(_, c)| c.alive);
+    let (mut best, first) = eligible.next()?;
+    let mut previous = (previous_name == Some(first.name)).then_some(best);
+    let mut tied = false;
+    let mut only_healthy = true;
+    for (index, candidate) in eligible {
+        only_healthy = false;
+        if previous.is_none() && previous_name == Some(candidate.name) {
+            previous = Some(index);
+        }
+        match candidate.score().cmp(&candidates[best].score()) {
+            std::cmp::Ordering::Less => {
+                best = index;
+                tied = false;
+            }
+            std::cmp::Ordering::Equal => tied = true,
+            std::cmp::Ordering::Greater => {}
+        }
     }
-
-    Some(best_index)
+    let (penalty, delay) = candidates[best].score();
+    let winner = previous
+        .filter(|&index| {
+            let score = candidates[index].score();
+            score.0 == penalty && score.1 <= delay.saturating_add(tolerance)
+        })
+        .unwrap_or(best);
+    Some(Ranking {
+        best,
+        winner,
+        tied,
+        only_healthy,
+    })
 }
 
 #[cfg(test)]
@@ -168,6 +222,79 @@ mod tests {
             alive,
             adjusted_delay: delay_ms.map(Duration::from_millis),
             penalty: failures,
+        }
+    }
+
+    #[test]
+    fn explanation_and_probe_leader_match_the_original_choice_policy() {
+        let options = [
+            (false, None, 0),
+            (true, None, 0),
+            (true, Some(5), 0),
+            (true, Some(20), 0),
+            (true, Some(5), 2),
+            (true, Some(25), 2),
+        ];
+        for a in options {
+            for b in options {
+                for c in options {
+                    let members = [("a", a), ("b", b), ("c", c)].map(
+                        |(name, (alive, delay, penalty))| {
+                            candidate(name, alive, delay, penalty)
+                        },
+                    );
+                    let best = members
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, member)| member.alive)
+                        .min_by_key(|(_, member)| member.score())
+                        .map(|(i, _)| i);
+                    let probes: super::ProbeSet<'_> = members.into_iter().collect();
+                    assert_eq!(probes.leader.map(|(index, _)| index), best);
+                    assert_eq!(probes.members, members);
+                    for previous in
+                        [None, Some("a"), Some("b"), Some("c"), Some("missing")]
+                    {
+                        for tolerance in [
+                            Duration::ZERO,
+                            Duration::from_millis(15),
+                            Duration::MAX,
+                        ] {
+                            let expected = best.map(|i| {
+                                let (penalty, delay) = members[i].score();
+                                members
+                                    .iter()
+                                    .position(|m| {
+                                        m.alive
+                                            && Some(m.name) == previous
+                                            && m.penalty == penalty
+                                            && m.score().1
+                                                <= delay.saturating_add(tolerance)
+                                    })
+                                    .unwrap_or(i)
+                            });
+                            assert_eq!(
+                                choose(&members, previous, tolerance),
+                                expected
+                            );
+                            let rank = super::rank(&members, previous, tolerance);
+                            assert_eq!(rank.map(|r| r.best), best);
+                            if let Some(rank) = rank {
+                                assert_eq!(
+                                    rank.tied,
+                                    members
+                                        .iter()
+                                        .filter(|m| m.alive
+                                            && m.score()
+                                                == members[rank.best].score())
+                                        .count()
+                                        > 1
+                                );
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 

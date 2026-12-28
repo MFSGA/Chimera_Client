@@ -2,6 +2,7 @@
 mod udp_concurrency_tests;
 mod udp_dispatch;
 
+use super::attribution::{AttemptEvidence, Cause};
 use futures::{SinkExt, StreamExt};
 use std::{
     collections::HashMap,
@@ -225,6 +226,19 @@ async fn store_path_decision(
 ) {
     if let Some(status) = status {
         let _ = status.write().await.record_path_decision(decision);
+    }
+}
+
+async fn store_attempt(
+    status: Option<&Arc<RwLock<crate::app::network::NetworkStatus>>>,
+    evidence: AttemptEvidence,
+    decision: crate::app::flow::PathDecisionRecord,
+) {
+    if let Some(status) = status {
+        status
+            .write()
+            .await
+            .record_attempt(decision, Some(evidence));
     }
 }
 
@@ -1070,6 +1084,7 @@ impl Dispatcher {
             }
         });
         let mut executed_path_id = None;
+        let smart_choice = pinned.feedback.explanation;
         let smart_started = pinned.feedback.start();
         let connect_result = if let Some((selection, _)) = &selected_path {
             match pinned
@@ -1225,28 +1240,36 @@ impl Dispatcher {
                 } else {
                     "connectedPathUnknown"
                 };
-                self.record_path_decision(crate::app::flow::PathDecisionRecord {
-                    flow_id: rhs.id(),
-                    config_version: explain_versions_at_start.0,
-                    config_version_at_completion: (current_versions.0
-                        != explain_versions_at_start.0)
-                        .then_some(current_versions.0),
-                    policy_version,
-                    network_version,
-                    operation_id: explain_versions_at_start.3,
-                    outcome: crate::app::flow::PathExecutionOutcome::Connected,
-                    route: explain_route.clone(),
-                    destination: Some(sess.destination.to_string()),
-                    candidate_paths,
-                    selected_path: selected_explain_path,
-                    rejected: selected_path
-                        .as_ref()
-                        .map(|(selection, _)| selection.rejected.clone())
-                        .unwrap_or_default(),
-                    failure_kind: None,
-                    reason: reason.to_owned(),
-                    recorded_at_ms: chrono::Utc::now().timestamp_millis(),
-                })
+                store_attempt(
+                    self.network_status.get(),
+                    AttemptEvidence {
+                        network: crate::session::Network::Tcp,
+                        smart: smart_choice,
+                        failure: None,
+                    },
+                    crate::app::flow::PathDecisionRecord {
+                        flow_id: rhs.id(),
+                        config_version: explain_versions_at_start.0,
+                        config_version_at_completion: (current_versions.0
+                            != explain_versions_at_start.0)
+                            .then_some(current_versions.0),
+                        policy_version,
+                        network_version,
+                        operation_id: explain_versions_at_start.3,
+                        outcome: crate::app::flow::PathExecutionOutcome::Connected,
+                        route: explain_route.clone(),
+                        destination: Some(sess.destination.to_string()),
+                        candidate_paths,
+                        selected_path: selected_explain_path,
+                        rejected: selected_path
+                            .as_ref()
+                            .map(|(selection, _)| selection.rejected.clone())
+                            .unwrap_or_default(),
+                        failure_kind: None,
+                        reason: reason.to_owned(),
+                        recorded_at_ms: chrono::Utc::now().timestamp_millis(),
+                    },
+                )
                 .await;
                 let flow_tracker = rhs.tracker_info();
                 let flow_network_generation = rhs.network_generation();
@@ -1414,37 +1437,45 @@ impl Dispatcher {
                 } else {
                     "proxyDialFailedPathUnknown".to_owned()
                 };
-                self.record_path_decision(crate::app::flow::PathDecisionRecord {
-                    flow_id: explain_flow_id,
-                    config_version: explain_versions_at_start.0,
-                    config_version_at_completion: (current_versions.0
-                        != explain_versions_at_start.0)
-                        .then_some(current_versions.0),
-                    policy_version: selected_path
-                        .as_ref()
-                        .map_or(explain_versions_at_start.1, |(selection, _)| {
-                            selection.policy_generation
-                        }),
-                    network_version: current_versions.2,
-                    operation_id: explain_versions_at_start.3,
-                    outcome: if stale_network {
-                        crate::app::flow::PathExecutionOutcome::StaleNetworkDiscarded
-                    } else {
-                        crate::app::flow::PathExecutionOutcome::DialFailed
+                store_attempt(
+                    self.network_status.get(),
+                    AttemptEvidence {
+                        network: crate::session::Network::Tcp,
+                        smart: smart_choice,
+                        failure: Some(Cause::dial(&err, pinned.handler.proto())),
                     },
-                    route: explain_route,
-                    destination: Some(sess.destination.to_string()),
-                    candidate_paths,
-                    selected_path: None,
-                    rejected,
-                    failure_kind: Some(err.kind().to_string()),
-                    reason: if stale_network {
-                        format!("networkChangedDuringDial; {reason}")
-                    } else {
-                        reason
+                    crate::app::flow::PathDecisionRecord {
+                        flow_id: explain_flow_id,
+                        config_version: explain_versions_at_start.0,
+                        config_version_at_completion: (current_versions.0
+                            != explain_versions_at_start.0)
+                            .then_some(current_versions.0),
+                        policy_version: selected_path
+                            .as_ref()
+                            .map_or(explain_versions_at_start.1, |(selection, _)| {
+                                selection.policy_generation
+                            }),
+                        network_version: current_versions.2,
+                        operation_id: explain_versions_at_start.3,
+                        outcome: if stale_network {
+                            crate::app::flow::PathExecutionOutcome::StaleNetworkDiscarded
+                        } else {
+                            crate::app::flow::PathExecutionOutcome::DialFailed
+                        },
+                        route: explain_route,
+                        destination: Some(sess.destination.to_string()),
+                        candidate_paths,
+                        selected_path: None,
+                        rejected,
+                        failure_kind: Some(err.kind().to_string()),
+                        reason: if stale_network {
+                            format!("networkChangedDuringDial; {reason}")
+                        } else {
+                            reason
+                        },
+                        recorded_at_ms: chrono::Utc::now().timestamp_millis(),
                     },
-                    recorded_at_ms: chrono::Utc::now().timestamp_millis(),
-                })
+                )
                 .await;
                 warn!(
                     outbound_name,
@@ -1776,7 +1807,12 @@ impl Dispatcher {
                 let active =
                     if is_dynamic_group && smart_in_use.load(Ordering::Relaxed) {
                         outbound_handle_guard
-                            .smart_choices(sess.source, root, packet_generation)
+                            .smart_choices(
+                                sess.source,
+                                root,
+                                packet_generation,
+                                &sess.destination,
+                            )
                             .await
                     } else {
                         None
@@ -2228,10 +2264,17 @@ impl Dispatcher {
                                 };
                                 reporter.capture(kind)
                             });
+                        pinned.feedback.bind_udp_site(&sess);
+                        let smart_choice = pinned.feedback.explanation;
                         let smart = pinned
                             .feedback
                             .udp_choices()
-                            .map(|choices| (root, choices));
+                            .map(|choices| SmartAssociation {
+                                root,
+                                choices,
+                                bound: key.destination.as_ref()
+                                    .map(|_| sess.destination.clone()),
+                            });
                         let mut smart_sample = UdpSample::begin(
                             std::mem::take(&mut pinned.feedback),
                             &outbound_handle_guard.generation,
@@ -2320,8 +2363,13 @@ impl Dispatcher {
                                 } else {
                                     "proxyUdpDialFailedPathUnknown".to_owned()
                                 };
-                                store_path_decision(
+                                store_attempt(
                                     network_status.as_ref(),
+                                    AttemptEvidence {
+                                        network: crate::session::Network::Udp,
+                                        smart: smart_choice,
+                                        failure: Some(Cause::dial(&err, pinned.handler.proto())),
+                                    },
                                     crate::app::flow::PathDecisionRecord {
                                         flow_id: explain_flow_id,
                                         config_version: explain_versions_at_start.0,
@@ -2378,7 +2426,7 @@ impl Dispatcher {
                         };
 
                         if let Some(sample) = smart_sample.as_mut() {
-                            sample.connected();
+                            sample.connected(&outbound_dest);
                         }
                         pinned.append_datagram_chain(&outbound_datagram).await;
                         let observed_path_id =
@@ -2529,6 +2577,14 @@ impl Dispatcher {
                                             );
                                         }
 
+                                        // A shared socket is not proof of quality for
+                                        // the first destination after another peer joins.
+                                        if smart_sample.as_ref().is_some_and(|sample|
+                                            !sample.sent_to(&packet.dst_addr)
+                                            || last_orig_addr.as_ref().is_some_and(|prev| prev != &orig))
+                                        {
+                                            smart_sample = None;
+                                        }
                                         if let Err(err) = remote_w.send(packet).await {
                                             if let Some(sample) = smart_sample.take() {
                                                 sample.finish(Some(&err));
@@ -2556,8 +2612,8 @@ impl Dispatcher {
 
                                     packet = remote_r.next() => {
                                         let Some(mut packet) = packet else { break };
-                                        if smart_sample.is_some() && !packet.data.is_empty()
-                                            && last_orig_addr.is_some()
+                                        if smart_sample.as_ref().is_some_and(|sample| sample.accepts_reply(&packet.src_addr))
+                                            && !packet.data.is_empty() && last_orig_addr.is_some()
                                             && let Some(sample) = smart_sample.take()
                                         {
                                             sample.finish(None);
@@ -2684,8 +2740,13 @@ impl Dispatcher {
                         candidate_paths.dedup();
                         let selected_explain_path =
                             tracker_info.network_paths.first().cloned();
-                        store_path_decision(
+                        store_attempt(
                             network_status.as_ref(),
+                            AttemptEvidence {
+                                network: crate::session::Network::Udp,
+                                smart: smart_choice,
+                                failure: None,
+                            },
                             crate::app::flow::PathDecisionRecord {
                                 flow_id: tracked_flow_id,
                                 config_version: explain_versions_at_start.0,
@@ -3001,12 +3062,19 @@ struct TimeoutUdpSessionManager {
 // or destination address enters the Smart group's learning history.
 struct SmartUdpChoice {
     sender: tokio::sync::mpsc::WeakSender<OutboundDatagramPacket>,
+    association: SmartAssociation,
+}
+
+struct SmartAssociation {
+    root: usize,
     choices: Arc<SmartFeedback>,
+    // Only a destination-specific socket needs a matching logical target.
+    bound: Option<SocksAddr>,
 }
 
 struct OutboundUdpSessionState {
     selector_epoch: u64,
-    smart: Option<(usize, Arc<SmartFeedback>)>,
+    smart: Option<SmartAssociation>,
     tracker: Arc<TrackerInfo>,
     generation: u64,
 }
@@ -3081,12 +3149,12 @@ impl TimeoutUdpSessionManager {
                 .set_end_reason(FlowEndReason::NetworkChanged);
             return false;
         }
-        if let Some((root, choices)) = session.smart {
+        if let Some(association) = session.smart {
             map.4.insert(
-                (key.src_addr, root),
+                (key.src_addr, association.root),
                 SmartUdpChoice {
                     sender: sender.downgrade(),
-                    choices,
+                    association,
                 },
             );
         }
@@ -3099,13 +3167,23 @@ impl TimeoutUdpSessionManager {
         source: SocketAddr,
         root: usize,
         generation: u64,
+        destination: &SocksAddr,
     ) -> Option<Arc<SmartFeedback>> {
         let map = self.map.read().await;
         if map.1 != generation {
             return None;
         }
         let choice = map.4.get(&(source, root))?;
-        (!choice.sender.upgrade()?.is_closed()).then(|| choice.choices.clone())
+        if choice
+            .association
+            .bound
+            .as_ref()
+            .is_some_and(|peer| peer != destination)
+        {
+            return None;
+        }
+        (!choice.sender.upgrade()?.is_closed())
+            .then(|| choice.association.choices.clone())
     }
 
     #[cfg(test)]
@@ -3756,6 +3834,7 @@ mod tests {
         let other = "127.0.0.1:53001".parse().unwrap();
         let (sender, _receiver) = mpsc::channel(1);
         let choices = Arc::new(super::SmartFeedback::default());
+        let dest = super::SocksAddr::Domain("one.example".into(), 53);
         assert!(
             sessions
                 .insert(
@@ -3764,7 +3843,11 @@ mod tests {
                     sender,
                     super::OutboundUdpSessionState {
                         selector_epoch: 0,
-                        smart: Some((1, choices.clone())),
+                        smart: Some(super::SmartAssociation {
+                            root: 1,
+                            choices: choices.clone(),
+                            bound: Some(dest.clone())
+                        }),
                         tracker: Arc::new(super::TrackerInfo::default()),
                         generation: 0,
                     }
@@ -3772,12 +3855,23 @@ mod tests {
                 .await
         );
         assert!(Arc::ptr_eq(
-            &sessions.smart_choices(source, 1, 0).await.unwrap(),
+            &sessions.smart_choices(source, 1, 0, &dest).await.unwrap(),
             &choices
         ));
-        assert!(sessions.smart_choices(other, 1, 0).await.is_none());
-        assert!(sessions.smart_choices(source, 2, 0).await.is_none());
-        assert!(sessions.smart_choices(source, 1, 1).await.is_none());
+        assert!(
+            sessions
+                .smart_choices(
+                    source,
+                    1,
+                    0,
+                    &super::SocksAddr::Domain("two.example".into(), 53)
+                )
+                .await
+                .is_none()
+        );
+        assert!(sessions.smart_choices(other, 1, 0, &dest).await.is_none());
+        assert!(sessions.smart_choices(source, 2, 0, &dest).await.is_none());
+        assert!(sessions.smart_choices(source, 1, 1, &dest).await.is_none());
         let mut map = sessions.map.write().await;
         assert_eq!(
             map.expire_sessions(Instant::now() + UDP_SESSION_IDLE, UDP_SESSION_IDLE),
@@ -3785,7 +3879,7 @@ mod tests {
         );
         assert!(map.4.is_empty());
         drop(map);
-        assert!(sessions.smart_choices(source, 1, 0).await.is_none());
+        assert!(sessions.smart_choices(source, 1, 0, &dest).await.is_none());
     }
 
     #[tokio::test]

@@ -96,6 +96,15 @@ enum FlowLifecycleState {
     },
 }
 
+impl FlowLifecycle {
+    pub(crate) fn end_reason(&self) -> Option<FlowEndReason> {
+        match self.state {
+            FlowLifecycleState::Active => None,
+            FlowLifecycleState::Closed { end_reason, .. } => Some(end_reason),
+        }
+    }
+}
+
 /// Lightweight snapshot kept after a connection closes.
 ///
 /// Unlike `TrackerInfo`, this does not retain the full `Session` or

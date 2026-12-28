@@ -79,6 +79,7 @@ impl DirectConnector {
         if iface.is_some() && selected.is_none() {
             let candidate_paths = paths.iter().map(|path| path.id.clone()).collect();
             return Err(ProxyEndpointConnectError {
+                local_resource: false,
                 kind: std::io::ErrorKind::NetworkUnreachable,
                 message: format!(
                     "required proxy endpoint path unavailable for {family:?}"
@@ -161,15 +162,15 @@ impl DirectConnector {
             .map_err(|_| {
                 std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
-                    "DIRECT TCP DNS resolution exceeded the 5 second attempt budget",
+                    DialDnsError::Timeout("DIRECT TCP DNS resolution exceeded the 5 second attempt budget"),
                 )
             })?
-            .map_err(|error| new_io_error(format!("can't resolve dns: {error}")))?
+            .map_err(|error| new_io_error(DialDnsError::Resolve(error.to_string())))?
         };
         let ipv6_enabled = !addresses.iter().any(IpAddr::is_ipv6) || resolver.ipv6();
         let addresses = Self::enforce_global_ipv6(address, addresses, ipv6_enabled)?;
         if addresses.is_empty() {
-            return Err(new_io_error("no dns result"));
+            return Err(new_io_error(DialDnsError::NoAddress));
         }
 
         let endpoints = interleave_ip_families(addresses)
@@ -195,6 +196,7 @@ impl DirectConnector {
             1
         };
         let mut errors = Vec::new();
+        let mut local_resource = false;
         let outcome = run_direct_stream_attempts::<tokio::net::TcpStream, _, _>(
             planned_attempts,
             initial_count,
@@ -212,6 +214,7 @@ impl DirectConnector {
                 );
             },
             |attempt, error| {
+                local_resource |= is_local_resource_io_error(error);
                 errors.push(format!(
                     "{} via {}: {error}",
                     attempt.endpoint,
@@ -257,10 +260,15 @@ impl DirectConnector {
                     errors
                         .push("total DIRECT TCP attempt budget expired".to_owned());
                 }
-                Err(new_io_error(format!(
+                let message = format!(
                     "DIRECT TCP path attempts exhausted: {}",
                     errors.join("; ")
-                )))
+                );
+                if local_resource {
+                    Err(new_io_error(LocalResourceError(message)))
+                } else {
+                    Err(new_io_error(message))
+                }
             }
         }
     }
@@ -741,6 +749,7 @@ impl DirectConnector {
                 )?;
             if iface.is_some() && selected.is_none() {
                 return Err(ProxyEndpointConnectError {
+                    local_resource: false,
                     kind: std::io::ErrorKind::NetworkUnreachable,
                     message: format!(
                         "required proxy UDP path unavailable for {:?}",
@@ -784,6 +793,7 @@ impl DirectConnector {
                     .any(|entry| entry.strength == IntentStrength::Require);
             let mut errors = Vec::new();
             let mut last_error_kind = None;
+            let mut local_resource = false;
             let mut selected_socket = None;
             for path in candidates {
                 if !endpoint_attempted_paths.contains(&path.id) {
@@ -826,6 +836,7 @@ impl DirectConnector {
                     }
                     Err(error) => {
                         ensure_proxy_udp_generation(status, *generation).await?;
+                        local_resource |= is_local_resource_io_error(&error);
                         last_error_kind = Some(error.kind());
                         if let Some(reporter) = pool_context.reporter.as_ref() {
                             reporter
@@ -845,6 +856,7 @@ impl DirectConnector {
                 socket
             } else if required {
                 return Err(ProxyEndpointConnectError {
+                    local_resource,
                     kind: last_error_kind
                         .unwrap_or(std::io::ErrorKind::NetworkUnreachable),
                     message: format!(
@@ -869,6 +881,8 @@ impl DirectConnector {
                 .await
                 .map_err(|error| {
                     ProxyEndpointConnectError {
+                        local_resource: local_resource
+                            || is_local_resource_io_error(&error),
                         kind: error.kind(),
                         message: format!(
                             "proxy UDP system-route fallback failed: {error}"
@@ -1095,17 +1109,17 @@ impl RemoteConnector for DirectConnector {
                 .map_err(|_| {
                     std::io::Error::new(
                         std::io::ErrorKind::TimedOut,
-                        "proxy endpoint DNS resolution exceeded the 5 second attempt budget",
+                        DialDnsError::Timeout("proxy endpoint DNS resolution exceeded the 5 second attempt budget"),
                     )
                 })?
                 .map_err(|error| {
-                    new_io_error(format!("can't resolve dns: {error}"))
+                    new_io_error(DialDnsError::Resolve(error.to_string()))
                 })?
         };
         let ipv6_enabled = !addresses.iter().any(IpAddr::is_ipv6) || resolver.ipv6();
         let addresses = Self::enforce_global_ipv6(address, addresses, ipv6_enabled)?;
         if addresses.is_empty() {
-            return Err(new_io_error("no dns result"));
+            return Err(new_io_error(DialDnsError::NoAddress));
         }
 
         let path_snapshot = if let Some(source) = self.path_source.as_ref() {
@@ -1113,6 +1127,7 @@ impl RemoteConnector for DirectConnector {
                 .await
                 .map_err(|_| {
                     ProxyEndpointConnectError {
+                        local_resource: false,
                         kind: std::io::ErrorKind::TimedOut,
                         message: "proxy endpoint path snapshot exceeded the 5 second attempt budget"
                             .to_owned(),
@@ -1131,6 +1146,7 @@ impl RemoteConnector for DirectConnector {
         };
         if path_snapshot.is_none() && pool_context.eligible_path_ids.is_some() {
             return Err(ProxyEndpointConnectError {
+                local_resource: false,
                 kind: std::io::ErrorKind::Interrupted,
                 message: "proxy endpoint network snapshot disappeared before dial"
                     .to_owned(),
@@ -1238,6 +1254,7 @@ impl RemoteConnector for DirectConnector {
             build_proxy_endpoint_attempts(&endpoint_candidates, allow_system_route);
         if planned_attempts.is_empty() {
             return Err(ProxyEndpointConnectError {
+                local_resource: false,
                 kind: std::io::ErrorKind::NetworkUnreachable,
                 message: format!(
                     "required proxy endpoint path unavailable within the bounded attempt plan: {}",
@@ -1287,6 +1304,7 @@ impl RemoteConnector for DirectConnector {
 
         let mut errors = planning_errors;
         let mut last_error_kind = None;
+        let mut local_resource = false;
         let mut next_hedge =
             tokio::time::Instant::now() + PROXY_ENDPOINT_TCP_HEDGE_DELAY;
         loop {
@@ -1333,7 +1351,8 @@ impl RemoteConnector for DirectConnector {
                             return Ok((Box::new(stream) as _, pool_context));
                         }
                         Err(error) => {
-                            last_error_kind = Some(error.kind());
+                            local_resource |= is_local_resource_io_error(&error);
+                        last_error_kind = Some(error.kind());
                             trace!(
                                 endpoint = %attempt.endpoint,
                                 path = ?attempt.path.as_ref().map(|path| &path.id),
@@ -1410,6 +1429,7 @@ impl RemoteConnector for DirectConnector {
             }
         }
         Err(ProxyEndpointConnectError {
+            local_resource,
             kind: last_error_kind.unwrap_or(std::io::ErrorKind::NetworkUnreachable),
             message: format!(
                 "bounded proxy endpoint TCP attempts exhausted: {}",
@@ -1599,12 +1619,12 @@ mod tests {
     #[cfg(feature = "hysteria")]
     use super::observe_proxy_target_datagram;
     use super::{
-        DIRECT_TCP_HEDGE_DELAY, DIRECT_TCP_PARALLEL_LIMIT, DirectConnector,
-        DirectStreamAttempt, DirectStreamAttemptOutcome, NetworkPathSource,
-        NetworkPoolContext, ProxyEndpointConnectError, RemoteConnector,
-        build_proxy_endpoint_attempts, observe_proxy_endpoint_datagram,
-        observe_proxy_endpoint_stream, push_direct_stream_attempt,
-        push_proxy_endpoint_stream_attempt,
+        DIRECT_TCP_HEDGE_DELAY, DIRECT_TCP_PARALLEL_LIMIT, DialDnsError,
+        DirectConnector, DirectStreamAttempt, DirectStreamAttemptOutcome,
+        NetworkPathSource, NetworkPoolContext, ProxyEndpointConnectError,
+        RemoteConnector, build_proxy_endpoint_attempts, has_local_resource_error,
+        observe_proxy_endpoint_datagram, observe_proxy_endpoint_stream,
+        push_direct_stream_attempt, push_proxy_endpoint_stream_attempt,
         requires_proxy_endpoint_generation_check, run_direct_stream_attempts,
     };
     use crate::app::dns::MockClashResolver;
@@ -3195,6 +3215,7 @@ mod tests {
     fn proxy_endpoint_failure_keeps_structured_path_details_in_io_error() {
         let path = observed_path("wifi0", 4, "192.0.2.10".parse().unwrap(), 7);
         let error = ProxyEndpointConnectError {
+            local_resource: false,
             kind: std::io::ErrorKind::NetworkUnreachable,
             message: "proxy endpoint paths exhausted".to_owned(),
             candidate_paths: vec![path.id.clone()],
@@ -3210,6 +3231,23 @@ mod tests {
         assert_eq!(error.kind(), std::io::ErrorKind::NetworkUnreachable);
         assert_eq!(details.candidate_paths(), std::slice::from_ref(&path.id));
         assert_eq!(details.attempted_paths(), std::slice::from_ref(&path.id));
+    }
+
+    #[test]
+    fn local_limits_survive_a_later_path_timeout() {
+        let error = ProxyEndpointConnectError {
+            local_resource: true,
+            kind: std::io::ErrorKind::TimedOut,
+            message: "private".to_owned(),
+            candidate_paths: vec![],
+            attempted_paths: vec![
+                observed_path("wifi0", 4, "192.0.2.10".parse().unwrap(), 7).id,
+            ],
+            rejected: vec![],
+        }
+        .into_io_error();
+        assert!(has_local_resource_error(&error));
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
     }
 
     #[tokio::test]
@@ -3554,6 +3592,11 @@ mod tests {
             Ok(_) => panic!("pending DNS unexpectedly produced a connection"),
         };
 
+        assert!(
+            error
+                .get_ref()
+                .is_some_and(|inner| inner.is::<DialDnsError>())
+        );
         assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
         assert!(error.to_string().contains("DNS resolution exceeded"));
         assert!(
@@ -3587,6 +3630,11 @@ mod tests {
             Ok(_) => panic!("pending DNS unexpectedly produced a proxy connection"),
         };
 
+        assert!(
+            error
+                .get_ref()
+                .is_some_and(|inner| inner.is::<DialDnsError>())
+        );
         assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
         assert!(
             error

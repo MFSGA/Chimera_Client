@@ -36,7 +36,7 @@ use crate::{
     app::dns::ThreadSafeDNSResolver,
     proxy::{
         AnyOutboundHandler,
-        group::smart::policy::{Candidate, Quality},
+        group::smart::policy::{Candidate, ProbeSet, Quality},
     },
     session::{Network, Session, SocksAddr, Type},
 };
@@ -229,20 +229,16 @@ impl ProxyManager {
         &self,
         proxies: &'a [AnyOutboundHandler],
         target: &Option<String>,
-    ) -> Vec<Candidate<'a>> {
-        let mut candidates = Vec::with_capacity(proxies.len());
+    ) -> ProbeSet<'a> {
         let states = self.proxy_state.read().await;
         let now = tokio::time::Instant::now();
-        for proxy in proxies {
-            let name = proxy.name();
-            candidates.push(Self::smart_candidate(
-                name,
-                states.get(name),
-                target,
-                now,
-            ));
-        }
-        candidates
+        proxies
+            .iter()
+            .map(|proxy| {
+                let name = proxy.name();
+                Self::smart_candidate(name, states.get(name), target, now)
+            })
+            .collect()
     }
 
     pub async fn report_alive(&self, name: &str, alive: bool) {

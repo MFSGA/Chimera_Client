@@ -1,15 +1,20 @@
 //! Passive, short-lived observations. Each Smart instance owns two independent
 //! lanes. Only a completed business dial can insert a sample.
 use std::{
+    hash::{BuildHasher, RandomState},
     io::ErrorKind,
     sync::{Arc, Mutex, Weak},
     time::Duration,
 };
 
+use lru_time_cache::LruCache;
 use tokio::time::Instant;
 
 use super::{penalty::ProxyPenalty, policy::Candidate, stats::SiteStats};
-use crate::proxy::{AnyOutboundHandler, OutboundHandler};
+use crate::{
+    proxy::{AnyOutboundHandler, OutboundHandler},
+    session::{Session, SocksAddr},
+};
 
 const CAPACITY: usize = 32;
 const FRESH_FOR: Duration = Duration::from_secs(300);
@@ -122,7 +127,7 @@ impl Quality {
         }
         // One failure alone must never change the route.
         let outcomes = &self.stats.success_history;
-        self.penalized = outcomes.ends_with(&[false, false])
+        self.penalized |= outcomes.ends_with(&[false, false])
             || (outcomes.len() >= 3 && self.stats.success_rate() <= 0.5);
     }
 
@@ -174,34 +179,151 @@ struct Entry {
     quality: Quality,
 }
 
+/// Site preference and result attribution adapted from clash-rs
+/// 624b4265 smart/state.rs (Apache-2.0). The two keys in the upstream
+/// implementation coincide for an IP literal. Use exactly one logical
+/// target here. A locally resolved IP may be shared or never dialed.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Site {
+    Domain(u64),
+    Ip(u64),
+}
+
+impl Site {
+    pub(super) fn scope(site: Option<Self>) -> &'static str {
+        match site {
+            Some(Self::Domain(_)) => "domain",
+            Some(Self::Ip(_)) => "ip",
+            None => "group",
+        }
+    }
+}
+
 #[derive(Default)]
-pub(super) struct History(Mutex<Vec<Entry>>);
+struct Window {
+    entries: Vec<Entry>,
+    // Slot in this window, not a name that could be reused by another provider.
+    last_used: Option<usize>,
+}
+
+impl Window {
+    fn record(
+        &mut self,
+        ticket: &Ticket,
+        delay: Option<Duration>,
+        now: Instant,
+        capacity: usize,
+    ) {
+        let slot = if let Some(slot) = self.entries.iter().position(|entry| {
+            entry.index == ticket.index
+                && Weak::ptr_eq(&entry.member, &ticket.member)
+        }) {
+            slot
+        } else {
+            let entry = Entry {
+                index: ticket.index,
+                member: ticket.member.clone(),
+                quality: Quality::default(),
+            };
+            if self.entries.len() == capacity {
+                let Some((slot, oldest)) = self
+                    .entries
+                    .iter_mut()
+                    .enumerate()
+                    .min_by_key(|(_, e)| e.quality.updated)
+                else {
+                    return;
+                };
+                if self.last_used == Some(slot) {
+                    self.last_used = None;
+                }
+                *oldest = entry;
+                slot
+            } else {
+                self.entries.push(entry);
+                self.entries.len() - 1
+            }
+        };
+        let quality = &mut self.entries[slot].quality;
+        quality.record(delay, now);
+        // Keep Chimera's single-blip protection. A confirmed failure
+        // forgets only this member's preference, never a later winner.
+        if delay.is_some() {
+            self.last_used = Some(slot);
+        } else if quality.penalized && self.last_used == Some(slot) {
+            self.last_used = None;
+        }
+    }
+}
+
+const SITE_LIMIT: usize = 128;
+const SITE_MEMBERS: usize = 8;
+
+#[derive(Default)]
+struct Windows {
+    // Keep the unscoped /proxies and group preview compatible. Never
+    // consult this aggregate while routing a specific destination.
+    group: Window,
+    sites: Option<LruCache<Site, Window>>,
+}
+
+#[derive(Default)]
+pub(super) struct History {
+    windows: Mutex<Windows>,
+    hasher: RandomState,
+}
 
 impl History {
-    // Visit only members with actual observations. No second scan or name
-    // lookups across a large subscription. A moved or replaced slot is cold.
-    pub(super) fn adjust(
-        &self,
-        proxies: &[AnyOutboundHandler],
-        candidates: &mut [Candidate<'_>],
-        tolerance: Duration,
-    ) {
-        self.adjust_and_inspect(proxies, candidates, tolerance, None);
+    // A keyed, lane-local fingerprint avoids retaining user destinations.
+    // No lookup, heap allocation or storage on a cold preview.
+    pub(super) fn site(&self, session: Option<&Session>) -> Option<Site> {
+        let dest = &session?.destination;
+        if let Some(ip) = dest.ip() {
+            let ip = ip.to_canonical();
+            return (!ip.is_unspecified() || dest.port() != 0)
+                .then(|| Site::Ip(self.hasher.hash_one(ip)));
+        }
+        let name = dest.domain()?;
+        let name = if let Some(trimmed) = name.strip_suffix('.') {
+            if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+                return Some(Site::Ip(self.hasher.hash_one(ip.to_canonical())));
+            }
+            trimmed
+        } else {
+            name
+        };
+        if name.is_empty() || name.len() > 253 {
+            return None;
+        }
+        if name.bytes().any(|b| b.is_ascii_uppercase()) {
+            let mut bytes = [0u8; 253];
+            let lower = &mut bytes[..name.len()];
+            lower.copy_from_slice(name.as_bytes());
+            lower.make_ascii_lowercase();
+            Some(Site::Domain(self.hasher.hash_one(&*lower)))
+        } else {
+            Some(Site::Domain(self.hasher.hash_one(name.as_bytes())))
+        }
     }
 
-    pub(super) fn adjust_and_inspect(
+    // Visit only members with actual observations. A moved or replaced
+    // slot is cold. A read must not extend expiry or affect eviction order.
+    pub(super) fn adjust(
         &self,
+        site: Option<Site>,
         proxies: &[AnyOutboundHandler],
         candidates: &mut [Candidate<'_>],
         tolerance: Duration,
         mut report: Option<&mut [Option<Recent>]>,
-    ) {
-        let entries = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if entries.is_empty() {
-            return;
-        }
+    ) -> Option<usize> {
+        let windows = self.windows.lock().unwrap_or_else(|e| e.into_inner());
+        let window = match site {
+            Some(site) => windows.sites.as_ref()?.peek(&site)?,
+            None => &windows.group,
+        };
         let now = Instant::now();
-        for entry in entries.iter() {
+        let mut previous = None;
+        for (slot, entry) in window.entries.iter().enumerate() {
             if let Some(proxy) = proxies.get(entry.index)
                 && std::ptr::addr_eq(entry.member.as_ptr(), Arc::as_ptr(proxy))
             {
@@ -211,17 +333,27 @@ impl History {
                 if let Some(report) = report.as_deref_mut() {
                     report[entry.index] = entry.quality.recent(now);
                 }
+                if window.last_used == Some(slot)
+                    && entry.quality.last_success.is_some_and(|last| {
+                        now.saturating_duration_since(last) < FRESH_FOR
+                    })
+                {
+                    previous = Some(entry.index);
+                }
             }
         }
+        previous
     }
 
     pub(super) fn ticket(
         self: &Arc<Self>,
+        site: Option<Site>,
         index: usize,
         member: &AnyOutboundHandler,
     ) -> Ticket {
         Ticket {
             history: self.clone(),
+            site,
             index,
             member: Arc::downgrade(member),
         }
@@ -231,37 +363,31 @@ impl History {
 #[derive(Clone)]
 pub(crate) struct Ticket {
     history: Arc<History>,
+    site: Option<Site>,
     index: usize,
     member: Weak<dyn OutboundHandler>,
 }
 
 impl Ticket {
     fn record(self, delay: Option<Duration>, now: Instant) {
-        let mut entries = self.history.0.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = entries
-            .iter_mut()
-            .find(|e| e.index == self.index && Weak::ptr_eq(&e.member, &self.member))
-        {
-            entry.quality.record(delay, now);
-            return;
+        let mut windows = self
+            .history
+            .windows
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        windows.group.record(&self, delay, now, CAPACITY);
+        if let Some(site) = self.site {
+            let sites = windows
+                .sites
+                .get_or_insert_with(|| LruCache::with_capacity(SITE_LIMIT));
+            sites
+                .entry(site)
+                .or_insert_with(|| Window {
+                    entries: Vec::with_capacity(1),
+                    ..Window::default()
+                })
+                .record(&self, delay, now, SITE_MEMBERS);
         }
-        if entries.len() == CAPACITY
-            && let Some(oldest) =
-                entries.iter_mut().min_by_key(|e| e.quality.updated)
-        {
-            oldest.index = self.index;
-            oldest.member = self.member;
-            oldest.quality = Quality::default();
-            oldest.quality.record(delay, now);
-            return;
-        }
-        let mut quality = Quality::default();
-        quality.record(delay, now);
-        entries.push(Entry {
-            index: self.index,
-            member: self.member,
-            quality,
-        });
     }
 }
 
@@ -269,6 +395,7 @@ impl Ticket {
 // direct member, never about a re-selected leaf.
 #[derive(Clone, Default)]
 pub(crate) struct Feedback {
+    pub(crate) explanation: Option<super::SmartChoice>,
     first: Option<Ticket>,
     nested: Vec<Ticket>,
 }
@@ -304,6 +431,21 @@ impl Feedback {
         }
     }
 
+    // A reuse hint can outlive its socket or lead to a different path.
+    // Compute the new target only on actual association creation.
+    pub(crate) fn bind_udp_site(&mut self, session: &Session) {
+        for ticket in self.first.iter_mut().chain(&mut self.nested) {
+            if ticket.site.is_none() {
+                ticket.site = ticket.history.site(Some(session));
+            }
+        }
+    }
+
+    pub(crate) fn skip_learning(&mut self) {
+        self.first = None;
+        self.nested.clear();
+    }
+
     pub(crate) fn start(&self) -> Option<Instant> {
         self.first.as_ref().map(|_| Instant::now())
     }
@@ -326,6 +468,9 @@ impl Feedback {
         // Protocol errors, local resource failures and policy denials
         // must not all become node failures just because they use Other.
         // A timeout may be DNS or path planning, not a dial.
+        if crate::proxy::utils::has_local_resource_error(error) {
+            return;
+        }
         let attributable = match error.kind() {
             ErrorKind::ConnectionRefused
             | ErrorKind::ConnectionReset
@@ -334,7 +479,13 @@ impl Feedback {
             | ErrorKind::UnexpectedEof => true,
             ErrorKind::Other => error
                 .get_ref()
-                .is_some_and(|e| e.is::<crate::proxy::socks::ServerFailure>()),
+                .and_then(|e| e.downcast_ref::<crate::proxy::socks::ReplyFailure>())
+                .is_some_and(|reply| {
+                    matches!(
+                        reply,
+                        crate::proxy::socks::ReplyFailure::Response { code: 1, .. }
+                    )
+                }),
             ErrorKind::NetworkUnreachable
             | ErrorKind::HostUnreachable
             | ErrorKind::TimedOut => error
@@ -357,7 +508,7 @@ impl Feedback {
 pub(crate) struct UdpSample {
     feedback: Feedback,
     start: Instant,
-    dial_time: Option<Duration>,
+    dial: Option<(Duration, SocksAddr)>,
     generation: Arc<std::sync::atomic::AtomicU64>,
     expected: u64,
 }
@@ -372,7 +523,7 @@ impl UdpSample {
         Some(Box::new(Self {
             feedback,
             start,
-            dial_time: None,
+            dial: None,
             generation: generation.clone(),
             expected,
         }))
@@ -380,8 +531,26 @@ impl UdpSample {
 
     // A response confirms success, but application idle time and server
     // processing time are not part of opening the association.
-    pub(crate) fn connected(&mut self) {
-        self.dial_time = Some(self.start.elapsed());
+    pub(crate) fn connected(&mut self, peer: &SocksAddr) {
+        self.dial = Some((self.start.elapsed(), peer.clone()));
+    }
+
+    pub(crate) fn sent_to(&self, destination: &SocksAddr) -> bool {
+        self.dial
+            .as_ref()
+            .is_some_and(|(_, peer)| peer == destination)
+    }
+
+    // A remote DNS proxy may reply with an IP for the sole queried
+    // domain. The dispatcher drops the pending sample before a second
+    // destination is sent, just as it stops guessing UDP reply aliases.
+    pub(crate) fn accepts_reply(&self, source: &SocksAddr) -> bool {
+        self.dial.as_ref().is_some_and(|(_, peer)| {
+            peer == source
+                || (peer.is_domain()
+                    && source.ip().is_some()
+                    && peer.port() == source.port())
+        })
     }
 
     pub(crate) fn finish(self, error: Option<&std::io::Error>) {
@@ -395,7 +564,7 @@ impl UdpSample {
         match error {
             Some(err) => self.feedback.failure(err),
             None => {
-                if let Some(delay) = self.dial_time {
+                if let Some((delay, _)) = self.dial {
                     self.feedback.success(delay);
                 }
             }
@@ -530,9 +699,12 @@ mod tests {
         fast.record(None, now);
         assert!(score(&fast, now).penalty > score(&slow, now).penalty);
         assert_eq!(score(&fast, now + FAILURE_WINDOW).penalty, 0);
-        for _ in 0..2 {
-            fast.record(Some(Duration::from_millis(10)), now);
-        }
+        fast.record(Some(Duration::from_millis(10)), now);
+        assert!(
+            score(&fast, now).penalty > 0,
+            "recovery needs two successes"
+        );
+        fast.record(Some(Duration::from_millis(10)), now);
         assert_eq!(score(&fast, now).penalty, 0);
     }
 
@@ -575,18 +747,25 @@ mod tests {
     fn replacement_and_late_feedback_never_cross_member_identity() {
         let history = Arc::new(History::default());
         let original = node();
-        let late = history.ticket(0, &original);
-        history.ticket(0, &original).record(None, Instant::now());
+        let late = history.ticket(None, 0, &original);
+        history
+            .ticket(None, 0, &original)
+            .record(None, Instant::now());
         drop(original);
         let new = node();
         late.record(None, Instant::now());
         let mut candidates = [candidate()];
-        history.adjust(&[new], &mut candidates, Duration::ZERO);
+        history.adjust(None, &[new], &mut candidates, Duration::ZERO, None);
         assert_eq!(candidates[0], candidate());
         for index in 0..CAPACITY * 4 {
-            history.ticket(index, &node()).record(None, Instant::now());
+            history
+                .ticket(None, index, &node())
+                .record(None, Instant::now());
         }
-        assert_eq!(history.0.lock().unwrap().len(), CAPACITY);
+        assert_eq!(
+            history.windows.lock().unwrap().group.entries.len(),
+            CAPACITY
+        );
     }
 
     #[test]
@@ -596,15 +775,15 @@ mod tests {
         let now = Instant::now();
         for _ in 0..4 {
             history
-                .ticket(0, &first)
+                .ticket(None, 0, &first)
                 .record(Some(Duration::from_millis(800)), now);
         }
         for _ in 0..2 {
-            history.ticket(0, &first).record(None, now);
+            history.ticket(None, 0, &first).record(None, now);
         }
         for index in 1..CAPACITY {
             history
-                .ticket(index, &node())
+                .ticket(None, index, &node())
                 .record(None, now + Duration::from_secs(1));
         }
         let buffers = |q: &Quality| {
@@ -613,11 +792,13 @@ mod tests {
                 q.stats.success_history.as_ptr(),
             )
         };
-        let before = buffers(&history.0.lock().unwrap()[0].quality);
+        let before =
+            buffers(&history.windows.lock().unwrap().group.entries[0].quality);
         let replacement = node();
         let later = now + Duration::from_secs(2);
-        history.ticket(0, &replacement).record(None, later);
-        let entries = history.0.lock().unwrap();
+        history.ticket(None, 0, &replacement).record(None, later);
+        let windows = history.windows.lock().unwrap();
+        let entries = &windows.group.entries;
         assert_eq!(entries.len(), CAPACITY);
         let q = &entries.iter().find(|e| e.index == 0).unwrap().quality;
         assert_eq!(buffers(q), before);
@@ -640,14 +821,100 @@ mod tests {
             ErrorKind::Other,
         ] {
             let mut feedback = Feedback::default();
-            feedback.push(history.ticket(0, &proxy));
+            feedback.push(history.ticket(None, 0, &proxy));
             feedback.failure(&kind.into());
         }
         let mut cancelled = Feedback::default();
-        cancelled.push(history.ticket(0, &proxy));
+        cancelled.push(history.ticket(None, 0, &proxy));
         assert!(cancelled.start().is_some());
         drop(cancelled);
-        assert!(history.0.lock().unwrap().is_empty());
+        assert!(history.windows.lock().unwrap().group.entries.is_empty());
+    }
+
+    #[test]
+    fn targets_and_members_are_bounded_and_previews_cannot_refresh_them() {
+        let history = Arc::new(History::default());
+        let node = node();
+        let now = Instant::now();
+        let oldest = Site::Domain(0);
+        let adjust = || {
+            history.adjust(
+                Some(oldest),
+                std::slice::from_ref(&node),
+                &mut [candidate()],
+                Duration::ZERO,
+                None,
+            )
+        };
+        assert_eq!(adjust(), None);
+        assert!(history.windows.lock().unwrap().sites.is_none());
+        for n in 0..SITE_LIMIT {
+            history
+                .ticket(Some(Site::Domain(n as u64)), 0, &node)
+                .record(Some(Duration::ZERO), now);
+        }
+        assert_eq!(adjust(), Some(0));
+        let ip = Site::Ip(1);
+        for n in 0..SITE_MEMBERS * 2 {
+            history.ticket(Some(ip), n, &node).record(None, now);
+        }
+        assert_eq!(adjust(), None);
+        let windows = history.windows.lock().unwrap();
+        let sites = windows.sites.as_ref().unwrap();
+        assert_eq!(sites.len(), SITE_LIMIT);
+        assert_eq!(sites.peek(&ip).unwrap().entries.len(), SITE_MEMBERS);
+        assert!(sites.peek(&Site::Domain(1)).is_some());
+    }
+
+    #[test]
+    fn only_the_last_successful_site_member_is_kept_and_replacements_are_cold() {
+        let history = Arc::new(History::default());
+        let members = [node(), node()];
+        let now = Instant::now();
+        let site = Some(Site::Domain(42));
+        let record = |i: usize, ok: bool| {
+            history
+                .ticket(site, i, &members[i])
+                .record(ok.then_some(Duration::ZERO), now)
+        };
+        let adjust = |nodes: &[AnyOutboundHandler]| {
+            history.adjust(site, nodes, &mut [candidate(); 2], Duration::ZERO, None)
+        };
+        record(0, true);
+        record(1, true);
+        record(0, false);
+        record(0, false);
+        assert_eq!(adjust(&members), Some(1));
+        assert_eq!(adjust(&[members[0].clone(), node()]), None);
+        assert_eq!(adjust(&[members[1].clone(), members[0].clone()]), None);
+        record(1, false);
+        assert_eq!(adjust(&members), Some(1));
+        record(1, false);
+        assert_eq!(adjust(&members), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn udp_samples_require_an_unambiguous_peer() {
+        let history = Arc::new(History::default());
+        let proxy = node();
+        let generation = Arc::new(AtomicU64::new(1));
+        let mut feedback = Feedback::default();
+        feedback.push(history.ticket(None, 0, &proxy));
+        let domain = SocksAddr::Domain("one.example".into(), 53);
+        let other = SocksAddr::Domain("two.example".into(), 53);
+        let peer: SocksAddr = "192.0.2.1:53".parse().unwrap();
+        let mut sample = UdpSample::begin(feedback, &generation, 1).unwrap();
+        assert!(!sample.accepts_reply(&peer));
+        sample.connected(&domain);
+        assert!(sample.sent_to(&domain));
+        assert!(!sample.sent_to(&other));
+        assert!(!sample.sent_to(&peer));
+        assert!(sample.accepts_reply(&domain));
+        assert!(sample.accepts_reply(&peer));
+        assert!(!sample.accepts_reply(&other));
+        assert!(!sample.accepts_reply(&"192.0.2.1:54".parse().unwrap()));
+        sample.connected(&peer);
+        assert!(!sample.accepts_reply(&"192.0.2.2:53".parse().unwrap()));
     }
 
     #[tokio::test(start_paused = true)]
@@ -657,21 +924,22 @@ mod tests {
         let generation = Arc::new(AtomicU64::new(1));
         let start = |epoch| {
             let mut feedback = Feedback::default();
-            feedback.push(history.ticket(0, &proxy));
+            feedback.push(history.ticket(None, 0, &proxy));
             UdpSample::begin(feedback, &generation, epoch).unwrap()
         };
         drop(start(1));
         let mut stale = start(0);
-        stale.connected();
+        stale.connected(&SocksAddr::any_ipv4());
         stale.finish(None);
         start(0).finish(Some(&ErrorKind::ConnectionReset.into()));
-        assert!(history.0.lock().unwrap().is_empty());
+        assert!(history.windows.lock().unwrap().group.entries.is_empty());
         let mut sample = start(1);
         tokio::time::advance(Duration::from_millis(5)).await;
-        sample.connected();
+        sample.connected(&SocksAddr::any_ipv4());
         tokio::time::advance(Duration::from_secs(5)).await;
         sample.finish(None);
-        let entries = history.0.lock().unwrap();
+        let windows = history.windows.lock().unwrap();
+        let entries = &windows.group.entries;
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].quality.stats.success_history.as_slice(), [true]);
         assert_eq!(entries[0].quality.stats.delay_history.as_slice(), [5]);

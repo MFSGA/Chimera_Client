@@ -5,7 +5,11 @@ use std::time::Duration;
 
 use serde::Serialize;
 
-use super::{Handler, learning::Recent, policy};
+use super::{
+    Handler,
+    learning::{Recent, Site},
+    policy,
+};
 use crate::{
     proxy::OutboundHandler,
     session::{Network, Session},
@@ -17,6 +21,7 @@ const LIMIT: usize = 128;
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SmartDecision {
     group: String,
+    scope: &'static str,
     network: &'static str,
     selected: Option<String>,
     previous: Option<String>,
@@ -25,11 +30,13 @@ pub(crate) struct SmartDecision {
     total: usize,
     truncated: bool,
     candidates: Vec<SmartCandidate>,
+    explanation: Option<SmartChoice>,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SmartCandidate {
+    position: usize,
     name: String,
     alive: bool,
     eligible: bool,
@@ -40,6 +47,124 @@ struct SmartCandidate {
     probe_penalty: u32,
     penalty: u32,
     recent: Option<Recent>,
+}
+
+/// Snapshot of the outermost Smart selection, with one-based positions
+/// in that group's provider order at the time. No names or site keys.
+/// The two leaders are measured before UDP capability checks. Probing
+/// other UDP candidates on the live fast path would change its cost.
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SmartChoice {
+    network: &'static str,
+    scope: &'static str,
+    basis: Basis,
+    position: usize,
+    total: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scores: Option<Scores>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum Basis {
+    OnlyHealthy,
+    ProviderOrder,
+    LowestScore,
+    LearnedPenalty,
+    LearnedDelay,
+    Tolerance,
+    UdpEligibility,
+    Association,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Scores {
+    probe_position: usize,
+    score_position: usize,
+    probe_penalty: u32,
+    probe_leader_penalty: u32,
+    probe_delay_ms: Option<u64>,
+    probe_leader_delay_ms: Option<u64>,
+    score_delay_ms: Option<u64>,
+    penalty: u32,
+    adjusted_delay_ms: Option<u64>,
+    tolerance_ms: u64,
+}
+
+impl SmartChoice {
+    pub(super) fn ranked(
+        network: Network,
+        site: Option<Site>,
+        candidates: &[policy::Candidate<'_>],
+        (probe, original): (usize, policy::Candidate<'_>),
+        rank: policy::Ranking,
+        chosen: usize,
+        tolerance: Duration,
+    ) -> Self {
+        let selected = candidates[chosen];
+        let basis = if chosen != rank.winner {
+            Basis::UdpEligibility
+        } else if chosen != rank.best {
+            Basis::Tolerance
+        } else if rank.only_healthy {
+            Basis::OnlyHealthy
+        } else if probe != chosen {
+            if candidates[probe].penalty > original.penalty {
+                Basis::LearnedPenalty
+            } else {
+                Basis::LearnedDelay
+            }
+        } else if rank.tied {
+            Basis::ProviderOrder
+        } else {
+            Basis::LowestScore
+        };
+        Self {
+            network: match network {
+                Network::Tcp => "tcp",
+                Network::Udp => "udp",
+            },
+            scope: Site::scope(site),
+            basis,
+            position: chosen + 1,
+            total: candidates.len(),
+            scores: Some(Scores {
+                probe_position: probe + 1,
+                score_position: rank.best + 1,
+                probe_penalty: original.penalty,
+                probe_leader_penalty: candidates[probe].penalty,
+                probe_delay_ms: original
+                    .adjusted_delay
+                    .map(|d| d.as_millis() as u64),
+                probe_leader_delay_ms: candidates[probe]
+                    .adjusted_delay
+                    .map(|d| d.as_millis() as u64),
+                score_delay_ms: candidates[rank.best]
+                    .adjusted_delay
+                    .map(|d| d.as_millis() as u64),
+                penalty: selected.penalty,
+                adjusted_delay_ms: selected
+                    .adjusted_delay
+                    .map(|d| d.as_millis() as u64),
+                tolerance_ms: tolerance.as_millis() as u64,
+            }),
+        }
+    }
+
+    // If an existing association disappears between capture and lookup,
+    // the replacement socket inherits a healthy choice without re-ranking.
+    pub(super) fn association(index: usize, total: usize) -> Self {
+        Self {
+            network: "udp",
+            scope: "group",
+            basis: Basis::Association,
+            position: index + 1,
+            total,
+            scores: None,
+        }
+    }
 }
 
 impl Handler {
@@ -56,15 +181,25 @@ impl Handler {
             .proxy_manager
             .smart_candidates(&proxies, &self.opts.common_opts.url)
             .await;
+        let leader = probes.leader;
+        let probes = probes.members;
         let mut candidates = probes.clone();
         let mut recent = vec![None; proxies.len()];
-        lane.history.adjust_and_inspect(
+        let site = lane.history.site(target);
+        let preferred = lane.history.adjust(
+            site,
             &proxies,
             &mut candidates,
             self.tolerance,
             Some(&mut recent),
         );
 
+        let previous = if site.is_some() {
+            preferred.map(|i| proxies[i].name().to_owned())
+        } else {
+            lane.selected_name.lock().await.clone()
+        };
+        let initial = policy::rank(&candidates, previous.as_deref(), self.tolerance);
         let disabled = network == Network::Udp && !self.opts.udp;
         if network == Network::Udp {
             for (proxy, member) in proxies.iter().zip(&mut candidates) {
@@ -73,10 +208,24 @@ impl Handler {
                     && Self::udp_candidate(proxy, target).await;
             }
         }
-        let previous = lane.selected_name.lock().await.clone();
-        let best = policy::choose(&candidates, None, Duration::ZERO);
-        let chosen =
-            policy::choose(&candidates, previous.as_deref(), self.tolerance);
+        let final_rank = if network == Network::Udp {
+            policy::rank(&candidates, previous.as_deref(), self.tolerance)
+        } else {
+            initial
+        };
+        let best = final_rank.map(|rank| rank.best);
+        let chosen = final_rank.map(|rank| rank.winner);
+        let explanation = chosen.and_then(|index| {
+            Some(SmartChoice::ranked(
+                network,
+                site,
+                &candidates,
+                leader?,
+                initial?,
+                index,
+                self.tolerance,
+            ))
+        });
         let reason = match chosen {
             _ if disabled => "udp_disabled",
             None if candidates.is_empty() => "no_candidates",
@@ -120,6 +269,7 @@ impl Handler {
                     _ => "delay",
                 };
                 SmartCandidate {
+                    position: i + 1,
                     name: candidate.name.to_owned(),
                     alive: probe.alive,
                     eligible: candidate.alive,
@@ -140,6 +290,7 @@ impl Handler {
 
         SmartDecision {
             group: self.name().to_owned(),
+            scope: Site::scope(site),
             network: match network {
                 Network::Tcp => "tcp",
                 Network::Udp => "udp",
@@ -151,6 +302,7 @@ impl Handler {
             total: proxies.len(),
             truncated: proxies.len() > LIMIT,
             candidates: report,
+            explanation,
         }
     }
 }

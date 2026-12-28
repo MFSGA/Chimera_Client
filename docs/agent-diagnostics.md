@@ -822,3 +822,56 @@ L2 独立审查通过 `176fd0ed`，并指出一个只读预览的兼容性问题
 按第 6 批签名提交导出临时隔离副本，仅为探测客户端的测试信任库加入临时站点证书。原版二进制按预期拒绝该证书，没有发送 HEAD。隔离副本通过真实浏览器、Controller、回环 DNS、两条 SOCKS5 路径和本机 TLS 服务，验证 SNI、Host、HEAD 请求、401 / 204、两条前置均 204 但只有一条完整链 204、TLS 成功后 HTTP 超时、同时取消两个 HTTP 等待并释放连接、报告脱敏及选择不变。夹具接受中间跳的地址和域名两种 SOCKS5 表示，最终站点严格核对同一个 IPv4 地址。未禁用证书或主机名校验，分支和系统信任库均未加入测试证书。这些结果仅证明隔离互操作。
 
 调度与代理组额外回归通过 `cargo test --offline --locked -p clash-lib --lib -- proxy::group:: app::dispatcher:: app::remote_content_manager:: proxy::socks:: app::outbound::manager::tests::temporary_udp_relays static_groups_probe_the_configured_target protected_candidate_file_provider_health_check_has_no_precommit_egress smart_group_parses app::api::handlers::probes:: app::api::handlers::diagnostics:: --test-threads=3`（276 项）、`cargo test --offline --locked -p clash-lib --lib --all-features -- app::dispatcher:: proxy::group::smart:: proxy::group::selector:: proxy::group::relay:: proxy::vless::xudp:: proxy::anytls::inbound::datagram:: proxy::trojan::datagram:: --test-threads=3`（151 项）。回退时先撤回本次预览兼容修复，再按上节逆序处理。
+
+## v0.33.0 目标质量、故障证据与选路解释
+
+本轮在干净的 `codex/ai-v033-diagnostics` 上从 `878d9672a23652f91aae62b715abb860f9bae6d7` 开始。检查时本地 `master` 和跟踪引用 `origin/master` 均为 `91bd4909976539799e4bc7abf29d97b557936c57`，AI 分支领先 51 笔提交。只读基线为 clash-rs `624b4265c27ed169cc3b5d672284b4da6add5a7b`、meow-rs `058db74f1fd28a305e287fd4d073337ea918ac2f`、Mihomo `95492550edb230dbaf3dc4bfe1ca87b51ede4f7a`。不修改上游、Chimera 桌面端、版本号、自动发布或默认 feature。
+
+验收分为三部分，涉及 L2 的组选择、运行时证据和只读 Controller 契约。
+
+1. 从 Dispatcher 经 PinnedOutbound 到 Smart，真实反馈只影响所选成员、当前传输与目标。站点和 IP 单独计数，保持容量与时间边界。主动探测、只读预览、策略拒绝、过期尝试和已有 UDP 关联不能制造样本。
+2. 用已有 Explain 记录和生命周期归因，区分准备、代理端点、目标、网络变化和连接后的事件。证据不足或互相矛盾时保留不确定性。只有经过筛选的分类和计数进入诊断与报告。
+3. 同一选择函数支撑目标预览及实际选择。按流保留当时的 Smart 依据，后来更新评分不改写历史。内嵌 Dashboard 区分二者，兼容旧内核。不代替用户修改手动组，不新增探测、持久化或模型调用。
+
+使用 macOS arm64、Rust 1.100.1、隔离临时目录和仅回环出站环境。基线 `cargo test --offline --locked -p clash-lib --lib -- proxy::group::smart:: proxy::group::selector:: app::api::handlers::diagnostics:: app::flow:: --test-threads=3` 通过 67 项，`cargo test --offline --locked -p clash-lib --test connection_chain_tests --test api_probe_tests --test api_smoke_tests -- --test-threads=1` 通过 35 项，`cargo build --offline --locked -p clash-rs` 通过。
+
+### A · 按目标学习真实连接质量
+
+- 复用 clash-rs 的 `smart/state.rs` 最后成功成员和失败撤销偏好逻辑，移植 `smart/mod.rs::selection_tests` 场景，沿用现有 `SiteStats`、`ProxyPenalty`、健康门禁与容差。meow-rs `meow-proxy/src/group/mod.rs` 的能力与资源错误排除规则仍适用。这里不全局判死节点，不自动重放。一次抖动保留已确认的偏好，达到原计罚门槛才撤销。以前在成功样本占多数时，一次恢复就可能解除连续失败惩罚，现已按连续两次成功或 30 秒到期处理。
+- 每组 TCP 和 UDP 各按 128 个目标、每目标 8 个实际成员限制，复用已有的 `lru_time_cache`，仅新反馈刷新淘汰顺序。保留每组每传输 32 个成员的汇总，供无目标预览和 `/proxies` 使用。实际目标冷启动按探测或提供者顺序选，不套用其他站点的汇总。目标偏好只参与同惩罚且在容差内的选择。5 分钟后过期，网络连接池重置时分离旧历史和仍在途的反馈。
+- 按逻辑目的域名或 IP 取一个键，忽略端口，折叠 ASCII 大小写、末尾根点及 IPv4 映射地址。学习表只保留当前组、传输和代次内的 64 位随机散列，极低概率的碰撞可能共用样本。上游的站点和 IP 双写在 IP 字面量时会命中同一键。本地不把域名的预解析地址当作已连接目标，避免共享地址串样本。只读 `GET /group/{name}/decision` 增加 `scope`（`group`、`domain`、`ip`），不回传目标。
+- UDP 关联复用不评分、不采样。限定单目标的关联只向相同目的地提供选择提示。沿用 clash-rs 对单一域名回包可为对应端口 IP 的处理，在首次有效回复前出现多个目标即放弃这一份反馈。无额外计时器或每包历史表写入。
+- 原版新增三个隔离测试均失败，另复现了恢复过早和网络重置后旧结果回写。补齐后下列命令通过，测试范围有重叠。
+  - `cargo test --offline --locked -p clash-lib --lib -- proxy::group:: app::dispatcher:: app::remote_content_manager:: app::outbound::manager:: --test-threads=3`，295 项。
+  - `cargo test --offline --locked -p clash-lib --test connection_chain_tests --test api_probe_tests -- --test-threads=1`，26 项。回环 SOCKS5 对策略拒绝和目标拒绝均不计罚，两次一般服务失败只改变同一 IP 的下次选择。UDP 四包回显只有一个成功样本。
+  - `cargo test --offline --locked -p clash-lib --no-default-features --lib -- proxy::group::smart:: proxy::group::selector:: app::dispatcher::dispatcher_impl::tests::smart --test-threads=3`，71 项。另执行 `cargo fmt --all -- --check` 和 `git diff --check`。
+
+### B · 故障归因与同类尝试
+
+- Dispatcher 在 TCP 和 UDP 开启或失败时保留传输类型和错误分类，与同一 flow ID 的原有 Explain 记录共同淘汰。未修改公开 Rust `PathDecisionRecord` 字段或原始路径接口。读取 `/flows/{id}` 时才结合同一 ID 的生命周期。新增 `attribution.cause`、`certainty`（`observed`、`limited`、`conflict`）、`current`（只有生命周期时为 null）。`/diagnostics` 的失败事件新增 `cause` 和 `current`，`/capabilities` 声明 `flowAttribution`。不从日志文字或全局 DNS 健康推测单条连接的故障原因。
+- 只对当前版本且确有拨号失败的记录计算 `related`。在已有 256 条、5 分钟保留窗内比较与所选记录入库时间相距最多 120 秒、同配置、策略、网络、传输、目标（含端口）和记录出口的尝试。`attempts` 包含所选拨号，`sameCause` 还要求原因和原 I/O 分类一致，`laterOpened` 表示稍后入库的同类连接有一次开启。TCP 记录可能是逻辑组，成员可以变化。UDP 开启不等于收到回包。计数不代表节点故障率或业务恢复。
+- 复用 meow-rs `meow-common/src/error.rs::is_local_resource_io_error`，保留 MIT 声明，移除仅适用于 Meow 的适配器限制标记。多路径尝试中如有资源耗尽，保留这一事实并排除 Smart 计罚。保留 SOCKS5 回答和 DNS 超时、失败、无地址的类型，保留调用方可见的错误类型和提示文字。透明传递到边界的 rustls 证书与握手错误可分类，已扁平化的第三方错误只说明阶段。
+- 新增断言先复现接口缺失。首轮实现 12/13 通过，发现 DIRECT 复用连接器时也会得到 `ProxyEndpointConnectError`，现按实际固定的出口类型区分。复测覆盖策略拒绝、目标拒绝、服务失败、第二次同类故障、后续建联、直连与代理端点、失效接口、DNS 取消和不可信错误文本。首次扩展测试编译缺少两个测试模块导入，补齐后以下命令通过。
+  - `cargo test --offline --locked -p clash-lib --lib -- app::dispatcher:: app::runtime_state:: app::api::handlers::diagnostics:: app::api::handlers::network:: proxy::group::smart:: proxy::group::selector:: proxy::socks:: proxy::utils::proxy_connector:: --test-threads=3`，194 项。
+  - `cargo test --offline --locked -p clash-lib --test connection_chain_tests --test api_probe_tests --test api_smoke_tests -- --test-threads=1`，35 项。
+  - `cargo test --offline --locked -p clash-lib --no-default-features --lib -- app::dispatcher::attribution:: app::api::handlers::diagnostics:: proxy::group::smart:: proxy::socks:: --test-threads=3`，52 项。`cargo fmt --all -- --check`、`git diff --check` 通过。
+
+### C · 还原当时的 Smart 选择
+
+- 继续使用 clash-rs 的健康、容差和提供者顺序语义。读取原有探测表时记下探测领先者，排序规则只在 `smart/policy.rs` 实现一次，同时得出学习后的领先者与容差选择。真实 UDP 仍只按需检查能力，预览才检查全部成员。仅为解释不增加探测、同步读锁或对订阅的第二遍扫描。
+- `/capabilities` 增加 `smartChoice`。`/flows/{id}` 的 `decision.smart` 为当时最外层 Smart 的只读快照，包含 `network`、`scope`、`basis`、`position`、`total`。没有捕获到选择时省略。记录的是发起拨号时的成员，不能证明转发成功，也无法由序号推知更换订阅后的成员。沿用原有记录期限，后续学习不改写这份证据。
+- `GET /group/{name}/decision` 的 `explanation` 为新连接预测，无可用成员时为 null。候选的 `position` 和解释中的序号均从 1 开始，按当时组内提供者顺序编号，与选中优先的展示顺序独立。老字段及 128 项显示上限保持不变。`scores.probePosition`、`scorePosition` 分别记录应用学习前后、容差和 UDP 能力过滤前的领先序号。保留探测领先者前后两组惩罚与延时、学习后领先延时、最终惩罚与延时及容差。延时未知时为 null，毫秒展示会截断亚毫秒差异。
+- `basis` 可为唯一健康成员、同分按顺序、最低分、实际失败降权、实际延时调整、容差保留、UDP 能力替换或 UDP 关联沿用。关联提示复用不重新评分，因此省略 `scores`。只展示组内相对序号，不把订阅名、成员名、域名或目标散列放进流详情。
+- 回归先验证了原响应缺少选路证据，再覆盖真实拨号、慢连接降权、手动组嵌套、失败后切换、作用域及 UDP。用 3,240 组输入逐项对照改动前的选择函数。通过以下命令。
+  - `cargo test --offline --locked -p clash-lib --lib -- app::dispatcher:: app::runtime_state:: app::api::handlers::diagnostics:: app::api::handlers::network:: proxy::group::smart:: proxy::group::selector:: proxy::socks:: proxy::utils::proxy_connector:: app::remote_content_manager:: --test-threads=3`，308 项。
+  - `cargo test --offline --locked -p clash-lib --test connection_chain_tests --test api_probe_tests --test api_smoke_tests -- --test-threads=1`，35 项。
+  - `cargo test --offline --locked -p clash-lib --no-default-features --lib -- proxy::group::smart:: proxy::group::selector:: app::dispatcher::dispatcher_impl::tests::smart --test-threads=3`，73 项。
+  - `cargo build --offline --locked -p clash-rs`、`cargo clippy --offline --locked -p clash-lib --all-targets --all-features -- -D warnings`、`cargo fmt --all -- --check` 和 `git diff --check`。
+- 沙箱中的本机 CLI、两个回环 SOCKS5 端点和临时 Controller 另验了 32 次并发预览没有建联，128 个冷目标写入后淘汰旧样本。延迟首次 UDP 回复直到同一关联出现两个不同目的地，两个目标与汇总均无学习记录。另一单目标关联 50 个包只产生一次有效反馈。
+
+### D · 精简配置的 HTTP 拨号证据
+
+原版 `878d9672` 的隔离副本和本分支均复现了两项验证阻塞。在 `--no-default-features --features ring` 下，配置转换会忽略未编译的顶层 HTTP 端口，原测试仍等该端口启动而超时。单开 `ring,http_port` 时，只有混合端口使用的 `handle_http` 重导出引发了 `-D unused-imports`。clash-rs 固定参考版的同路径重导出没有本地拆分的这两个开关，meow-rs 将 HTTP 入口放在独立的 meow-listener 中。此处只按现有 `mixed_port` 边界导出适配函数，不调整 feature 或实际转发逻辑。
+
+- 同一份配置在 HTTP 关闭时验证 `/configs` 的 `port` 为 null，且 `/diagnostics` 没有虚构拨号失败。启用时确认端口，保留双向 WebSocket 升级、头部隔离和 502 断言，并核对该 502 对应的 `directDial` 及有限确定性，无 Smart 选择。断言前等待初始网络恢复。
+- 复现命令为 `cargo test --offline --locked -p clash-lib --no-default-features --features ring --test connection_chain_tests http_inbound_forwards_websocket_upgrade_bidirectionally -- --exact`，第二次将 `ring` 替换为 `ring,http_port`。修复后分别运行 `cargo test --offline --locked -p clash-lib --no-default-features --features ring --test connection_chain_tests --test api_smoke_tests --test api_probe_tests -- --test-threads=1` 及同命令 `--features ring,http_port`，各通过 33 项。最终单测复核使用 `--features ring` 和 `disabled_http_listener_has_no_port_or_dial_failures`，以及 `ring,http_port`、默认、全功能三种组合的原双向测试，各实际执行并通过一项。

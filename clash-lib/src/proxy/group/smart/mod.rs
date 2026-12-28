@@ -1,15 +1,16 @@
 //! Smart combines active probes with bounded, per-transport dial feedback.
-//! No per-site keys, persistent profiles or additional probes.
+//! Site history is bounded and local. No persistence or additional probes.
 mod decision;
 pub(crate) mod learning;
 mod penalty;
 pub mod policy;
 mod stats;
 
-pub(crate) use decision::SmartDecision;
+pub(crate) use decision::{SmartChoice, SmartDecision};
 
 use std::{collections::HashSet, io, sync::Arc, time::Duration};
 
+use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use tokio::sync::Mutex;
 
@@ -42,14 +43,20 @@ pub struct Handler {
     tolerance: Duration,
     providers: Vec<ThreadSafeProxyProvider>,
     proxy_manager: ProxyManager,
-    tcp: Lane,
-    udp: Lane,
+    tcp: ArcSwap<Lane>,
+    udp: ArcSwap<Lane>,
 }
 
 #[derive(Default)]
 struct Lane {
     selected_name: Mutex<Option<String>>,
     history: Arc<learning::History>,
+}
+
+struct Selection {
+    member: AnyOutboundHandler,
+    ticket: learning::Ticket,
+    explanation: SmartChoice,
 }
 
 impl std::fmt::Debug for Handler {
@@ -72,8 +79,8 @@ impl Handler {
             tolerance: Duration::from_millis(tolerance_ms.into()),
             providers,
             proxy_manager,
-            tcp: Lane::default(),
-            udp: Lane::default(),
+            tcp: ArcSwap::default(),
+            udp: ArcSwap::default(),
         }
     }
 
@@ -81,10 +88,10 @@ impl Handler {
         get_proxies_from_providers(&self.providers, touch).await
     }
 
-    fn lane(&self, network: Network) -> &Lane {
+    fn lane(&self, network: Network) -> Arc<Lane> {
         match network {
-            Network::Tcp => &self.tcp,
-            Network::Udp => &self.udp,
+            Network::Tcp => self.tcp.load_full(),
+            Network::Udp => self.udp.load_full(),
         }
     }
 
@@ -139,7 +146,9 @@ impl Handler {
                         None
                     };
                     for (index, member) in members.iter().enumerate() {
-                        if health.as_ref().is_some_and(|states| !states[index].alive)
+                        if health
+                            .as_ref()
+                            .is_some_and(|states| !states.members[index].alive)
                         {
                             continue;
                         }
@@ -164,7 +173,7 @@ impl Handler {
         network: Network,
         session: Option<&Session>,
         active: Option<&learning::Feedback>,
-    ) -> Option<(usize, AnyOutboundHandler)> {
+    ) -> Option<Selection> {
         let for_connection = session.is_some();
         let proxies = self.get_proxies(for_connection).await;
         let lane = self.lane(network);
@@ -180,15 +189,35 @@ impl Handler {
             && (proxies.len() == 1
                 || Self::udp_candidate(&proxies[index], session).await)
         {
-            return Some((index, proxies[index].clone()));
+            return Some(Selection {
+                member: proxies[index].clone(),
+                ticket: lane.history.ticket(None, index, &proxies[index]),
+                explanation: SmartChoice::association(index, proxies.len()),
+            });
         }
-        let mut observations =
-            self.proxy_manager.smart_candidates(&proxies, target).await;
-        lane.history
-            .adjust(&proxies, &mut observations, self.tolerance);
+        let probes = self.proxy_manager.smart_candidates(&proxies, target).await;
+        let probe = probes.leader?;
+        let mut observations = probes.members;
+        let site = lane.history.site(session);
+        let preferred = lane.history.adjust(
+            site,
+            &proxies,
+            &mut observations,
+            self.tolerance,
+            None,
+        );
         let mut selected_name = lane.selected_name.lock().await;
-        let mut index =
-            policy::choose(&observations, selected_name.as_deref(), self.tolerance)?;
+        let preferred = preferred.map(|i| proxies[i].name());
+        let rank = policy::rank(
+            &observations,
+            if site.is_some() {
+                preferred
+            } else {
+                selected_name.as_deref()
+            },
+            self.tolerance,
+        )?;
+        let mut index = rank.winner;
         if network == Network::Udp && proxies.len() > 1 {
             drop(selected_name);
             // Only check the winner in the common case. Avoid promoting
@@ -205,7 +234,11 @@ impl Handler {
                 // choice so capture reports Unsupported as before.
                 index = policy::choose(
                     &observations,
-                    selected_name.as_deref(),
+                    if site.is_some() {
+                        preferred
+                    } else {
+                        selected_name.as_deref()
+                    },
                     self.tolerance,
                 )
                 .unwrap_or(index);
@@ -220,7 +253,19 @@ impl Handler {
         {
             *selected_name = Some(selected.name().to_owned());
         }
-        Some((index, selected))
+        Some(Selection {
+            ticket: lane.history.ticket(site, index, &selected),
+            explanation: SmartChoice::ranked(
+                network,
+                site,
+                &observations,
+                probe,
+                rank,
+                index,
+                self.tolerance,
+            ),
+            member: selected,
+        })
     }
 
     async fn required_selection(
@@ -228,7 +273,7 @@ impl Handler {
         network: Network,
         session: &Session,
         active: Option<&learning::Feedback>,
-    ) -> io::Result<(usize, AnyOutboundHandler)> {
+    ) -> io::Result<Selection> {
         self.select(network, Some(session), active)
             .await
             .ok_or_else(|| {
@@ -245,11 +290,12 @@ impl Handler {
         feedback: &mut learning::Feedback,
         active: Option<&learning::Feedback>,
     ) -> io::Result<AnyOutboundHandler> {
-        let (index, selected) = self
+        let choice = self
             .required_selection(session.network, session, active)
             .await?;
-        feedback.push(self.lane(session.network).history.ticket(index, &selected));
-        Ok(selected)
+        feedback.explanation.get_or_insert(choice.explanation);
+        feedback.push(choice.ticket);
+        Ok(choice.member)
     }
 }
 
@@ -265,12 +311,21 @@ impl OutboundHandler for Handler {
         OutboundType::Smart
     }
 
+    async fn reset_connection_pool(&self) -> io::Result<u32> {
+        // The manager resets registered handlers on a network change.
+        // Detach old histories, including tickets still in flight. Smart
+        // owns no sockets. Its members retire their own pools.
+        self.tcp.store(Arc::default());
+        self.udp.store(Arc::default());
+        Ok(0)
+    }
+
     async fn support_udp(&self) -> bool {
         if !self.permits_udp_selection() {
             return false;
         }
         match self.select(Network::Udp, None, None).await {
-            Some((_, selected)) => selected.support_udp().await,
+            Some(selection) => selection.member.support_udp().await,
             None => false,
         }
     }
@@ -280,8 +335,9 @@ impl OutboundHandler for Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<BoxedChainedStream> {
-        let (_, selected) =
-            self.required_selection(Network::Tcp, sess, None).await?;
+        let Selection {
+            member: selected, ..
+        } = self.required_selection(Network::Tcp, sess, None).await?;
         let stream = selected.connect_stream(sess, resolver).await?;
         stream.append_to_chain(self.name()).await;
         Ok(stream)
@@ -298,8 +354,9 @@ impl OutboundHandler for Handler {
                 "Smart UDP disabled",
             ));
         }
-        let (_, selected) =
-            self.required_selection(Network::Udp, sess, None).await?;
+        let Selection {
+            member: selected, ..
+        } = self.required_selection(Network::Udp, sess, None).await?;
         let datagram = selected.connect_datagram(sess, resolver).await?;
         datagram.append_to_chain(self.name()).await;
         Ok(datagram)
@@ -307,7 +364,7 @@ impl OutboundHandler for Handler {
 
     async fn support_connector(&self) -> ConnectorType {
         match self.select(Network::Tcp, None, None).await {
-            Some((_, selected)) => selected.support_connector().await,
+            Some(selection) => selection.member.support_connector().await,
             None => ConnectorType::Tcp,
         }
     }
@@ -318,8 +375,9 @@ impl OutboundHandler for Handler {
         resolver: ThreadSafeDNSResolver,
         connector: &dyn RemoteConnector,
     ) -> io::Result<BoxedChainedStream> {
-        let (_, selected) =
-            self.required_selection(Network::Tcp, sess, None).await?;
+        let Selection {
+            member: selected, ..
+        } = self.required_selection(Network::Tcp, sess, None).await?;
         let stream = selected
             .connect_stream_with_connector(sess, resolver, connector)
             .await?;
@@ -339,8 +397,9 @@ impl OutboundHandler for Handler {
                 "Smart UDP disabled",
             ));
         }
-        let (_, selected) =
-            self.required_selection(Network::Udp, sess, None).await?;
+        let Selection {
+            member: selected, ..
+        } = self.required_selection(Network::Udp, sess, None).await?;
         let datagram = selected
             .connect_datagram_with_connector(sess, resolver, connector)
             .await?;
@@ -370,7 +429,7 @@ impl GroupProxyAPIResponse for Handler {
     async fn get_active_proxy(&self) -> Option<AnyOutboundHandler> {
         self.select(Network::Tcp, None, None)
             .await
-            .map(|(_, selected)| selected)
+            .map(|selection| selection.member)
     }
 
     async fn select_proxy_for_connection(
@@ -381,7 +440,7 @@ impl GroupProxyAPIResponse for Handler {
         // choices, avoiding a second selection with a synthetic session.
         self.required_selection(session.network, session, None)
             .await
-            .map(|(_, selected)| selected)
+            .map(|selection| selection.member)
     }
 
     fn get_latency_test_url(&self) -> Option<String> {
@@ -624,7 +683,7 @@ mod tests {
             smart.support_connector().await,
             crate::proxy::ConnectorType::None
         ));
-        assert!(smart.tcp.selected_name.lock().await.is_none());
+        assert!(smart.tcp.load_full().selected_name.lock().await.is_none());
         assert_eq!(members.read().await.touches.load(Ordering::Relaxed), 0);
         assert!(manager.delay_history("a").await.is_empty());
 
@@ -633,8 +692,273 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(chosen.name(), "a");
-        assert_eq!(smart.tcp.selected_name.lock().await.as_deref(), Some("a"));
+        assert_eq!(
+            smart.tcp.load_full().selected_name.lock().await.as_deref(),
+            Some("a")
+        );
         assert_eq!(members.read().await.touches.load(Ordering::Relaxed), 1);
+    }
+
+    fn target(host: &str) -> Session {
+        Session {
+            destination: crate::session::SocksAddr::try_from((host.to_owned(), 443))
+                .unwrap(),
+            ..Session::default()
+        }
+    }
+
+    // Adapted from clash-rs smart/mod.rs::selection_tests (Apache-2.0): only
+    // successful business dials establish a site's preferred member.
+    #[tokio::test(start_paused = true)]
+    async fn a_site_keeps_its_proxy_without_affecting_another_site() {
+        use crate::session::Network;
+        let manager = ProxyManager::new(Arc::new(NoopResolver), None);
+        let members = provider(&["a", "b"]);
+        let smart = super::Handler::new(
+            super::HandlerOptions::default(),
+            20,
+            vec![members.clone()],
+            manager.clone(),
+        );
+        let site = target("Video.Example.");
+        let other = target("docs.example");
+        let preview = async |sess: &Session| {
+            serde_json::to_value(smart.decision(Network::Tcp, Some(sess)).await)
+                .unwrap()
+        };
+        let mut feedback = super::learning::Feedback::default();
+        assert_eq!(
+            smart
+                .capture(&site, &mut feedback, None)
+                .await
+                .unwrap()
+                .name(),
+            "a"
+        );
+        manager
+            .report_delay("a", true, Some(Duration::from_millis(60)))
+            .await;
+        manager
+            .report_delay("b", true, Some(Duration::from_millis(50)))
+            .await;
+        assert_eq!(preview(&site).await["selected"], "b", "unfinished dial");
+        feedback.success(Duration::from_millis(30));
+        let again = target("video.example");
+        let view = preview(&again).await;
+        assert_eq!(view["selected"], "a");
+        assert_eq!(view["reason"], "tolerance");
+        assert_eq!(view["explanation"]["basis"], "tolerance");
+        assert_eq!(view["explanation"]["scores"]["scorePosition"], 2);
+        assert_eq!(view["explanation"]["position"], 1);
+        assert_eq!(view["previous"], "a");
+        assert_eq!(view["candidates"][0]["recent"]["outcomes"], 1);
+        assert_eq!(view, preview(&again).await);
+        assert_eq!(preview(&other).await["selected"], "b");
+        assert!(preview(&other).await["previous"].is_null());
+        assert_eq!(members.read().await.touches.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            smart
+                .select_proxy_for_connection(&other)
+                .await
+                .unwrap()
+                .name(),
+            "b"
+        );
+        assert_eq!(
+            smart
+                .select_proxy_for_connection(&again)
+                .await
+                .unwrap()
+                .name(),
+            "a"
+        );
+        manager.report_alive("a", false).await;
+        assert_eq!(preview(&again).await["selected"], "b");
+        manager.report_alive("a", true).await;
+        tokio::time::advance(Duration::from_secs(300)).await;
+        assert!(preview(&again).await["previous"].is_null());
+        assert!(preview(&again).await["candidates"][0]["recent"].is_null());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dial_and_preview_share_the_same_latency_explanation() {
+        let manager = ProxyManager::new(Arc::new(NoopResolver), None);
+        manager
+            .report_delay("a", true, Some(Duration::from_millis(10)))
+            .await;
+        manager
+            .report_delay("b", true, Some(Duration::from_millis(30)))
+            .await;
+        let smart = super::Handler::new(
+            super::HandlerOptions::default(),
+            0,
+            vec![provider(&["a", "b"])],
+            manager,
+        );
+        let slow = target("slow.example");
+        for _ in 0..4 {
+            let mut feedback = super::learning::Feedback::default();
+            let member = smart.capture(&slow, &mut feedback, None).await.unwrap();
+            assert_eq!(member.name(), "a");
+            feedback.success(Duration::from_millis(100));
+        }
+        let view =
+            serde_json::to_value(smart.decision(slow.network, Some(&slow)).await)
+                .unwrap();
+        let mut feedback = super::learning::Feedback::default();
+        assert_eq!(
+            smart
+                .capture(&slow, &mut feedback, None)
+                .await
+                .unwrap()
+                .name(),
+            "b"
+        );
+        let actual = serde_json::to_value(feedback.explanation).unwrap();
+        assert_eq!(actual, view["explanation"]);
+        assert_eq!(actual["basis"], "learnedDelay");
+        assert_eq!(actual["scores"]["probePosition"], 1);
+        assert_eq!(actual["scores"]["scorePosition"], 2);
+        assert_eq!(actual["scores"]["adjustedDelayMs"], 30);
+        assert!(!actual.to_string().contains("slow.example"));
+        assert_eq!(
+            smart
+                .select_proxy_for_connection(&target("fast.example"))
+                .await
+                .unwrap()
+                .name(),
+            "a"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failing_site_does_not_penalize_a_sibling_or_a_shared_ip() {
+        use crate::session::Network;
+        let manager = ProxyManager::new(Arc::new(NoopResolver), None);
+        let smart = super::Handler::new(
+            super::HandlerOptions::default(),
+            0,
+            vec![provider(&["a", "b"])],
+            manager,
+        );
+        let mut site = target("bad.example");
+        let mut other = target("good.example");
+        site.resolved_ip = Some("192.0.2.1".parse().unwrap());
+        other.resolved_ip = site.resolved_ip;
+        for _ in 0..2 {
+            let mut feedback = super::learning::Feedback::default();
+            assert_eq!(
+                smart
+                    .capture(&site, &mut feedback, None)
+                    .await
+                    .unwrap()
+                    .name(),
+                "a"
+            );
+            feedback.failure(&io::ErrorKind::ConnectionReset.into());
+        }
+        assert_eq!(
+            smart
+                .select_proxy_for_connection(&site)
+                .await
+                .unwrap()
+                .name(),
+            "b"
+        );
+        for sess in [other, target("192.0.2.1")] {
+            let view = serde_json::to_value(
+                smart.decision(Network::Tcp, Some(&sess)).await,
+            )
+            .unwrap();
+            assert_eq!(view["selected"], "a");
+            assert!(view["candidates"][0]["recent"].is_null());
+            assert_eq!(
+                smart
+                    .select_proxy_for_connection(&sess)
+                    .await
+                    .unwrap()
+                    .name(),
+                "a"
+            );
+        }
+        tokio::time::advance(Duration::from_secs(30)).await;
+        assert_eq!(
+            smart
+                .select_proxy_for_connection(&site)
+                .await
+                .unwrap()
+                .name(),
+            "a"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn resetting_network_pools_detaches_both_lanes_and_inflight_feedback() {
+        use crate::session::Network;
+        let manager = ProxyManager::new(Arc::new(NoopResolver), None);
+        let smart = super::Handler::new(
+            super::HandlerOptions {
+                udp: true,
+                ..Default::default()
+            },
+            0,
+            vec![provider(&["a", "b"])],
+            manager,
+        );
+        let tcp = target("site.example");
+        let udp = Session {
+            network: Network::Udp,
+            ..target("site.example")
+        };
+        let mut pending = Vec::new();
+        for sess in [&tcp, &udp] {
+            let mut feedback = super::learning::Feedback::default();
+            smart.capture(sess, &mut feedback, None).await.unwrap();
+            feedback.clone().success(Duration::from_millis(55));
+            pending.push(feedback);
+        }
+        assert_eq!(smart.reset_connection_pool().await.unwrap(), 0);
+        for feedback in pending {
+            feedback.failure(&io::ErrorKind::ConnectionReset.into());
+        }
+        for sess in [&tcp, &udp] {
+            for site in [Some(sess), None] {
+                let view =
+                    serde_json::to_value(smart.decision(sess.network, site).await)
+                        .unwrap();
+                assert!(view["previous"].is_null());
+                assert!(view["candidates"][0]["recent"].is_null());
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_direct_ip_counts_once_across_numeric_forms() {
+        use crate::session::Network;
+        let manager = ProxyManager::new(Arc::new(NoopResolver), None);
+        let smart = super::Handler::new(
+            super::HandlerOptions::default(),
+            0,
+            vec![provider(&["a", "b"])],
+            manager,
+        );
+        let sess = target("192.0.2.3");
+        let mut feedback = super::learning::Feedback::default();
+        smart.capture(&sess, &mut feedback, None).await.unwrap();
+        feedback.failure(&io::ErrorKind::ConnectionReset.into());
+        for addr in ["192.0.2.3", "192.0.2.3.", "::ffff:192.0.2.3", "2001:db8::3"] {
+            let view = serde_json::to_value(
+                smart.decision(Network::Tcp, Some(&target(addr))).await,
+            )
+            .unwrap();
+            assert_eq!(view["selected"], "a");
+            let sample = &view["candidates"][0]["recent"];
+            if addr.starts_with("2001") {
+                assert!(sample.is_null());
+            } else {
+                assert_eq!(sample["failures"], 1);
+            }
+        }
     }
 
     #[tokio::test(start_paused = true)]

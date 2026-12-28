@@ -17,6 +17,7 @@ use crate::{
 };
 use async_trait::async_trait;
 use hyper_util::rt::TokioIo;
+#[cfg(feature = "mixed_port")]
 pub use proxy::handle as handle_http;
 use std::{net::SocketAddr, sync::Arc};
 use tracing::warn;

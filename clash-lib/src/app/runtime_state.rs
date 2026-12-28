@@ -1,5 +1,6 @@
 //! Typed runtime transitions and bounded, credential-free recovery evidence.
 
+use super::dispatcher::attribution::AttemptEvidence;
 use super::network::{
     AUTOMATIC_SUPPORTED, NetworkResetResponse, NetworkSnapshot,
     PathCandidateObservation, TunCandidateExclusion,
@@ -382,9 +383,10 @@ struct TemporaryPathPriority {
 }
 
 #[derive(Clone, Debug)]
-struct StoredPathDecision {
-    decision: crate::app::flow::PathDecisionRecord,
-    stored_at: Instant,
+pub(crate) struct StoredPathDecision {
+    pub decision: crate::app::flow::PathDecisionRecord,
+    pub evidence: Option<AttemptEvidence>,
+    pub stored_at: Instant,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -839,6 +841,14 @@ impl RuntimeStatus {
         &mut self,
         decision: crate::app::flow::PathDecisionRecord,
     ) -> bool {
+        self.record_attempt(decision, None)
+    }
+
+    pub(crate) fn record_attempt(
+        &mut self,
+        decision: crate::app::flow::PathDecisionRecord,
+        evidence: Option<AttemptEvidence>,
+    ) -> bool {
         self.expire_path_decisions();
         if decision.network_version != self.network_version {
             self.rejected_stale_results =
@@ -852,6 +862,7 @@ impl RuntimeStatus {
         }
         self.path_decisions.push_back(StoredPathDecision {
             decision,
+            evidence,
             stored_at: Instant::now(),
         });
         true
@@ -861,15 +872,11 @@ impl RuntimeStatus {
     /// allocating copies of the full candidate lists for a diagnostic read.
     pub(crate) fn recent_path_decisions(
         &self,
-    ) -> impl Iterator<Item = &crate::app::flow::PathDecisionRecord> {
+    ) -> impl Iterator<Item = &StoredPathDecision> {
         let now = Instant::now();
-        self.path_decisions
-            .iter()
-            .rev()
-            .filter(move |entry| {
-                now.saturating_duration_since(entry.stored_at) < HEALTH_ENTRY_TTL
-            })
-            .map(|entry| &entry.decision)
+        self.path_decisions.iter().rev().filter(move |entry| {
+            now.saturating_duration_since(entry.stored_at) < HEALTH_ENTRY_TTL
+        })
     }
 
     pub(crate) fn path_decision(

@@ -175,7 +175,7 @@ impl PinnedOutbound {
                 }
                 // Direct and reject outcomes say nothing about proxy quality.
                 if matches!(proto, OutboundType::Direct | OutboundType::Reject) {
-                    feedback = Default::default();
+                    feedback.skip_learning();
                 }
                 return Ok(Self {
                     feedback,

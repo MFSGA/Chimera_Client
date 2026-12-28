@@ -255,6 +255,7 @@ async fn smart_decision_is_a_read_only_per_transport_preview() {
     assert_eq!(tcp["instanceId"], caps["diagnostics"]["instanceId"]);
     assert_eq!(tcp["network"], "tcp");
     assert_eq!(tcp["toleranceMs"], 37);
+    assert_eq!(tcp["scope"], "group");
     assert_eq!(tcp["selected"], "test-node");
     assert_eq!(tcp["reason"], "lowest_score");
     assert_eq!(tcp["candidates"][0]["name"], "test-node");
@@ -263,7 +264,9 @@ async fn smart_decision_is_a_read_only_per_transport_preview() {
         .get("/group/smart/decision?network=udp&host=private.test&port=53")
         .await;
     assert_eq!(udp["network"], "udp");
+    assert_eq!(udp["scope"], "domain");
     assert_eq!(udp["selected"], "DIRECT");
+    assert_eq!(udp["explanation"]["basis"], "udpEligibility");
     assert_eq!(udp["candidates"][0]["name"], "DIRECT");
     assert_eq!(udp["candidates"][1]["reason"], "udp_unsupported");
     assert!(!udp.to_string().contains("private.test"));

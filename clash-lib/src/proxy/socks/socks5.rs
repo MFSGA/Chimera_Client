@@ -88,10 +88,10 @@ pub(crate) async fn client_handshake(
 
             s.read_exact(&mut auth[..2]).await?;
             if auth[1] != response_code::SUCCEEDED {
-                return Err(new_io_error("SOCKS5 authentication failed"));
+                return Err(new_io_error(super::ReplyFailure::Authentication));
             }
         }
-        _ => return Err(new_io_error("unsupported SOCKS5 authentication method")),
+        _ => return Err(new_io_error(super::ReplyFailure::Method)),
     }
 
     let mut request = BytesMut::with_capacity(MAX_ADDR_LEN);
@@ -118,17 +118,13 @@ pub(crate) async fn client_handshake(
         return Err(new_io_error("unsupported SOCKS version"));
     }
     if request[1] != response_code::SUCCEEDED {
-        let message = if request[1] < ERROR_CODE_LOOKUP.len() as u8 {
-            ERROR_CODE_LOOKUP[request[1] as usize]
-        } else {
-            "unknown error"
-        };
-        if request[1] == response_code::FAILURE {
-            return Err(new_io_error(super::ServerFailure(message)));
-        }
-        return Err(new_io_error(format!(
-            "SOCKS5 request failed with {message}"
-        )));
+        return Err(new_io_error(super::ReplyFailure::Response {
+            code: request[1],
+            message: ERROR_CODE_LOOKUP
+                .get(usize::from(request[1]))
+                .copied()
+                .unwrap_or("unknown error"),
+        }));
     }
 
     SocksAddr::read_from(s).await

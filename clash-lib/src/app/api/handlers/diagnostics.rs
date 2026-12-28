@@ -16,7 +16,10 @@ use crate::{
     GlobalState,
     app::{
         api::AppState,
-        dispatcher::{FlowLifecycle, RecentClosure, StatisticsManager},
+        dispatcher::{
+            FlowLifecycle, RecentClosure, StatisticsManager,
+            attribution::{Attribution, Cause},
+        },
         dns::{DnsHealthStatus, ThreadSafeDNSResolver},
         flow::{PathDecisionRecord, PathExecutionOutcome},
         router::RulePlanSummary,
@@ -65,6 +68,8 @@ struct FailedAttempt {
     flow_id: Uuid,
     recorded_at_ms: i64,
     outcome: PathExecutionOutcome,
+    cause: Cause,
+    current: bool,
 }
 
 #[derive(Serialize)]
@@ -90,12 +95,16 @@ async fn overview(State(state): State<Diagnostics>) -> impl IntoResponse {
         let status = status.read().await;
         let attempts = status
             .recent_path_decisions()
-            .filter(|entry| entry.outcome != PathExecutionOutcome::Connected)
+            .filter(|entry| {
+                entry.decision.outcome != PathExecutionOutcome::Connected
+            })
             .take(EVENT_LIMIT)
             .map(|entry| FailedAttempt {
-                flow_id: entry.flow_id,
-                recorded_at_ms: entry.recorded_at_ms,
-                outcome: entry.outcome,
+                flow_id: entry.decision.flow_id,
+                recorded_at_ms: entry.decision.recorded_at_ms,
+                outcome: entry.decision.outcome,
+                cause: entry.cause(),
+                current: entry.current(&status),
             })
             .collect();
         (status.phase(), status.decision_versions(), attempts)
@@ -149,6 +158,8 @@ struct Decision {
     outbound_kind: &'static str,
     path_recorded: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    smart: Option<crate::proxy::group::smart::SmartChoice>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     failure_kind: Option<&'static str>,
     recorded_at_ms: i64,
 }
@@ -169,6 +180,7 @@ impl From<&PathDecisionRecord> for Decision {
                 _ => "named",
             },
             path_recorded: record.selected_path.is_some(),
+            smart: None,
             failure_kind: record.failure_kind.as_deref().map(|kind| match kind {
                 "fakeIpMappingMissing" => "fakeIpMappingMissing",
                 "ruleInterfaceResolutionFailed" => "ruleInterfaceResolutionFailed",
@@ -199,6 +211,7 @@ struct FlowDetail {
     network_version: u64,
     lifecycle: Option<FlowLifecycle>,
     decision: Option<Decision>,
+    attribution: Attribution,
 }
 
 async fn flow_detail(
@@ -217,13 +230,22 @@ async fn flow_detail(
     // have entered statistics, while a long-lived tracker can outlast Explain.
     let lifecycle = state.statistics.flow_lifecycle(flow_id).await;
     let status = state.global.lock().await.network_status.clone();
-    let ((config_version, policy_version, network_version, _), decision) = {
+    let (
+        (config_version, policy_version, network_version, _),
+        decision,
+        attribution,
+    ) = {
         let status = status.read().await;
-        let decision = status
+        let attempt = status
             .recent_path_decisions()
-            .find(|record| record.flow_id == flow_id)
-            .map(Decision::from);
-        (status.decision_versions(), decision)
+            .find(|entry| entry.decision.flow_id == flow_id);
+        let attribution =
+            Attribution::describe(&status, attempt, lifecycle.as_ref());
+        let decision = attempt.map(|entry| Decision {
+            smart: entry.evidence.and_then(|e| e.smart),
+            ..Decision::from(&entry.decision)
+        });
+        (status.decision_versions(), decision, attribution)
     };
     if lifecycle.is_none() && decision.is_none() {
         return (headers, StatusCode::NOT_FOUND).into_response();
@@ -238,6 +260,7 @@ async fn flow_detail(
             network_version,
             lifecycle,
             decision,
+            attribution,
         }),
     )
         .into_response()
