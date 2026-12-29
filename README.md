@@ -2,24 +2,57 @@
 
 [中文](README.md) | [English](README_en.md) | [Русский](README_ru.md) | [فارسی](README_fa.md)
 
-> **Rust-native client ↔ VLESS + REALITY ↔ Rust-native server**
+> **Chimera Client** 是 Chimera 代理生态的 Rust 客户端核心。
 
 ## Chimera Ecosystem
 
-```text
-Chimera Desktop
-       ↕
-Chimera Client (Rust client core)
-       ↕ VLESS / REALITY
-Chimera Proxy Server (Rust server core)
-       ↕
-AChimera · Proxy Wiki
+图中，应用指向 `Chimera_Client` 的箭头表示集成方式。客户端核心通过网络协议与 `Chimera_Server` 通信。`Proxy_Wiki` 只提供文档，不参与运行。
+
+```mermaid
+flowchart LR
+  subgraph apps["应用与设备"]
+    direction TB
+    desktop["Chimera<br/>Tauri + React"]
+    android["AChimera<br/>Android + Kotlin"]
+    openwrt["OpenChimera<br/>OpenWrt"]
+  end
+
+  client["⭐ 当前项目<br/>Chimera_Client<br/>Rust 客户端核心"]
+  server["Chimera_Server<br/>Rust 服务端核心"]
+  service["Chimera_Service<br/>本地特权服务"]
+  wiki["Proxy_Wiki<br/>生态文档"]
+
+  desktop -->|下载和管理可选核心| client
+  desktop -->|本地 IPC / 系统服务管理| service
+  android -->|clash-lib + UniFFI| client
+  openwrt -->|打包与管理| client
+  client -->|VLESS / REALITY 等| server
+
+  classDef app fill:#eaf2ff,stroke:#5b8def,color:#17365d,stroke-width:1.5px
+  classDef core fill:#e9f8ef,stroke:#36a269,color:#17452b,stroke-width:1.5px
+  classDef serverNode fill:#fff1e6,stroke:#e58a3a,color:#5c3214,stroke-width:1.5px
+  classDef docs fill:#f3eaff,stroke:#9b70d6,color:#38245c,stroke-width:1.5px
+  classDef current fill:#dceaff,stroke:#1769ff,color:#082f6b,stroke-width:3px
+  class desktop,android,openwrt app
+  class client current
+  class service core
+  class server serverNode
+  class wiki docs
 ```
 
-- [Chimera](https://github.com/MFSGA/Chimera) — cross-platform desktop application
-- [Chimera Proxy Server](https://github.com/MFSGA/Chimera_Service) — Pure Rust Xray-compatible server core
-- [AChimera](https://github.com/MFSGA/AChimera) — Android client
-- [Proxy Wiki](https://mfsga.github.io/Proxy_WIKI/) — documentation and deployment notes
+**核心构建平台**
+
+![Windows](https://img.shields.io/badge/Windows-0078D6?logo=windows&logoColor=white) ![macOS](https://img.shields.io/badge/macOS-000000?logo=apple&logoColor=white) ![Linux](https://img.shields.io/badge/Linux-FCC624?logo=linux&logoColor=black)
+
+- [Chimera](https://github.com/MFSGA/Chimera) — 使用 Tauri、React 和 Rust 开发的桌面代理管理应用，可下载并管理 Chimera Client。
+- [Chimera_Client](https://github.com/MFSGA/Chimera_Client) — 本仓库提供的 Rust 客户端核心，架构参考 `clash-rs`，供桌面端、Android 和 OpenWrt 集成。
+- [Chimera_Server](https://github.com/MFSGA/Chimera_Server) — Rust 服务端核心，目标是与 Xray 部分兼容，目前重点完善入站能力。
+- [Chimera_Service](https://github.com/MFSGA/Chimera_Service) — 本地特权服务，负责系统级网络操作和代理核心进程管理。
+- [AChimera](https://github.com/MFSGA/AChimera) — 使用 Kotlin 开发的 Android 客户端，依赖本仓库的 `clash-lib`，通过 UniFFI 调用 Rust 接口。
+- [OpenChimera](https://github.com/MFSGA/OpenChimera) — 为 OpenWrt 打包 Chimera Client，通过 UCI 配置核心，通过 procd 管理服务。
+- [Proxy_Wiki](https://github.com/MFSGA/Proxy_WIKI) — 项目、协议和部署文档。[在线阅读](https://mfsga.github.io/Proxy_WIKI/)
+
+## 项目简介
 
 Chimera Client 是一个使用 Rust 重新实现 Clash 网络代理栈的客户端项目。项目目标是在尽量兼容 Clash / Mihomo 配置与使用习惯的基础上，利用 Rust 生态提供更强的类型安全、异步运行时能力、可观测性和跨平台维护能力。
 
@@ -44,7 +77,7 @@ Chimera Client 是一个使用 Rust 重新实现 Clash 网络代理栈的客户�
 - **兼容 Clash 配置体验**：继续支持用户熟悉的 YAML 配置方式，并逐步覆盖代理、代理组、规则、DNS、TUN、Profile 和外部控制接口。
 - **Rust 原生运行时**：基于 `tokio` 构建异步网络运行时，使用强类型、结构化错误和 `tracing` 日志提升可靠性与可维护性。
 - **模块化代理核心**：将 DNS、路由、Dispatcher、Inbound、Outbound、Profile、API 等能力拆分为独立模块，便于分阶段开发和测试。
-- **跨平台与可嵌入方向**：`clash-netstack` 提供基于 smoltcp 的网络栈，但其 README 明确注明不面向生产使用；`clash-ffi` 目前仍是脚手架，不提供可用的 FFI 接口。GUI 与移动端集成仍属于后续方向。工作区各包的成熟度与支持边界见[工作区包成熟度表](docs/workspace-package-maturity.md)。
+- **跨平台与可嵌入方向**：`clash-netstack` 提供基于 smoltcp 的网络栈，但其 README 明确注明不面向生产使用。`clash-ffi` 目前仍是脚手架，不提供可用的 FFI 接口。Android 端使用的 `clash-lib` UniFFI 绑定由 AChimera 单独维护。工作区各包的成熟度与支持边界见[工作区包成熟度表](docs/workspace-package-maturity.md)。
 
 ## 当前支持与开发中的能力
 

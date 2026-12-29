@@ -2,24 +2,57 @@
 
 [中文](README.md) | [English](README_en.md) | [Русский](README_ru.md) | [فارسی](README_fa.md)
 
-> **Rust-native client ↔ VLESS + REALITY ↔ Rust-native server**
+> **Chimera Client** is the Rust client core of the Chimera proxy ecosystem.
 
 ## Chimera Ecosystem
 
-```text
-Chimera Desktop
-       ↕
-Chimera Client (Rust client core)
-       ↕ VLESS / REALITY
-Chimera Proxy Server (Rust server core)
-       ↕
-AChimera · Proxy Wiki
+Arrows from apps to `Chimera_Client` show how each app integrates the core. The client core communicates with `Chimera_Server` over the network. `Proxy_Wiki` provides documentation only.
+
+```mermaid
+flowchart LR
+  subgraph apps["Apps and devices"]
+    direction TB
+    desktop["Chimera<br/>Tauri + React"]
+    android["AChimera<br/>Android + Kotlin"]
+    openwrt["OpenChimera<br/>OpenWrt"]
+  end
+
+  client["⭐ This project<br/>Chimera_Client<br/>Rust client core"]
+  server["Chimera_Server<br/>Rust server core"]
+  service["Chimera_Service<br/>Local privileged service"]
+  wiki["Proxy_Wiki<br/>Documentation"]
+
+  desktop -->|Download and manage an optional core| client
+  desktop -->|Local IPC / system service management| service
+  android -->|clash-lib + UniFFI| client
+  openwrt -->|Package and manage| client
+  client -->|VLESS / REALITY and other protocols| server
+
+  classDef app fill:#eaf2ff,stroke:#5b8def,color:#17365d,stroke-width:1.5px
+  classDef core fill:#e9f8ef,stroke:#36a269,color:#17452b,stroke-width:1.5px
+  classDef serverNode fill:#fff1e6,stroke:#e58a3a,color:#5c3214,stroke-width:1.5px
+  classDef docs fill:#f3eaff,stroke:#9b70d6,color:#38245c,stroke-width:1.5px
+  classDef current fill:#dceaff,stroke:#1769ff,color:#082f6b,stroke-width:3px
+  class desktop,android,openwrt app
+  class client current
+  class service core
+  class server serverNode
+  class wiki docs
 ```
 
-- [Chimera](https://github.com/MFSGA/Chimera) — cross-platform desktop application
-- [Chimera Proxy Server](https://github.com/MFSGA/Chimera_Service) — Pure Rust Xray-compatible server core
-- [AChimera](https://github.com/MFSGA/AChimera) — Android client
-- [Proxy Wiki](https://mfsga.github.io/Proxy_WIKI/) — documentation and deployment notes
+**Core build targets**
+
+![Windows](https://img.shields.io/badge/Windows-0078D6?logo=windows&logoColor=white) ![macOS](https://img.shields.io/badge/macOS-000000?logo=apple&logoColor=white) ![Linux](https://img.shields.io/badge/Linux-FCC624?logo=linux&logoColor=black)
+
+- [Chimera](https://github.com/MFSGA/Chimera) — A desktop proxy manager built with Tauri, React and Rust. It can download and manage Chimera Client.
+- [Chimera_Client](https://github.com/MFSGA/Chimera_Client) — The Rust client core in this repository. Its architecture draws on `clash-rs` and supports desktop, Android and OpenWrt integrations.
+- [Chimera_Server](https://github.com/MFSGA/Chimera_Server) — A Rust server core aiming for partial Xray compatibility, with development focused on inbound connections.
+- [Chimera_Service](https://github.com/MFSGA/Chimera_Service) — A local privileged service that handles system networking and manages proxy core processes.
+- [AChimera](https://github.com/MFSGA/AChimera) — A Kotlin Android client that depends on this repository’s `clash-lib` and calls Rust through UniFFI.
+- [OpenChimera](https://github.com/MFSGA/OpenChimera) — Packages Chimera Client for OpenWrt with UCI configuration and procd service management.
+- [Proxy_Wiki](https://github.com/MFSGA/Proxy_WIKI) — Project, protocol and deployment documentation. [Read online](https://mfsga.github.io/Proxy_WIKI/)
+
+## Project Overview
 
 Chimera Client is a Rust reimplementation of the Clash proxy client stack. The goal is to stay as compatible as practical with Clash / Mihomo configuration style and operational workflow, while taking advantage of Rust's stronger type safety, async runtime, observability, and cross-platform maintainability.
 
@@ -44,7 +77,7 @@ This is a snapshot of the current repository implementation. Platform, Cargo fea
 - **Clash-compatible configuration experience**: keep the familiar YAML workflow and continue expanding support for proxies, proxy groups, rules, DNS, TUN, profiles, and external controller APIs.
 - **Rust-native runtime**: build on `tokio`, strong typing, structured error handling, and `tracing` to improve reliability and maintainability.
 - **Modular proxy core**: keep DNS, router, dispatcher, inbound, outbound, profile, and API responsibilities separated so they can be developed and tested independently.
-- **Cross-platform and embeddable direction**: `clash-netstack` provides a smoltcp-based network stack, but its README says it is not intended for production use; `clash-ffi` is still a scaffold and does not expose a usable FFI. GUI and mobile integrations remain future work. See the [workspace package maturity table](docs/workspace-package-maturity.md) for current product, scaffold, experimental, and vendored-support boundaries.
+- **Cross-platform and embeddable direction**: `clash-netstack` provides a smoltcp-based network stack, but its README says it is not intended for production use. `clash-ffi` is still a scaffold and does not expose a usable FFI. AChimera maintains its own UniFFI bindings for `clash-lib`. See the [workspace package maturity table](docs/workspace-package-maturity.md) for current product, scaffold, experimental, and vendored-support boundaries.
 
 ## Current and In-Progress Capabilities
 

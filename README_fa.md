@@ -2,6 +2,58 @@
 
 [中文](README.md) | [English](README_en.md) | [Русский](README_ru.md) | [فارسی](README_fa.md)
 
+> **Chimera Client** هستهٔ کلاینت در اکوسیستم پراکسی Chimera است که با Rust نوشته شده است.
+
+## اکوسیستم Chimera
+
+پیکان‌های برنامه‌ها به `Chimera_Client` نحوهٔ استفادهٔ آن‌ها از هسته را نشان می‌دهند. هستهٔ کلاینت از طریق شبکه با `Chimera_Server` ارتباط برقرار می‌کند. `Proxy_Wiki` فقط برای ارائهٔ مستندات است.
+
+```mermaid
+flowchart LR
+  subgraph apps["برنامه‌ها و دستگاه‌ها"]
+    direction TB
+    desktop["Chimera<br/>Tauri + React"]
+    android["AChimera<br/>Android + Kotlin"]
+    openwrt["OpenChimera<br/>OpenWrt"]
+  end
+
+  client["⭐ این پروژه<br/>Chimera_Client<br/>هستهٔ کلاینت به زبان Rust"]
+  server["Chimera_Server<br/>هستهٔ سرور به زبان Rust"]
+  service["Chimera_Service<br/>سرویس محلی با دسترسی ویژه"]
+  wiki["Proxy_Wiki<br/>مستندات"]
+
+  desktop -->|دانلود و مدیریت هستهٔ اختیاری| client
+  desktop -->|IPC محلی و مدیریت سرویس سیستم| service
+  android -->|clash-lib + UniFFI| client
+  openwrt -->|بسته‌بندی و مدیریت| client
+  client -->|VLESS / REALITY و سایر پروتکل‌ها| server
+
+  classDef app fill:#eaf2ff,stroke:#5b8def,color:#17365d,stroke-width:1.5px
+  classDef core fill:#e9f8ef,stroke:#36a269,color:#17452b,stroke-width:1.5px
+  classDef serverNode fill:#fff1e6,stroke:#e58a3a,color:#5c3214,stroke-width:1.5px
+  classDef docs fill:#f3eaff,stroke:#9b70d6,color:#38245c,stroke-width:1.5px
+  classDef current fill:#dceaff,stroke:#1769ff,color:#082f6b,stroke-width:3px
+  class desktop,android,openwrt app
+  class client current
+  class service core
+  class server serverNode
+  class wiki docs
+```
+
+**سکوهای هدف برای ساخت هسته**
+
+![Windows](https://img.shields.io/badge/Windows-0078D6?logo=windows&logoColor=white) ![macOS](https://img.shields.io/badge/macOS-000000?logo=apple&logoColor=white) ![Linux](https://img.shields.io/badge/Linux-FCC624?logo=linux&logoColor=black)
+
+- [Chimera](https://github.com/MFSGA/Chimera) — برنامهٔ دسکتاپ مدیریت پراکسی که با Tauri، React و Rust ساخته شده است و می‌تواند Chimera Client را دانلود و مدیریت کند.
+- [Chimera_Client](https://github.com/MFSGA/Chimera_Client) — هستهٔ کلاینت این مخزن که با Rust و با الهام از معماری `clash-rs` برای استفاده در دسکتاپ، اندروید و OpenWrt توسعه یافته است.
+- [Chimera_Server](https://github.com/MFSGA/Chimera_Server) — هستهٔ سرور به زبان Rust با هدف سازگاری جزئی با Xray. تمرکز فعلی توسعه بر پشتیبانی از اتصال‌های ورودی است.
+- [Chimera_Service](https://github.com/MFSGA/Chimera_Service) — سرویس محلی با دسترسی ویژه برای انجام عملیات شبکه در سطح سیستم و مدیریت فرایندهای هستهٔ پراکسی.
+- [AChimera](https://github.com/MFSGA/AChimera) — کلاینت اندروید به زبان Kotlin که از `clash-lib` این مخزن استفاده می‌کند و توابع Rust را از طریق UniFFI فراخوانی می‌کند.
+- [OpenChimera](https://github.com/MFSGA/OpenChimera) — هستهٔ Chimera Client را برای OpenWrt بسته‌بندی می‌کند و امکان پیکربندی با UCI و مدیریت سرویس با procd را فراهم می‌کند.
+- [Proxy_Wiki](https://github.com/MFSGA/Proxy_WIKI) — مستندات پروژه‌ها، پروتکل‌ها و راه‌اندازی. [مطالعهٔ آنلاین](https://mfsga.github.io/Proxy_WIKI/)
+
+## معرفی پروژه
+
 Chimera Client یک پروژهٔ کلاینتی بر پایهٔ Rust است که پشتهٔ پراکسی شبکهٔ Clash را بازپیاده‌سازی می‌کند. هدف پروژه این است که تا حد ممکن با سبک پیکربندی و شیوهٔ استفادهٔ Clash / Mihomo سازگار بماند و در عین حال از مزیت‌های Rust مثل ایمنی نوعی بهتر، runtime ناهمگام، مشاهده‌پذیری و نگه‌داری چندسکویی استفاده کند.
 
 کد فعلی عمدتاً بر اساس معماری پروژهٔ بالادستی [`clash-rs`](https://github.com/Watfaq/clash-rs) ساخته شده و سپس برای نیازهای Chimera در حوزهٔ پروتکل‌ها، runtime و رابط‌های کنترلی گسترش یافته است. این پروژه در حال حاضر ماژول‌های اصلی مانند CLI، تجزیهٔ پیکربندی، مونتاژ runtime، DNS، مسیریابی، مدیریت inbound و outbound، پروتکل‌های پراکسی، TUN، REST API و بازبارگذاری داغ پیکربندی را شامل می‌شود.
@@ -11,7 +63,7 @@ Chimera Client یک پروژهٔ کلاینتی بر پایهٔ Rust است که
 - **تجربهٔ پیکربندی سازگار با Clash**: حفظ تجربهٔ آشنای YAML و توسعهٔ تدریجی پشتیبانی از پراکسی‌ها، گروه‌های پراکسی، قوانین، DNS، TUN، پروفایل‌ها و API کنترل خارجی.
 - **runtime بومی Rust**: استفاده از `tokio`، نوع‌دهی قوی، خطاهای ساخت‌یافته و `tracing` برای افزایش پایداری و نگه‌داری بهتر.
 - **هستهٔ ماژولار پراکسی**: جدا نگه داشتن مسئولیت‌های DNS، router، dispatcher، inbound، outbound، profile و API تا بتوان آن‌ها را مرحله‌به‌مرحله توسعه و آزمایش کرد.
-- **چندسکویی و قابل‌تعبیه**: `clash-netstack` یک پشتهٔ شبکه مبتنی بر smoltcp فراهم می‌کند، اما README آن را برای استفادهٔ تولیدی مناسب نمی‌داند؛ `clash-ffi` هنوز فقط اسکلت اولیه است و FFI قابل‌استفاده‌ای ارائه نمی‌دهد. یکپارچه‌سازی با GUI و موبایل در برنامه‌های آینده قرار دارد. وضعیت بلوغ و مرز پشتیبانی بسته‌های workspace در [جدول بلوغ بسته‌ها](docs/workspace-package-maturity.md) آمده است.
+- **چندسکویی و قابل‌تعبیه**: `clash-netstack` یک پشتهٔ شبکه مبتنی بر smoltcp فراهم می‌کند، اما README آن را برای استفادهٔ تولیدی مناسب نمی‌داند. `clash-ffi` هنوز فقط اسکلت اولیه است و FFI قابل‌استفاده‌ای ارائه نمی‌دهد. پروژهٔ AChimera رابط UniFFI خود را برای `clash-lib` توسعه می‌دهد. وضعیت بلوغ و مرز پشتیبانی بسته‌های workspace در [جدول بلوغ بسته‌ها](docs/workspace-package-maturity.md) آمده است.
 
 ## قابلیت‌های فعلی و در حال تکمیل
 
