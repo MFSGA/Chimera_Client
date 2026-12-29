@@ -175,6 +175,17 @@ pub async fn serve_ipc(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use axum::{
+        Router,
+        extract::{
+            Query,
+            ws::{Message, WebSocketUpgrade},
+        },
+        response::IntoResponse,
+        routing::get,
+    };
+    use futures::StreamExt;
+    use std::collections::HashMap;
     use tokio::sync::oneshot;
 
     #[tokio::test]
@@ -211,5 +222,51 @@ mod tests {
 
         let err = result.expect_err("invalid IPC path should fail setup");
         assert_eq!(ready_rx.await.unwrap(), Err(err.to_string()));
+    }
+
+    #[cfg(feature = "ws")]
+    #[tokio::test]
+    async fn ipc_websocket_rewrites_legacy_path_and_preserves_query() {
+        async fn websocket_endpoint(
+            ws: WebSocketUpgrade,
+            Query(query): Query<HashMap<String, String>>,
+        ) -> impl IntoResponse {
+            let token = query.get("token").cloned().unwrap_or_default();
+            ws.on_upgrade(move |mut socket| async move {
+                let _ = socket.send(Message::Text(token.into())).await;
+            })
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let socket_path = temp.path().join("api.sock");
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let ready = super::super::runner::ApiReadySignal::new(Some(ready_tx), 1);
+        let router = Router::new().route("/ws/events", get(websocket_endpoint));
+        let server = tokio::spawn(async move {
+            let _ = serve_ipc(router, socket_path.to_str().unwrap(), ready).await;
+        });
+
+        assert!(ready_rx.await.unwrap().is_ok());
+        let stream = tokio::net::UnixStream::connect(temp.path().join("api.sock"))
+            .await
+            .expect("failed to connect to Unix API socket");
+        let (mut socket, response) = tokio_tungstenite::client_async(
+            "ws://localhost/events?token=ipc-contract",
+            stream,
+        )
+        .await
+        .expect("IPC WebSocket path should be rewritten before routing");
+        assert_eq!(response.status(), http::StatusCode::SWITCHING_PROTOCOLS);
+        let message =
+            tokio::time::timeout(std::time::Duration::from_secs(2), socket.next())
+                .await
+                .expect("timed out waiting for IPC WebSocket payload")
+                .expect("IPC WebSocket closed before sending payload")
+                .expect("failed to receive IPC WebSocket payload");
+        assert!(
+            matches!(message, tokio_tungstenite::tungstenite::Message::Text(text) if text == "ipc-contract")
+        );
+
+        server.abort();
     }
 }

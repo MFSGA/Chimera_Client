@@ -24,11 +24,18 @@ fn available_ports() -> (u16, u16) {
 }
 
 fn start_client() -> (ClashInstance, u16) {
-    start_client_with_proxy_provider(false)
+    start_client_with_options(false, false)
 }
 
 fn start_client_with_proxy_provider(
     include_proxy_provider: bool,
+) -> (ClashInstance, u16) {
+    start_client_with_options(include_proxy_provider, false)
+}
+
+fn start_client_with_options(
+    include_proxy_provider: bool,
+    include_proxy_group: bool,
 ) -> (ClashInstance, u16) {
     let (api_port, socks_port) = available_ports();
     let proxy_provider = if include_proxy_provider {
@@ -38,6 +45,16 @@ fn start_client_with_proxy_provider(
     path: api-contract-proxies.yaml
     health-check:
       enable: false
+"#
+    } else {
+        ""
+    };
+    let proxy_group = if include_proxy_group {
+        r#"proxy-groups:
+  - name: api-contract-group
+    type: select
+    proxies:
+      - DIRECT
 "#
     } else {
         ""
@@ -65,6 +82,7 @@ rule-providers:
     payload:
       - DOMAIN,example.com
 {proxy_provider}
+{proxy_group}
 rules:
   - MATCH,DIRECT
 "#
@@ -138,6 +156,37 @@ async fn test_version_endpoint() {
     assert!(json["version"].is_string());
     assert!(json["meta"].is_boolean());
     assert!(json.get("premium").is_none());
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[serial_test::serial]
+async fn test_group_endpoints_list_and_fetch_only_groups() {
+    let (_clash, api_port) = start_client_with_options(false, true);
+
+    let response = get(api_port, "/group", true).await;
+    assert_eq!(response.status(), http::StatusCode::OK);
+    let json = response_json(response).await;
+    let groups = json["proxies"]
+        .as_array()
+        .expect("group list should be an array");
+    let group = groups
+        .iter()
+        .find(|proxy| proxy["name"] == "api-contract-group")
+        .expect("group list should include the configured group");
+    assert!(group["type"].is_string());
+    assert!(
+        groups.iter().all(|proxy| proxy["name"] != "DIRECT"),
+        "group list must omit plain proxies"
+    );
+
+    let response = get(api_port, "/group/api-contract-group", true).await;
+    assert_eq!(response.status(), http::StatusCode::OK);
+    let group = response_json(response).await;
+    assert_eq!(group["name"], "api-contract-group");
+    assert!(group["type"].is_string());
+
+    let response = get(api_port, "/group/DIRECT", true).await;
+    assert_eq!(response.status(), http::StatusCode::NOT_FOUND);
 }
 
 #[tokio::test(flavor = "current_thread")]
