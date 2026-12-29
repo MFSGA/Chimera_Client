@@ -175,6 +175,7 @@ pub async fn serve_ipc(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    #[cfg(feature = "ws")]
     use axum::{
         Router,
         extract::{
@@ -184,7 +185,9 @@ mod tests {
         response::IntoResponse,
         routing::get,
     };
+    #[cfg(feature = "ws")]
     use futures::StreamExt;
+    #[cfg(feature = "ws")]
     use std::collections::HashMap;
     use tokio::sync::oneshot;
 
