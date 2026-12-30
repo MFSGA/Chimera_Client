@@ -33,7 +33,8 @@ VMess 的检查包含 XHTTP 分段设置。订阅可提供内联密钥或证书�
 - Tunnel 的 `proxy` 可选静态节点、代理组或 `GLOBAL`。使用订阅时指向引用该订阅的代理组。
   单个客户端的出口接口错误只中止该次转发，UDP 监听器可继续服务其他客户端。
 - 主配置中的 TUIC、ShadowQUIC、Naive、Tailscale 和 Tor 拒绝 `connect-via` 和 `dialer-proxy`。
-  订阅加载时也会拒绝带有前置代理设置的节点，更新失败保留上次有效快照和缓存。
+  主配置、Controller 和订阅先展开 YAML 多层合并键，保留显式覆盖优先级。
+  订阅拒绝直接指定或继承前置代理设置的节点，更新失败保留上次有效快照和缓存。
   TUIC 和 ShadowQUIC 按出口接口和路由标记隔离连接复用及并发拨号。
 - WASM 实例初始化限时 10 秒，超时或取消时中止启动任务。H2 收到非成功响应时返回错误。
   AnyTLS 在流释放后给阻塞写入和 FIN 设置 30 秒超时，正常关闭时先发剩余数据。
@@ -66,6 +67,7 @@ cargo fmt --all -- --check
 cargo clippy --locked -p clash-lib --all-targets --all-features --message-format=short -- -D warnings
 cargo test --locked -p clash-lib --no-default-features --lib disabled_tor_reports_the_cargo_feature_after_yaml_merge
 cargo test --locked -p clash-lib --no-default-features --test tunnels
+cargo test --locked -p clash-lib --no-default-features --lib --message-format=short -- proxy_set_provider::update_reliability_tests:: yaml_merge yaml_compat_merges_aliases_without_overwriting_explicit_values validation_reports_yaml_location_and_merge_failure_without_values
 cargo test --locked -p clash-lib --lib --test tunnels --test anytls_integration_tests --test lan_proxy_tests --all-features --message-format=short -- --test-threads=4
 cargo test --locked -p clash-lib --test api_tests --test api_reload_tests --all-features --message-format=short -- --test-threads=1
 cargo rustc --locked -p clash-lib --lib --all-features --profile test --message-format=short -- --cfg docker_test
@@ -77,6 +79,7 @@ git diff --check
 
 全功能回归通过 1,823 个库测试和 34 个集成测试（Tunnel 7、AnyTLS 2、LAN 4、API 12、
 API 重载 9），14 个库测试按标记跳过。最小组合的 4 个 Tunnel 测试及 1 个禁用协议诊断测试通过。
+最小组合的订阅更新和 YAML 合并测试通过 40 项，覆盖内联、别名和多层继承。
 以临时 YAML 调用 `Config::try_parse`，全功能 12 份配置通过，包含七个新增出站同组；
 最小组合 11 份配置按预期报告缺少 feature，VLESS H2、VLESS splithttp 和 Tunnel 三份通过。
 

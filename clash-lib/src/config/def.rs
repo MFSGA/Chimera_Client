@@ -617,6 +617,29 @@ fn reject_unsupported_mihomo_privacy_fields(value: &Value) -> Result<(), Error> 
     Ok(())
 }
 
+/// Resolve merge sources before their consumers. A single top-down
+/// Value::apply_merge can leave an inherited merge key unexpanded.
+pub(crate) fn apply_yaml_merges(value: &mut Value) -> Result<(), serde_yaml::Error> {
+    match value {
+        Value::Mapping(mapping) => {
+            for child in mapping.values_mut() {
+                apply_yaml_merges(child)?;
+            }
+            if mapping.contains_key("<<") {
+                value.apply_merge()?;
+            }
+        }
+        Value::Sequence(items) => {
+            for item in items {
+                apply_yaml_merges(item)?;
+            }
+        }
+        Value::Tagged(tagged) => apply_yaml_merges(&mut tagged.value)?,
+        _ => {}
+    }
+    Ok(())
+}
+
 impl FromStr for Config {
     type Err = Error;
 
@@ -640,7 +663,7 @@ impl FromStr for Config {
             ))
         })?;
 
-        val.apply_merge().map_err(|_error| {
+        apply_yaml_merges(&mut val).map_err(|_error| {
             // A merge diagnostic can include a rejected scalar. Do not echo it.
             Error::InvalidConfig(
                 "failed to process config YAML anchors: invalid merge value (details omitted for privacy)"
@@ -1336,13 +1359,15 @@ mod tests {
 shared: &shared
   type: direct
   name: inherited
-proxy:
+defaults: &defaults
   <<: *shared
+proxy:
+  <<: [*defaults, {type: socks5}]
   name: override
 "#;
         let mut value: serde_yaml::Value =
             serde_yaml::from_str(yaml).expect("YAML aliases should parse");
-        value.apply_merge().expect("YAML merge keys should apply");
+        super::apply_yaml_merges(&mut value).expect("YAML merge keys should apply");
         assert_eq!(value["proxy"]["name"].as_str(), Some("override"));
         assert_eq!(value["proxy"]["type"].as_str(), Some("direct"));
     }

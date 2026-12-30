@@ -202,12 +202,18 @@ impl ProxySetProvider {
 
         let parser_name = name.clone();
         let parser: ProxyParser = Box::new(move |input| {
+            // Apply inherited options before checking dialers and local paths.
+            // Parser diagnostics can contain subscription credentials.
+            let invalid_yaml = |_: serde_yaml::Error| {
+                Error::InvalidConfig(format!(
+                    "proxy provider parse error {parser_name}: invalid YAML or proxy list"
+                ))
+            };
+            let mut value = serde_yaml::from_slice(input).map_err(invalid_yaml)?;
+            crate::config::def::apply_yaml_merges(&mut value)
+                .map_err(invalid_yaml)?;
             let scheme: ProviderScheme =
-                serde_yaml::from_slice(input).map_err(|x| {
-                    Error::InvalidConfig(format!(
-                        "proxy provider parse error {parser_name}: {x}"
-                    ))
-                })?;
+                serde_yaml::from_value(value).map_err(invalid_yaml)?;
             let proxies = scheme.proxies.ok_or_else(|| {
                 Error::InvalidConfig(format!("{parser_name}: proxies is empty"))
             })?;
@@ -595,6 +601,9 @@ proxies:
             }
         });
         let mut dns_resolver = MockClashResolver::new();
+        dns_resolver
+            .expect_permits_background_egress()
+            .return_const(false);
         dns_resolver
             .expect_replace_proxy_provider_dns_domains()
             .returning(|_, _| Ok(()));
@@ -1977,6 +1986,25 @@ proxies:
   - {name: usable, type: socks5, server: localhost, port: 1080}
   - {name: chained, type: socks5, server: localhost, port: 1081, connect-via: DIRECT, dialer-proxy: REJECT}
 "#.as_slice(),
+            br#"
+proxies:
+  - {name: usable, type: socks5, server: localhost, port: 1080}
+  - {name: chained, type: socks5, server: localhost, port: 1081, <<: {dialer-proxy: REJECT}}
+"#.as_slice(),
+            br#"
+defaults: &defaults
+  connect-via: REJECT
+proxies:
+  - {name: usable, type: socks5, server: localhost, port: 1080}
+  - {name: chained, type: socks5, server: localhost, port: 1081, <<: *defaults}
+"#.as_slice(),
+            br#"
+base: &base {dialer-proxy: REJECT}
+defaults: &defaults {<<: *base, type: socks5, server: localhost, port: 1081}
+proxies:
+  - {name: usable, type: socks5, server: localhost, port: 1080}
+  - {name: chained, <<: *defaults}
+"#.as_slice(),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("nodes.yaml");
@@ -1994,6 +2022,27 @@ proxies:
             assert!(Arc::ptr_eq(&before.proxies[0], &after.proxies[0]));
             assert_eq!(std::fs::read(&path).unwrap(), VALID);
         }
+    }
+
+    #[tokio::test]
+    async fn provider_resolves_merged_nodes_before_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nodes.yaml");
+        let provider = provider_with_refresh(
+            path.to_string_lossy().into_owned(),
+            br#"
+defaults: &defaults
+  name: inherited
+  type: socks5
+  server: localhost
+  port: 1080
+proxies:
+  - {<<: *defaults, name: overridden}
+"#,
+        );
+        provider.initialize().await.unwrap();
+        provider.update().await.unwrap();
+        assert_eq!(provider.proxies().await[0].name(), "overridden");
     }
 
     #[tokio::test]

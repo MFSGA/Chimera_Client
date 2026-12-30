@@ -557,7 +557,7 @@ fn parse_config_definition(payload: &str) -> Result<def::Config, ValidationIssue
                 },
             ),
         })?;
-    value.apply_merge().map_err(|_| ValidationIssue {
+    def::apply_yaml_merges(&mut value).map_err(|_| ValidationIssue {
         code: "yaml_merge",
         node: None,
         field_path: None,
