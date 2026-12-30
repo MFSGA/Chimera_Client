@@ -26,3 +26,6 @@ run "CLI REALITY performance" \
     --features reality-perf --locked
 run "CLI default with embedded Dashboard" \
   cargo check -p clash-rs --locked
+run "CLI plus with dynamic Naive without Dashboard" \
+  cargo check -p clash-rs --no-default-features \
+    --features plus,aws-lc-rs,naive --locked

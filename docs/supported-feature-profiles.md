@@ -11,7 +11,8 @@ configuration.
 | --- | --- | --- |
 | CLI default | `cargo build -p clash-rs --locked` | Enables `standard`, `aws-lc-rs`, and `dashboard`; embeds the separately built `clash-dashboard/dist/` assets. |
 | CLI standard, headless | `cargo build -p clash-rs --no-default-features --features standard,aws-lc-rs --locked` | Enables the standard protocol and listener bundle with AWS-LC, without embedding the Dashboard or requiring Node.js. |
-| CLI plus | `cargo build -p clash-rs --features plus --locked` | Adds the `onion` compatibility feature to `standard`; the `onion` feature is empty and does not implement Tor. |
+| CLI plus | `cargo build -p clash-rs --features plus --locked` | Adds Tor (`onion`) and WebAssembly proxy plugins (`plugin`) to `standard`. |
+| CLI Naive | `cargo build -p clash-rs --features naive --locked` | Adds Naive with a dynamically loaded Cronet library. Configure `cronet-lib-path` on the local node when needed. |
 | CLI Hysteria performance | `cargo build -p clash-rs --no-default-features --features hysteria-perf --locked` | Hysteria client profile with AWS-LC crypto and mixed port; excludes DNS DoH3, unrelated proxy protocols, and Dashboard. The Hysteria QUIC transport remains enabled. |
 | CLI REALITY performance | `cargo build -p clash-rs --no-default-features --features reality-perf --locked` | REALITY client profile with mixed port; excludes Hysteria, XHTTP/H3, and DNS DoH3. |
 | CLI Linux zero-copy experiment | `cargo build -p clash-rs --release --no-default-features --features reality,mixed_port,zero_copy --locked` | Explicitly enables the Linux TCP splice path for an isolated benchmark. This feature is opt-in and does not change the default or standard profile. |
@@ -25,22 +26,21 @@ during configuration conversion.
 
 ## Protocol coverage compared with the local reference
 
-This comparison uses the checked-out `ref/` snapshot at
-`2f62452678211746348b97e72fee0e78b8dc1b40` (2026-11-14). It describes source
-and feature coverage, not interoperability or runtime support on every target.
+The reference is the local `ref/` checkout at
+`04a85af4e0dd3c972e1aa5895818a76d06713e07`. The table describes the build
+switches for the protocol migration. See [migration notes](upstream-protocols.md)
+for validation and runtime requirements.
 
-| Area | Chimera Client | Local `ref/` snapshot |
+| Capability | Chimera Client | Local `ref/` |
 | --- | --- | --- |
-| Always-present outbound variants | Direct, Reject, SOCKS5, and VLESS | Direct, Reject, SOCKS5, AnyTLS, Trojan, VMess, VLESS, and Hysteria2 |
-| CLI `standard` feature bundle | Adds Shadowsocks, WireGuard, Trojan, AnyTLS, Hysteria2, TUN, and listener features | Adds Shadowsocks, TUIC, SSH, ShadowQUIC, WireGuard, Tailscale, TUN, TProxy, and Redir |
-| Chimera transport features | WebSocket, Reality, VLESS encryption, and XHTTP/H3 | XHTTP over H2 is present; this snapshot has no matching XHTTP/H3, Reality, or VLESS encryption feature |
-| Additional reference protocols | — | Tor is enabled by `plus`; Tailscale, TUIC, SSH, and ShadowQUIC are feature-gated |
-| `onion` feature | Empty compatibility feature; no Tor implementation | Enables the Tor client dependencies |
+| VMess | `vmess`, included in CLI `standard` | Built into the core library |
+| TUIC, SSH, ShadowQUIC, Tailscale | `tuic`, `ssh`, `shadowquic`, `tailscale` in CLI `standard` | Same CLI features |
+| Tor and WASM plugins | `onion` and `plugin` in CLI `plus` | Same CLI features |
+| Naive | `naive` enables dynamic Cronet | Dynamic, static and download switches |
+| Tunnel and Hysteria2 listeners | Tunnel built in, Hysteria2 under `hysteria` | Both built in |
+| VLESS and VMess transports | H2 and XHTTP including the `splithttp` alias, optional `ws` | H2, XHTTP and WebSocket |
 
-The local capability endpoint reports protocols compiled into the running
-binary. Keep that runtime result as the authority for a particular build. A
-reference-only protocol is a compatibility gap to prioritize from actual
-configuration demand; do not add an empty Cargo feature to represent it.
+Check the running binary's capabilities endpoint for the compiled protocols.
 
 Build Dashboard assets before using a Dashboard-enabled profile:
 
@@ -121,6 +121,8 @@ completed TLS handshake selected ML-KEM.
    minimal Hysteria client profile without DNS DoH3.
 6. `clash-rs --no-default-features --features reality-perf` to verify the
    minimal REALITY client profile.
+7. `clash-rs --no-default-features --features plus,aws-lc-rs,naive` to check
+   Tor, WASM plugins and dynamic Naive in a headless build.
 
 CI runs this matrix on Linux after downloading the separately built Dashboard
 artifact. `cargo clippy -p clash-lib --all-targets --all-features` and the
