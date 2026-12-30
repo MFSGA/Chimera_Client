@@ -1,6 +1,8 @@
 mod packet;
 use crate::session::SocksAddr;
-pub(crate) use packet::{PacketDatagram, PacketIo, check_sent};
+pub(crate) use packet::{
+    PacketDatagram, PacketIo, check_sent, is_fatal_socket_error,
+};
 use std::fmt::{Debug, Display, Formatter};
 
 #[derive(Clone)]
@@ -58,6 +60,7 @@ impl UdpPacket {
 }
 
 #[cfg(any(
+    test,
     feature = "tailscale",
     feature = "shadowquic",
     feature = "naive",
@@ -66,6 +69,7 @@ impl UdpPacket {
 ))]
 mod channel;
 #[cfg(any(
+    test,
     feature = "tailscale",
     feature = "shadowquic",
     feature = "naive",
@@ -83,6 +87,7 @@ mod stream_send;
 #[cfg(feature = "vmess")]
 use stream_send::StreamSendState;
 #[cfg(any(
+    test,
     feature = "tailscale",
     feature = "shadowquic",
     feature = "naive",
@@ -99,6 +104,7 @@ pub(crate) struct SinkClosed {
 }
 
 #[cfg(any(
+    test,
     feature = "tailscale",
     feature = "shadowquic",
     feature = "naive",
@@ -117,6 +123,7 @@ impl Display for SinkClosed {
 }
 
 #[cfg(any(
+    test,
     feature = "tailscale",
     feature = "shadowquic",
     feature = "naive",
@@ -132,6 +139,7 @@ impl std::error::Error for SinkClosed {
 }
 
 #[cfg(any(
+    test,
     feature = "tailscale",
     feature = "shadowquic",
     feature = "naive",
@@ -168,19 +176,7 @@ pub(crate) fn sink_failed(
 }
 
 /// Whether `e` reports a sink that can never send again (see [`SinkClosed`]).
-#[cfg(any(
-    feature = "plugin",
-    all(
-        test,
-        any(
-            feature = "tuic",
-            feature = "shadowquic",
-            feature = "naive",
-            feature = "vmess",
-            feature = "tailscale"
-        )
-    )
-))]
+#[cfg(any(test, feature = "plugin"))]
 pub(crate) fn is_sink_closed(e: &std::io::Error) -> bool {
     e.get_ref().is_some_and(|inner| inner.is::<SinkClosed>())
 }

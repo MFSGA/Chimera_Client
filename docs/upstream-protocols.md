@@ -31,7 +31,8 @@ VMess 的检查包含 XHTTP 分段设置。订阅可提供内联密钥或证书�
   `GET /configs` 在任一监听器允许局域网时返回 `true`。显式 PATCH `allow-lan` 会更新所有监听器，
   重新加载配置按各项配置恢复。参考实现中省略的字段继承全局值，显式值独立于全局 PATCH。
 - Tunnel 的 `proxy` 可选静态节点、代理组或 `GLOBAL`。使用订阅时指向引用该订阅的代理组。
-  单个客户端的出口接口错误只中止该次转发，UDP 监听器可继续服务其他客户端。
+  UDP 监听器在单个客户端的指定接口拨号失败或回包过大时丢弃当次报文，继续服务其他客户端。
+  指定接口约束仍然生效，套接字永久失效时结束转发。
 - 主配置中的 TUIC、ShadowQUIC、Naive、Tailscale 和 Tor 拒绝 `connect-via` 和 `dialer-proxy`。
   主配置、Controller 和订阅先展开 YAML 多层合并键，保留显式覆盖优先级。
   订阅拒绝直接指定或继承前置代理设置的节点，更新失败保留上次有效快照和缓存。
@@ -67,6 +68,7 @@ cargo fmt --all -- --check
 cargo clippy --locked -p clash-lib --all-targets --all-features --message-format=short -- -D warnings
 cargo test --locked -p clash-lib --no-default-features --lib disabled_tor_reports_the_cargo_feature_after_yaml_merge
 cargo test --locked -p clash-lib --no-default-features --test tunnels
+cargo test --locked -p clash-lib --no-default-features --lib tunnel_udp_ --message-format=short -- --nocapture
 cargo test --locked -p clash-lib --no-default-features --lib --message-format=short -- proxy_set_provider::update_reliability_tests:: yaml_merge yaml_compat_merges_aliases_without_overwriting_explicit_values validation_reports_yaml_location_and_merge_failure_without_values
 cargo test --locked -p clash-lib --lib --test tunnels --test anytls_integration_tests --test lan_proxy_tests --all-features --message-format=short -- --test-threads=4
 cargo test --locked -p clash-lib --test api_tests --test api_reload_tests --all-features --message-format=short -- --test-threads=1
@@ -77,9 +79,11 @@ git diff --check
 最小核心库在迁移前后均通过检查。单项组合、七档构建检查、CLI 全功能、feature 转发、
 格式和 Clippy 均通过。Apple 链接器提示全功能测试的 `__eh_frame` 超出紧凑展开表限制。
 
-全功能回归通过 1,823 个库测试和 34 个集成测试（Tunnel 7、AnyTLS 2、LAN 4、API 12、
+全功能回归通过 1,826 个库测试和 34 个集成测试（Tunnel 7、AnyTLS 2、LAN 4、API 12、
 API 重载 9），14 个库测试按标记跳过。最小组合的 4 个 Tunnel 测试及 1 个禁用协议诊断测试通过。
 最小组合的订阅更新和 YAML 合并测试通过 40 项，覆盖内联、别名和多层继承。
+两项双客户端 Tunnel UDP 回归测试在修复前均复现中断，在最小和全功能组合修复后通过。
+测试使用内存数据报注入指定接口拨号错误和超长回包错误，验证第二个客户端的收发和监听器关闭。
 以临时 YAML 调用 `Config::try_parse`，全功能 12 份配置通过，包含七个新增出站同组；
 最小组合 11 份配置按预期报告缺少 feature，VLESS H2、VLESS splithttp 和 Tunnel 三份通过。
 

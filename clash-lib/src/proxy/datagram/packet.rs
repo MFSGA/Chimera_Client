@@ -46,10 +46,9 @@ const MAX_SKIPS_PER_POLL: usize = 32;
 /// between, after which the error is taken as persistent and the stream ends.
 const MAX_CONSECUTIVE_RECV_ERRORS: usize = 1024;
 
-/// Whether a receive error means the transport is gone. Anything else (an
-/// ICMP error surfacing as a reset, a packet that fails to decode) is
-/// treated as per-packet and skipped.
-pub(crate) fn is_fatal_recv_error(e: &io::Error) -> bool {
+/// Whether a send or receive error means the socket is unusable. An ICMP
+/// reset, a decode failure or an oversized datagram affects one packet.
+pub(crate) fn is_fatal_socket_error(e: &io::Error) -> bool {
     if matches!(
         e.kind(),
         io::ErrorKind::UnexpectedEof
@@ -186,7 +185,7 @@ impl<P: PacketIo> Stream for PacketDatagram<P> {
                     debug!("udp transport closed: {e}");
                     return Poll::Ready(None);
                 }
-                Err(e) if is_fatal_recv_error(&e) => {
+                Err(e) if is_fatal_socket_error(&e) => {
                     warn!("udp receive failed, closing: {e}");
                     return Poll::Ready(None);
                 }

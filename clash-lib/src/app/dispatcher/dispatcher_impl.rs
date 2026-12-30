@@ -30,7 +30,8 @@ use crate::{
         internal::proxy::{PROXY_DIRECT, PROXY_GLOBAL},
     },
     proxy::{
-        AnyInboundDatagram, ClientStream, OutboundType, datagram::UdpPacket,
+        AnyInboundDatagram, ClientStream, OutboundType,
+        datagram::{UdpPacket, is_fatal_socket_error},
         utils::ToCanonical,
     },
     session::{Session, SocksAddr, find_process_name},
@@ -2280,9 +2281,10 @@ impl Dispatcher {
                                     error = %err,
                                     "failed to connect outbound datagram"
                                 );
-                                if path_selection
-                                    .as_ref()
-                                    .is_some_and(|selection| selection.required)
+                                if !shared_tunnel
+                                    && path_selection
+                                        .as_ref()
+                                        .is_some_and(|selection| selection.required)
                                 {
                                     break;
                                 }
@@ -2677,10 +2679,11 @@ impl Dispatcher {
         let ss = s.clone();
         let mut t2 = tokio::spawn(async move {
             while let Some(packet) = remote_receiver_r.recv().await {
-                match local_w.send(packet).await {
-                    Ok(_) => {}
-                    Err(err) => {
-                        warn!("failed to send packet to local: {}", err);
+                if let Err(err) = local_w.send(packet).await {
+                    warn!("failed to send packet to local: {}", err);
+                    // An oversized reply only invalidates that packet. The
+                    // tunnel socket still serves the other source addresses.
+                    if !shared_tunnel || is_fatal_socket_error(&err) {
                         break;
                     }
                 }
@@ -3832,36 +3835,32 @@ mod tests {
         assert!(missing.is_none());
     }
 
-    #[tokio::test]
-    async fn outbound_pool_reset_failure_is_recorded_for_tcp_and_udp() {
-        use crate::{
-            app::{
-                network::{NetworkSnapshot, NetworkStatus},
-                profile::ThreadSafeCacheFile,
-            },
-            proxy::utils::test_utils::noop::NoopResolver,
-        };
+    async fn test_dispatcher(
+        temp: &tempfile::TempDir,
+        resolver: ThreadSafeDNSResolver,
+        handler: AnyOutboundHandler,
+        snapshot: crate::app::network::NetworkSnapshot,
+    ) -> (Dispatcher, crate::proxy::utils::SharedNetworkStatus) {
+        use crate::app::{network::NetworkStatus, profile::ThreadSafeCacheFile};
         use std::collections::HashMap;
-        use tokio::io::AsyncReadExt;
         use tokio::sync::RwLock;
 
-        let resolver: ThreadSafeDNSResolver = Arc::new(NoopResolver);
         let status = Arc::new(RwLock::new(NetworkStatus::default()));
         {
             let mut status = status.write().await;
             status.set_automatic_supported_for_test(true);
-            status.observed(&NetworkSnapshot::default());
+            status.observed(&snapshot);
         }
         let network_path_source = NetworkPathSource::default();
         network_path_source.attach(status.clone()).await;
         let registry: OutboundHandlerRegistry =
             Arc::new(RwLock::new(HashMap::new()));
-        let temp = tempfile::tempdir().unwrap();
+        let name = handler.name().to_owned();
         let manager = OutboundManager::new_with_network_path_source(
-            vec![Arc::new(PoolResetFailureHandler) as AnyOutboundHandler],
+            vec![handler],
             Vec::new(),
             HashMap::new(),
-            vec!["pool-failure".to_owned()],
+            vec![name.clone()],
             resolver.clone(),
             ThreadSafeCacheFile::new(
                 temp.path().join("cache.db").to_str().unwrap(),
@@ -3879,7 +3878,7 @@ mod tests {
         )
         .await
         .expect("failed to construct outbound manager");
-        let rule = RuleType::try_from("MATCH,pool-failure".to_owned())
+        let rule = RuleType::try_from(format!("MATCH,{name}"))
             .expect("failed to parse test route");
         let router = Arc::new(
             Router::new(
@@ -3904,6 +3903,207 @@ mod tests {
             false,
         );
         dispatcher.attach_network_status(status.clone());
+        (dispatcher, status)
+    }
+
+    const FAILED_DIAL_PORT: u16 = 10001;
+    const OVERSIZED_REPLY_PORT: u16 = 10002;
+
+    #[derive(Debug)]
+    struct TunnelEchoHandler {
+        failures: mpsc::UnboundedSender<u16>,
+    }
+
+    impl DialWithConnector for TunnelEchoHandler {}
+
+    #[async_trait::async_trait]
+    impl OutboundHandler for TunnelEchoHandler {
+        fn name(&self) -> &str {
+            PROXY_DIRECT
+        }
+
+        fn proto(&self) -> OutboundType {
+            OutboundType::Direct
+        }
+
+        async fn support_udp(&self) -> bool {
+            true
+        }
+
+        async fn connect_stream(
+            &self,
+            _sess: &Session,
+            _resolver: ThreadSafeDNSResolver,
+        ) -> std::io::Result<crate::app::dispatcher::BoxedChainedStream> {
+            unreachable!("UDP only")
+        }
+
+        async fn connect_datagram(
+            &self,
+            _sess: &Session,
+            _resolver: ThreadSafeDNSResolver,
+        ) -> std::io::Result<crate::app::dispatcher::BoxedChainedDatagram> {
+            unreachable!("the tunnel requires an explicit path")
+        }
+
+        async fn connect_datagram_with_path_selection(
+            &self,
+            sess: &Session,
+            _resolver: ThreadSafeDNSResolver,
+            selection: &crate::app::flow::DirectPathSelection,
+        ) -> std::io::Result<crate::app::dispatcher::BoxedChainedDatagram> {
+            use crate::app::dispatcher::ChainedDatagramWrapper;
+            use crate::proxy::datagram::ChannelDatagram;
+
+            assert!(selection.required);
+            if sess.source.port() == FAILED_DIAL_PORT {
+                self.failures.send(sess.source.port()).unwrap();
+                return Err(std::io::ErrorKind::AddrNotAvailable.into());
+            }
+            let (tx, rx) = mpsc::channel(4);
+            Ok(Box::new(ChainedDatagramWrapper::new(ChannelDatagram::new(
+                tx, rx,
+            ))))
+        }
+    }
+
+    async fn check_tunnel_udp_client_isolation(failed_client: u16) {
+        use crate::{
+            app::{
+                flow::{AddressFamily, InterfaceId, InterfaceKind},
+                net::OutboundInterface,
+                network::{
+                    BindingStatus, DefaultRouteEvidence, NetworkSnapshot,
+                    PathCandidateObservation,
+                },
+            },
+            proxy::{
+                datagram::ChannelDatagram, utils::test_utils::noop::NoopResolver,
+            },
+        };
+
+        let iface = OutboundInterface {
+            name: "fake-en0".into(),
+            index: 17,
+            addr_v4: Some("192.0.2.77".parse().unwrap()),
+            netmask_v4: None,
+            broadcast_v4: None,
+            addr_v6: None,
+            netmask_v6: None,
+            broadcast_v6: None,
+            mac_addr: None,
+        };
+        let snapshot = NetworkSnapshot {
+            path_candidates: vec![PathCandidateObservation {
+                interface: InterfaceId {
+                    name: iface.name.clone(),
+                    index: iface.index,
+                },
+                interface_kind: InterfaceKind::Ethernet,
+                family: AddressFamily::Ipv4,
+                source_address: iface.addr_v4.unwrap().into(),
+                scope_id: None,
+                gateway: Some("192.0.2.1".parse().unwrap()),
+                default_route: DefaultRouteEvidence::PrimaryDefaultRoute,
+                binding: BindingStatus::Verified,
+                binding_error: None,
+            }],
+            ..Default::default()
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let (failures, mut failed) = mpsc::unbounded_channel();
+        let (dispatcher, _status) = test_dispatcher(
+            &temp,
+            Arc::new(NoopResolver),
+            Arc::new(TunnelEchoHandler {
+                failures: failures.clone(),
+            }),
+            snapshot,
+        )
+        .await;
+        let session = Session {
+            network: Network::Udp,
+            typ: Type::Tunnel,
+            iface: Some(iface),
+            ..Default::default()
+        };
+        let (requests, incoming) = mpsc::channel(4);
+        let (outgoing, mut replies) = mpsc::channel(4);
+        let inbound = ChannelDatagram::with_codec(
+            outgoing,
+            incoming,
+            move |packet| {
+                if packet.dst_addr.port() == OVERSIZED_REPLY_PORT {
+                    failures.send(packet.dst_addr.port()).unwrap();
+                    #[cfg(unix)]
+                    let err = std::io::Error::from_raw_os_error(libc::EMSGSIZE);
+                    #[cfg(windows)]
+                    let err = std::io::Error::from_raw_os_error(10040); // WSAEMSGSIZE
+                    #[cfg(not(any(unix, windows)))]
+                    let err = std::io::Error::other("oversized UDP reply");
+                    return Err(err);
+                }
+                Ok(packet)
+            },
+            Some,
+        );
+        let mut close = dispatcher
+            .dispatch_datagram(session, Box::new(inbound))
+            .await;
+        let request = |port: u16| {
+            UdpPacket::new(
+                port.to_be_bytes().to_vec(),
+                SocketAddr::from(([127, 0, 0, 1], port)).into(),
+                SocketAddr::from(([192, 0, 2, 11], 8000)).into(),
+            )
+        };
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            requests.send(request(failed_client)).await.unwrap();
+            assert_eq!(failed.recv().await, Some(failed_client));
+
+            let healthy = request(10003);
+            requests
+                .send(healthy.clone())
+                .await
+                .expect("tunnel still receiving");
+            let reply = replies.recv().await.expect("tunnel still sending");
+            assert_eq!(reply.dst_addr, healthy.src_addr);
+            assert_eq!(reply.data, healthy.data);
+
+            // A permanently closed reply sink must still end dispatch.
+            drop(replies);
+            requests.send(healthy).await.unwrap();
+            close.closed().await;
+        })
+        .await
+        .expect("tunnel stopped responding or failed to shut down");
+    }
+
+    #[tokio::test]
+    async fn tunnel_udp_survives_required_path_dial_error() {
+        check_tunnel_udp_client_isolation(FAILED_DIAL_PORT).await;
+    }
+
+    #[tokio::test]
+    async fn tunnel_udp_survives_oversized_reply() {
+        check_tunnel_udp_client_isolation(OVERSIZED_REPLY_PORT).await;
+    }
+
+    #[tokio::test]
+    async fn outbound_pool_reset_failure_is_recorded_for_tcp_and_udp() {
+        use crate::proxy::utils::test_utils::noop::NoopResolver;
+        use tokio::io::AsyncReadExt;
+
+        let resolver: ThreadSafeDNSResolver = Arc::new(NoopResolver);
+        let temp = tempfile::tempdir().unwrap();
+        let (dispatcher, status) = test_dispatcher(
+            &temp,
+            resolver,
+            Arc::new(PoolResetFailureHandler),
+            Default::default(),
+        )
+        .await;
 
         let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let target_addr = target.local_addr().unwrap();
@@ -4033,13 +4233,7 @@ mod tests {
 
     #[tokio::test]
     async fn missing_fake_ip_mapping_is_recorded_for_tcp_and_udp() {
-        use crate::app::{
-            network::{NetworkSnapshot, NetworkStatus},
-            profile::ThreadSafeCacheFile,
-        };
-        use std::collections::HashMap;
         use tokio::io::AsyncReadExt;
-        use tokio::sync::RwLock;
 
         let fake_ip: IpAddr = "198.18.0.10".parse().unwrap();
         let mut resolver = MockClashResolver::new();
@@ -4058,64 +4252,14 @@ mod tests {
             .returning(|_| None);
         let resolver: ThreadSafeDNSResolver = Arc::new(resolver);
 
-        let status = Arc::new(RwLock::new(NetworkStatus::default()));
-        {
-            let mut status = status.write().await;
-            status.set_automatic_supported_for_test(true);
-            status.observed(&NetworkSnapshot::default());
-        }
-        let network_path_source = NetworkPathSource::default();
-        network_path_source.attach(status.clone()).await;
-        let registry: OutboundHandlerRegistry =
-            Arc::new(RwLock::new(HashMap::new()));
         let temp = tempfile::tempdir().unwrap();
-        let manager = OutboundManager::new_with_network_path_source(
-            vec![Arc::new(PoolResetFailureHandler) as AnyOutboundHandler],
-            Vec::new(),
-            HashMap::new(),
-            vec!["pool-failure".to_owned()],
-            resolver.clone(),
-            ThreadSafeCacheFile::new(
-                temp.path().join("cache.db").to_str().unwrap(),
-                false,
-            ),
-            crate::app::outbound::manager::OutboundContext {
-                cwd: temp.path().to_string_lossy().to_string(),
-                ..Default::default()
-            },
-            None,
-            registry,
-            network_path_source,
-            false,
-            false,
-        )
-        .await
-        .expect("failed to construct outbound manager");
-        let rule = RuleType::try_from("MATCH,pool-failure".to_owned())
-            .expect("failed to parse test route");
-        let router = Arc::new(
-            Router::new(
-                vec![rule],
-                HashMap::new(),
-                resolver.clone(),
-                None,
-                None,
-                None,
-                temp.path().to_string_lossy().to_string(),
-            )
-            .await
-            .expect("failed to construct test router"),
-        );
-        let dispatcher = Dispatcher::new(
-            Arc::new(manager),
-            router,
+        let (dispatcher, status) = test_dispatcher(
+            &temp,
             resolver,
-            RunMode::Rule,
-            crate::app::dispatcher::StatisticsManager::new(),
-            None,
-            false,
-        );
-        dispatcher.attach_network_status(status.clone());
+            Arc::new(PoolResetFailureHandler),
+            Default::default(),
+        )
+        .await;
         let expected_versions = dispatcher.explain_versions().await;
 
         let tcp_destination = SocksAddr::from(SocketAddr::new(fake_ip, 443));
