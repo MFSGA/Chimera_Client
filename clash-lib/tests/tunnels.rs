@@ -42,6 +42,58 @@ fn reject_invalid_tunnels() {
     }
 }
 
+#[test]
+fn tunnel_proxy_must_resolve_to_a_static_outbound_or_group() {
+    let config = |name| {
+        Config::Str(format!(
+            r#"
+proxy-providers:
+  upstream: {{ type: file, path: nodes.yaml, health-check: {{ enable: false }} }}
+proxy-groups:
+  - {{ name: selected, type: select, use: [upstream] }}
+tunnels: ["tcp,127.0.0.1:8080,example.org:80,{name}"]
+"#
+        ))
+        .try_parse()
+    };
+    config("selected").expect("tunnel can select a provider-backed group");
+    assert!(config("missing").is_err());
+}
+
+#[cfg(any(
+    feature = "tuic",
+    feature = "shadowquic",
+    feature = "naive",
+    feature = "tailscale",
+    feature = "onion"
+))]
+#[test]
+fn outbounds_reject_unsupported_proxy_chains() {
+    for fields in [
+        #[cfg(feature = "tuic")]
+        "type: tuic, uuid: 00000000-0000-0000-0000-000000000000",
+        #[cfg(feature = "shadowquic")]
+        "type: shadowquic, username: test, server-name: localhost",
+        #[cfg(feature = "naive")]
+        "type: naive, username: test",
+        #[cfg(feature = "tailscale")]
+        "type: tailscale",
+        #[cfg(feature = "onion")]
+        "type: tor",
+    ] {
+        for key in ["dialer-proxy", "connect-via"] {
+            let config = format!(
+                "proxies: [{{name: endpoint, server: localhost, port: 443, password: test, {fields}, {key}: REJECT}}]"
+            );
+            let error = Config::Str(config)
+                .try_parse()
+                .err()
+                .unwrap_or_else(|| panic!("accepted {key} for {fields}"));
+            assert!(error.to_string().contains("dialer-proxy"), "{error}");
+        }
+    }
+}
+
 const LOCAL: Ipv4Addr = Ipv4Addr::LOCALHOST;
 
 // Reserve the same port on both transports before passing it to the core.
@@ -157,6 +209,32 @@ tunnels:
     rejects(routed).await;
 }
 
+#[tokio::test]
+async fn tunnel_udp_survives_an_unavailable_interface_for_one_client() {
+    let target = echo_server().await;
+    let client = UdpSocket::bind((LOCAL, 0)).await.unwrap();
+    let source_port = client.local_addr().unwrap().port();
+    let (_, _, tunnel) = reserve().await;
+    let (_dir, _instance) = start(format!(
+        r#"
+rules:
+  - SRC-PORT,{source_port},DIRECT,interface=chimera-missing-egress-test-iface
+  - MATCH,DIRECT
+tunnels: ["tcp/udp,{LOCAL}:{tunnel},{LOCAL}:{target}"]
+"#
+    ))
+    .await;
+    wait_port_ready(tunnel).unwrap();
+    client.send_to(b"denied", (LOCAL, tunnel)).await.unwrap();
+    let mut reply = [0; 64];
+    assert!(
+        timeout(Duration::from_millis(400), client.recv_from(&mut reply))
+            .await
+            .is_err()
+    );
+    forwards(tunnel).await;
+}
+
 #[cfg(any(feature = "anytls", feature = "hysteria"))]
 async fn round_trip(protocol: &str, options: &str) {
     let target = echo_server().await;
@@ -204,7 +282,7 @@ async fn hysteria2_tcp_and_udp() {
 
 #[cfg(feature = "anytls")]
 #[tokio::test]
-async fn anytls_profile_and_session_reuse() {
+async fn anytls_profile_with_pool_enabled() {
     round_trip(
         "anytls",
         "udp: true\n    client-fingerprint: chrome\n    min-idle-session: 1",

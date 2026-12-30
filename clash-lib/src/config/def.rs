@@ -649,6 +649,9 @@ impl FromStr for Config {
         })?;
 
         Self::validate_privacy_fields(&val)?;
+        if let Some((field, message)) = Self::disabled_protocol(&val) {
+            return Err(Error::InvalidConfig(format!("{field}: {message}")));
+        }
 
         serde_path_to_error::deserialize(val).map_err(|error| {
             // Serde's default "invalid type" diagnostics may print the
@@ -682,6 +685,61 @@ impl FromStr for Config {
 }
 
 impl Config {
+    // Inspect merged YAML before serde drops disabled variants. Only known
+    // protocol names and schema paths are safe to expose in diagnostics.
+    pub(crate) fn disabled_protocol(value: &Value) -> Option<(String, String)> {
+        if !cfg!(feature = "plugin")
+            && value
+                .get("plugins")
+                .and_then(Value::as_mapping)
+                .is_some_and(|map| !map.is_empty())
+        {
+            return Some((
+                "plugins".into(),
+                "plugins require the 'plugin' feature".into(),
+            ));
+        }
+        for section in ["proxies", "listeners"] {
+            let Some(entries) = value.get(section).and_then(Value::as_sequence)
+            else {
+                continue;
+            };
+            for (index, entry) in entries.iter().enumerate() {
+                let Some(protocol) = entry.get("type").and_then(Value::as_str)
+                else {
+                    continue;
+                };
+                let feature = if section == "proxies" {
+                    super::internal::proxy::disabled_outbound_feature(protocol)
+                } else {
+                    match protocol {
+                        "hysteria2" if !cfg!(feature = "hysteria") => {
+                            Some("hysteria")
+                        }
+                        "anytls" if !cfg!(feature = "anytls") => Some("anytls"),
+                        "shadowsocks" if !cfg!(feature = "shadowsocks") => {
+                            Some("shadowsocks")
+                        }
+                        "http" if !cfg!(feature = "http_port") => Some("http_port"),
+                        "mixed" if !cfg!(feature = "mixed_port") => {
+                            Some("mixed_port")
+                        }
+                        "redir" if !cfg!(feature = "redir") => Some("redir"),
+                        "tproxy" if !cfg!(feature = "tproxy") => Some("tproxy"),
+                        _ => None,
+                    }
+                };
+                if let Some(feature) = feature {
+                    return Some((
+                        format!("{section}[{index}].type"),
+                        format!("{protocol} requires the '{feature}' feature"),
+                    ));
+                }
+            }
+        }
+        None
+    }
+
     /// Check the merged YAML before deserialization can discard unknown keys.
     pub(crate) fn validate_privacy_fields(val: &Value) -> Result<(), Error> {
         reject_unsupported_mihomo_privacy_fields(val)?;

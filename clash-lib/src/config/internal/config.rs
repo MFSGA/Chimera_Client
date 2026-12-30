@@ -262,20 +262,56 @@ impl Config {
                 "plugin `{name}` has the name of a built-in proxy type"
             )));
         }
-        #[cfg(feature = "plugin")]
+        #[cfg(any(
+            feature = "plugin",
+            feature = "tuic",
+            feature = "shadowquic",
+            feature = "naive",
+            feature = "tailscale",
+            feature = "onion"
+        ))]
         for proxy in self.proxies.values() {
-            use super::proxy::{OutboundProxyProtocol, builtin_types};
-            if let OutboundProxy::ProxyServer(OutboundProxyProtocol::Plugin(p)) =
-                proxy
-                && !self.plugins.contains_key(&p.plugin)
-            {
-                return Err(Error::InvalidConfig(format!(
-                    "proxy `{}` has unknown type `{}`: expected one of {} or a \
-                     type declared under `plugins`",
-                    p.name,
-                    p.plugin,
-                    builtin_types().join(", ")
-                )));
+            let OutboundProxy::ProxyServer(server) = proxy else {
+                continue;
+            };
+            match server {
+                #[cfg(feature = "tuic")]
+                OutboundProxyProtocol::Tuic(p) => super::proxy::reject_dialer(
+                    "tuic",
+                    p.common_opts.connect_via.as_deref(),
+                )?,
+                #[cfg(feature = "shadowquic")]
+                OutboundProxyProtocol::ShadowQuic(p) => super::proxy::reject_dialer(
+                    "shadowquic",
+                    p.common_opts.connect_via.as_deref(),
+                )?,
+                #[cfg(feature = "naive")]
+                OutboundProxyProtocol::Naive(p) => super::proxy::reject_dialer(
+                    "naive",
+                    p.common_opts.connect_via.as_deref(),
+                )?,
+                #[cfg(feature = "tailscale")]
+                OutboundProxyProtocol::Tailscale(p) => super::proxy::reject_dialer(
+                    "tailscale",
+                    p.connect_via.as_deref(),
+                )?,
+                #[cfg(feature = "onion")]
+                OutboundProxyProtocol::Tor(p) => {
+                    super::proxy::reject_dialer("tor", p.connect_via.as_deref())?
+                }
+                #[cfg(feature = "plugin")]
+                OutboundProxyProtocol::Plugin(p)
+                    if !self.plugins.contains_key(&p.plugin) =>
+                {
+                    return Err(Error::InvalidConfig(format!(
+                        "proxy `{}` has unknown type `{}`: expected one of {} or a \
+                         type declared under `plugins`",
+                        p.name,
+                        p.plugin,
+                        super::proxy::builtin_types().join(", ")
+                    )));
+                }
+                _ => {}
             }
         }
         #[cfg(not(feature = "plugin"))]
@@ -584,8 +620,6 @@ impl Config {
             if let super::listener::InboundOpts::Tunnel {
                 proxy: Some(name), ..
             } = opts
-                // Provider membership can change after the configuration loads.
-                && self.proxy_providers.is_empty()
                 && name != super::proxy::PROXY_GLOBAL
                 && !self.proxies.contains_key(name)
                 && !self.proxy_groups.contains_key(name)

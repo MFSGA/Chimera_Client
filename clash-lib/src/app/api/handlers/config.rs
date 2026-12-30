@@ -565,6 +565,14 @@ fn parse_config_definition(payload: &str) -> Result<def::Config, ValidationIssue
     })?;
     def::Config::validate_privacy_fields(&value)
         .map_err(|error| config_issue("privacy_field", &error))?;
+    if let Some((field, message)) = def::Config::disabled_protocol(&value) {
+        return Err(ValidationIssue {
+            code: "config_deserialization",
+            node: node_for_config_path(&value, &field),
+            field_path: Some(field),
+            message,
+        });
+    }
     let parsed: def::Config = serde_path_to_error::deserialize(value.clone())
         .map_err(|error| {
             let path = error.path().to_string();
@@ -869,14 +877,10 @@ async fn patch_configs(
         need_restart |= changed;
     }
 
-    if let Some(allow_lan) = payload.allow_lan
-        && allow_lan != inbound_manager.get_allow_lan().await
-    {
-        inbound_manager.set_allow_lan(allow_lan).await;
-    }
-
-    if let Some(mode) = payload.mode {
-        state.dispatcher.set_mode(mode).await;
+    // Restrict existing listeners immediately. Only widen access after all
+    // requested ports have bound, so a failed PATCH cannot open a listener.
+    if payload.allow_lan == Some(false) {
+        inbound_manager.set_allow_lan(false).await;
     }
 
     if need_restart && let Err(err) = inbound_manager.restart().await {
@@ -901,6 +905,14 @@ async fn patch_configs(
             format!("failed to apply inbound configuration: {err}"),
         )
             .into_response();
+    }
+
+    if payload.allow_lan == Some(true) {
+        inbound_manager.set_allow_lan(true).await;
+    }
+
+    if let Some(mode) = payload.mode {
+        state.dispatcher.set_mode(mode).await;
     }
 
     if let Some(log_level) = payload.log_level {
@@ -990,6 +1002,23 @@ mod tests {
         assert_eq!(error.field_path.as_deref(), Some("proxies[0].type"));
         assert_eq!(error.code, "config_deserialization");
         assert!(!error.message.is_empty());
+    }
+
+    #[cfg(not(feature = "onion"))]
+    #[test]
+    fn disabled_tor_reports_the_cargo_feature_after_yaml_merge() {
+        let payload = "template: &node {type: tor, password: private-value}\nproxies: [{name: edge, <<: *node}]";
+        let issue = parse_config_definition(payload).err().unwrap();
+        assert_eq!(issue.field_path.as_deref(), Some("proxies[0].type"));
+        assert_eq!(issue.node.as_deref(), Some("edge"));
+        assert_eq!(issue.message, "tor requires the 'onion' feature");
+        let error = crate::Config::Str(payload.into())
+            .try_parse()
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains(&issue.message));
+        assert!(!error.contains("private-value"));
     }
 
     #[test]

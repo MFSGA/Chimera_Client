@@ -332,6 +332,7 @@ impl Handler {
         self.outbound
             .get_or_dial(
                 sess.iface.as_ref(),
+                sess.so_mark,
                 // Wind reconnects by itself.
                 |_| true,
                 |retired| retired.ctx.token.cancel(),
@@ -604,7 +605,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(500)).await;
         let outbound = handler
             .outbound
-            .get(None)
+            .get(None, None)
             .expect("outbound must be initialized")
             .outbound;
         outbound
@@ -966,7 +967,7 @@ mod tests {
         // default 500ms backoff.
         let outbound = handler
             .outbound
-            .get(None)
+            .get(None, None)
             .expect("outbound must be initialized")
             .outbound;
         outbound
@@ -1061,7 +1062,7 @@ mod tests {
         let mut datagram = handler.connect_datagram(&udp_session, resolver).await?;
         let ctx = handler
             .outbound
-            .get(None)
+            .get(None, None)
             .context("TUIC outbound must be initialized")?
             .ctx;
 

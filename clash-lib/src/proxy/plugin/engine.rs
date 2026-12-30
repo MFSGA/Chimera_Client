@@ -17,7 +17,10 @@ use tokio::{
     io::{AsyncRead, ReadBuf},
     sync::{mpsc, oneshot},
 };
-use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
+use tokio_util::{
+    sync::{CancellationToken, WaitForCancellationFutureOwned},
+    task::AbortOnDropHandle,
+};
 use tracing::{debug, error, info, trace, warn};
 use wasmtime::{
     Config, Engine, ResourceLimiter, Store, UpdateDeadline,
@@ -77,6 +80,7 @@ pub(super) const MEMORY_LIMIT: usize = 512 << 20;
 const TABLE_LIMIT: usize = 64 * 1024;
 /// How often running guest code yields to other tasks.
 const EPOCH_TICK: Duration = Duration::from_millis(10);
+const START_TIMEOUT: Duration = Duration::from_secs(10);
 /// Largest UDP payload a plugin may pass to the host.
 const MAX_PACKET: usize = 65535;
 /// Longest host name a plugin may pass to the host.
@@ -584,8 +588,32 @@ pub struct Instance {
     usage: Arc<Usage>,
 }
 
+// Until the guest finishes initialization the caller owns the driver. A
+// timeout or cancellation must also stop a guest spinning in its constructor.
+async fn start_driver(
+    driver: impl std::future::Future<Output = ()> + Send + 'static,
+    ready: oneshot::Receiver<Result<bool, String>>,
+) -> Result<bool, String> {
+    let task = AbortOnDropHandle::new(tokio::spawn(driver));
+    let supports_udp = ready
+        .await
+        .map_err(|_| "plugin instance stopped during start".to_owned())??;
+    // The command channel and active connections now own the driver's lifetime.
+    drop(task.detach());
+    Ok(supports_udp)
+}
+
 impl Instance {
     pub async fn start(
+        plugin: &LoadedPlugin,
+        options: String,
+    ) -> Result<Self, String> {
+        tokio::time::timeout(START_TIMEOUT, Self::initialize(plugin, options))
+            .await
+            .map_err(|_| "plugin initialization timed out".to_owned())?
+    }
+
+    async fn initialize(
         plugin: &LoadedPlugin,
         options: String,
     ) -> Result<Self, String> {
@@ -632,7 +660,7 @@ impl Instance {
         let name = plugin.name.clone();
         let stopped = CancellationToken::new();
         let on_stop = stopped.clone().drop_guard();
-        tokio::spawn(async move {
+        let driver = async move {
             let _on_stop = on_stop;
             let res = store
                 .run_concurrent(async move |accessor| {
@@ -645,10 +673,8 @@ impl Instance {
                     error!(plugin = name, "plugin instance failed: {e:#}")
                 }
             }
-        });
-        let supports_udp = ready_rx
-            .await
-            .map_err(|_| "plugin instance stopped during start".to_owned())??;
+        };
+        let supports_udp = start_driver(driver, ready_rx).await?;
         usage.serving.store(true, Ordering::Relaxed);
         Ok(Self {
             commands,
@@ -855,4 +881,39 @@ async fn drive(
     drop(live);
     let _ = idle.recv().await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_or_timed_out_startup_releases_the_driver() {
+        for cancel in [true, false] {
+            let stopped = CancellationToken::new();
+            let guard = stopped.clone().drop_guard();
+            let (ready_tx, ready_rx) = oneshot::channel();
+            let startup = start_driver(
+                async move {
+                    let _owned = (guard, ready_tx);
+                    std::future::pending::<()>().await;
+                },
+                ready_rx,
+            );
+            if cancel {
+                let mut startup = Box::pin(startup);
+                assert!(futures::poll!(&mut startup).is_pending());
+                drop(startup);
+            } else {
+                assert!(tokio::time::timeout(START_TIMEOUT, startup).await.is_err());
+            }
+            tokio::time::timeout(Duration::from_secs(1), stopped.cancelled())
+                .await
+                .expect("driver survived cancelled initialization");
+        }
+
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let driver = async move { ready_tx.send(Ok(true)).unwrap() };
+        assert_eq!(start_driver(driver, ready_rx).await, Ok(true));
+    }
 }

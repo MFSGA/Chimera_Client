@@ -84,9 +84,16 @@ impl Transport for Client {
             }
         });
 
-        let recv_stream = resp.await.map_err(h2_io_error)?.into_body();
+        let response = resp.await.map_err(h2_io_error)?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(io::Error::other(format!("h2 tunnel rejected: {status}")));
+        }
 
-        Ok(Box::new(Http2Stream::new(recv_stream, send_stream)))
+        Ok(Box::new(Http2Stream::new(
+            response.into_body(),
+            send_stream,
+        )))
     }
 }
 
@@ -269,6 +276,40 @@ mod tests {
         let (server_body, server_send) = server.await.unwrap();
         let recv = resp.await.unwrap().into_body();
         (Http2Stream::new(recv, send), server_body, server_send)
+    }
+
+    #[tokio::test]
+    async fn rejected_tunnel_exposes_no_stream_or_proxy_payload()
+    -> anyhow::Result<()> {
+        let (client_io, server_io) = tokio::io::duplex(4096);
+        let server = tokio::spawn(async move {
+            let mut conn = h2::server::handshake(server_io).await.unwrap();
+            let (req, mut respond) = conn.accept().await.unwrap().unwrap();
+            let response = http::Response::builder().status(403).body(()).unwrap();
+            respond.send_response(response, true).unwrap();
+            tokio::spawn(async move { while conn.accept().await.is_some() {} });
+            let mut body = req.into_body();
+            while let Some(Ok(bytes)) = body.data().await {
+                assert!(bytes.is_empty());
+            }
+        });
+
+        let client = Client::new(
+            vec!["example.com".into()],
+            HashMap::new(),
+            http::Method::PUT,
+            "/".try_into()?,
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let err =
+                client.proxy_stream(Box::new(client_io)).await.err().expect(
+                    "a rejected request must fail before the proxy handshake",
+                );
+            assert!(err.to_string().contains("403"), "{err}");
+            server.await.unwrap();
+        })
+        .await?;
+        Ok(())
     }
 
     #[tokio::test]

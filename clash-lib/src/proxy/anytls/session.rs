@@ -32,14 +32,15 @@ use super::{
     padding::{Chunk, PaddingScheme},
 };
 use crate::{
+    common::io::Guarded,
     proxy::{AnyStream, utils::NetworkPoolContext},
     session::SocksAddr,
 };
 
 /// How long a reused session may take to acknowledge a stream.
 const SYNACK_TIMEOUT: Duration = Duration::from_secs(5);
-/// How long a send may go on after the peer has ended its stream, and how long
-/// a stream may hold up the others.
+/// How long a send may go on after either endpoint ends its stream, and how
+/// long a stream may hold up the others.
 const STALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The scheme for new sessions. The server may replace it.
@@ -120,6 +121,8 @@ struct StreamSlot {
     /// The peer has reacted to the stream.
     answered: Arc<AtomicBool>,
     done: CancellationToken,
+    /// Also signals local drop, so a pending send can drain with a deadline.
+    app_dropped: CancellationToken,
 }
 
 struct Shared {
@@ -189,16 +192,20 @@ impl Shared {
     fn add_stream(
         &self,
         id: u32,
-    ) -> (DuplexStream, ReadHalf<DuplexStream>, StreamSlot) {
+    ) -> (AnyStream, ReadHalf<DuplexStream>, StreamSlot) {
         let (app, relay) = tokio::io::duplex(super::Handler::DUPLEX_BUFFER_SIZE);
         let (relay_read, relay_write) = tokio::io::split(relay);
+        let done = self.closed.child_token();
+        let app_dropped = done.child_token();
+        let app = Guarded::new(app, app_dropped.clone().drop_guard());
         let slot = StreamSlot {
             app: Arc::new(AsyncMutex::new(relay_write)),
             answered: Default::default(),
-            done: self.closed.child_token(),
+            done,
+            app_dropped,
         };
         self.streams().insert(id, slot.clone());
-        (app, relay_read, slot)
+        (Box::new(app), relay_read, slot)
     }
 
     fn streams(&self) -> MutexGuard<'_, HashMap<u32, StreamSlot>> {
@@ -374,7 +381,7 @@ impl Shared {
                     }
                     shared.end_stream(id);
                 });
-                return Ok(accept(Box::new(app)));
+                return Ok(accept(app));
             }
             _ => {}
         }
@@ -393,7 +400,8 @@ impl Shared {
             self.send_within(STALL_TIMEOUT, &encode_frame(CMD_SYNACK, id, &[])?)
                 .await?;
         }
-        self.forward(id, relay_read, slot.done).await
+        self.forward(id, relay_read, slot.done, slot.app_dropped)
+            .await
     }
 
     /// Waits for the app, as the protocol has no flow control per stream. Ends
@@ -437,6 +445,7 @@ impl Shared {
         id: u32,
         mut app: ReadHalf<DuplexStream>,
         done: CancellationToken,
+        app_dropped: CancellationToken,
     ) -> io::Result<()> {
         // The header goes in front of the payload, to avoid a copy.
         let mut buf =
@@ -448,11 +457,14 @@ impl Shared {
                 result = app.read(&mut buf[FRAME_HEADER_LEN..]) => result?,
             };
             if n == 0 {
-                return self.send_for(&done, &encode_frame(CMD_FIN, id, &[])?).await;
+                return self
+                    .send_within(STALL_TIMEOUT, &encode_frame(CMD_FIN, id, &[])?)
+                    .await;
             }
             // n <= super::Handler::RELAY_BUFFER_SIZE <= u16::MAX
             put_frame_header(&mut &mut buf[..], CMD_PSH, id, n as u16);
-            self.send_for(&done, &buf[..FRAME_HEADER_LEN + n]).await?;
+            self.send_for(&app_dropped, &buf[..FRAME_HEADER_LEN + n])
+                .await?;
         }
     }
 }
@@ -549,7 +561,14 @@ impl Session {
         let shared = self.shared.clone();
         let id = self.next_stream.fetch_add(1, Ordering::Relaxed);
         let (app, relay_read, slot) = shared.add_stream(id);
-        let StreamSlot { answered, done, .. } = slot;
+        let StreamSlot {
+            answered,
+            done,
+            app_dropped,
+            ..
+        } = slot;
+        // Cancellation may leave a partial frame on the wire.
+        let opening = shared.closed.clone().drop_guard();
 
         let mut frames = BytesMut::new();
         if id == 1 {
@@ -569,6 +588,7 @@ impl Session {
         // The first stream follows a handshake, so the server is there.
         let expect_ack = id > 1 && self.is_reusable();
         shared.send_within(SYNACK_TIMEOUT, &frames).await?;
+        opening.disarm();
 
         tokio::spawn(async move {
             let ack_timeout = async {
@@ -581,7 +601,7 @@ impl Session {
                 std::future::pending().await
             };
             tokio::select! {
-                result = shared.forward(id, relay_read, done) => {
+                result = shared.forward(id, relay_read, done, app_dropped) => {
                     if let Err(err) = result {
                         debug!("anytls {} stream {id}: {err}", shared.name);
                     }
@@ -599,7 +619,7 @@ impl Session {
             on_end(self);
         });
 
-        Ok(Box::new(app))
+        Ok(app)
     }
 }
 
@@ -872,6 +892,41 @@ pub(super) mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn dropping_the_local_stream_bounds_stalled_writes() -> anyhow::Result<()>
+    {
+        let (client, _server) = duplex(256);
+        let session = Session::connect(
+            "test",
+            Box::new(client),
+            "secret",
+            no_padding(),
+            NetworkPoolContext::default(),
+        )
+        .await?;
+        let mut stream = session.clone().open_stream(&destination()?, drop).await?;
+        stream.write_all(&[0; 1024]).await?;
+        tokio::task::yield_now().await;
+        drop(stream);
+        tokio::time::timeout(STALL_TIMEOUT * 2, session.closed()).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dropping_stream_flushes_buffered_payload_before_fin()
+    -> anyhow::Result<()> {
+        let (session, mut server) = connected().await?;
+        let (mut stream, id) = open(&session, &mut server).await?;
+        stream.write_all(b"last").await?;
+        drop(stream);
+        assert_eq!(
+            next_frame(&mut server).await?,
+            (CMD_PSH, id, b"last".to_vec())
+        );
+        assert_eq!(next_frame(&mut server).await?, (CMD_FIN, id, vec![]));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn heartbeat_replies_do_not_pile_up() -> anyhow::Result<()> {
         let (client, mut server) = duplex(64);
         let _session = Session::connect(
@@ -918,19 +973,21 @@ pub(super) mod tests {
 
     /// Serves one end of a connection. Streams echo what follows the
     /// destination.
+    pub(in super::super) async fn serve_echo(server: AnyStream) {
+        serve("test", server, |mut stream| {
+            tokio::spawn(async move {
+                SocksAddr::read_from(&mut stream).await?;
+                let (mut read, mut write) = tokio::io::split(stream);
+                tokio::io::copy(&mut read, &mut write).await
+            });
+            true
+        })
+        .await;
+    }
+
     fn echo_server() -> DuplexStream {
         let (client, server) = duplex(1 << 20);
-        tokio::spawn(async move {
-            serve("test", Box::new(server), |mut stream| {
-                tokio::spawn(async move {
-                    SocksAddr::read_from(&mut stream).await?;
-                    let (mut read, mut write) = tokio::io::split(stream);
-                    tokio::io::copy(&mut read, &mut write).await
-                });
-                true
-            })
-            .await;
-        });
+        tokio::spawn(serve_echo(Box::new(server)));
         client
     }
 

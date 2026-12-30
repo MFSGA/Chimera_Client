@@ -5,7 +5,7 @@ use wind_naive::NaiveOutboundOpts;
 use crate::{
     Error,
     common::tls::{is_inline_pem, read_pem},
-    config::internal::proxy::OutboundNaive,
+    config::internal::proxy::{OutboundNaive, reject_dialer},
     proxy::naive::{Handler, HandlerOptions},
 };
 
@@ -55,11 +55,7 @@ impl TryFrom<&OutboundNaive> for Handler {
     fn try_from(config: &OutboundNaive) -> Result<Self, Self::Error> {
         let invalid =
             |message: &str| Error::InvalidConfig(format!("naive: {message}"));
-        if config.common_opts.connect_via.is_some() {
-            return Err(invalid(
-                "connect-via/dialer-proxy is not supported by Cronet",
-            ));
-        }
+        reject_dialer("naive", config.common_opts.connect_via.as_deref())?;
         if config.skip_cert_verify == Some(true) {
             return Err(invalid("skip-cert-verify is not supported; use ca-cert"));
         }

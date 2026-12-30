@@ -1,5 +1,5 @@
 use crate::{
-    config::internal::proxy::OutboundTailscale,
+    config::internal::proxy::{OutboundTailscale, reject_dialer},
     proxy::tailscale::{Handler, HandlerOptions},
 };
 
@@ -7,6 +7,7 @@ impl TryFrom<OutboundTailscale> for Handler {
     type Error = crate::Error;
 
     fn try_from(value: OutboundTailscale) -> Result<Self, Self::Error> {
+        reject_dialer("tailscale", value.connect_via.as_deref())?;
         Ok(Handler::new(HandlerOptions {
             name: value.name,
             state_dir: value.state_dir,

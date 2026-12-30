@@ -5,7 +5,7 @@ use shadowquic::config::{
 };
 
 use crate::{
-    config::proxy::OutboundShadowQuic,
+    config::proxy::{OutboundShadowQuic, reject_dialer},
     proxy::shadowquic::{Handler, HandlerOptions},
     session::SocksAddr,
 };
@@ -22,6 +22,7 @@ impl TryFrom<&OutboundShadowQuic> for Handler {
     type Error = crate::Error;
 
     fn try_from(s: &OutboundShadowQuic) -> Result<Self, Self::Error> {
+        reject_dialer("shadowquic", s.common_opts.connect_via.as_deref())?;
         Ok(Handler::new(
             s.common_opts.name.clone(),
             HandlerOptions {

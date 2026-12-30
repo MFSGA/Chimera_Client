@@ -318,24 +318,36 @@ async fn get_runtime_config(api_port: u16) -> io::Result<serde_json::Value> {
     })
 }
 
-async fn patch_allow_lan(api_port: u16, allow_lan: bool) -> io::Result<()> {
+async fn update_configs(
+    api_port: u16,
+    method: http::Method,
+    payload: serde_json::Value,
+) -> io::Result<http::StatusCode> {
     let url = format!("http://127.0.0.1:{api_port}/configs");
     let request = hyper::Request::builder()
         .uri(&url)
-        .method(http::Method::PATCH)
+        .method(method)
         .header(
             hyper::header::AUTHORIZATION,
             format!("Bearer {TEST_SECRET}"),
         )
         .header(hyper::header::CONTENT_TYPE, "application/json")
-        .body(format!("{{\"allow-lan\":{allow_lan}}}"))
-        .expect("failed to build PATCH /configs request");
-    let response =
-        send_http_request::<String>(url.parse().unwrap(), request).await?;
-    if response.status() != http::StatusCode::ACCEPTED {
+        .body(payload.to_string())
+        .expect("failed to build /configs request");
+    let response = send_http_request(url.parse().unwrap(), request).await?;
+    Ok(response.status())
+}
+
+async fn patch_allow_lan(api_port: u16, allow_lan: bool) -> io::Result<()> {
+    let status = update_configs(
+        api_port,
+        http::Method::PATCH,
+        serde_json::json!({"allow-lan": allow_lan}),
+    )
+    .await?;
+    if status != http::StatusCode::ACCEPTED {
         return Err(io::Error::other(format!(
-            "PATCH /configs returned {}",
-            response.status()
+            "PATCH /configs returned {status}"
         )));
     }
     Ok(())
@@ -484,27 +496,7 @@ async fn runtime_allow_lan_toggle_changes_access_policy() {
         )
         .expect("failed to start Chimera for LAN toggle test");
 
-        // macOS cannot bind the secondary loopback alias used on Windows and
-        // Linux. Find an interface reachable from loopback instead.
-        #[cfg(target_os = "macos")]
-        let (proxy_addr, simulated_remote) = {
-            let simulated_remote = Ipv4Addr::LOCALHOST;
-            let listen_ip = find_reachable_lan_ip_from_source(
-                socks_port,
-                simulated_remote,
-            )
-            .await
-            .expect("LAN toggle test requires an interface reachable from loopback");
-            (
-                SocketAddr::new(IpAddr::V4(listen_ip), socks_port),
-                simulated_remote,
-            )
-        };
-        #[cfg(not(target_os = "macos"))]
-        let (proxy_addr, simulated_remote) = (
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), socks_port),
-            Ipv4Addr::new(127, 0, 0, 2),
-        );
+        let (proxy_addr, simulated_remote) = remote_source_for(socks_port).await;
         let denied =
             open_socks_tunnel(proxy_addr, echo_addr, Some(simulated_remote)).await;
         assert!(
@@ -531,4 +523,129 @@ async fn runtime_allow_lan_toggle_changes_access_policy() {
 
     echo_task.abort();
     let _ = std::fs::remove_file(config_path);
+}
+
+async fn remote_source_for(port: u16) -> (SocketAddr, Ipv4Addr) {
+    // macOS cannot bind the secondary loopback alias used on Windows and
+    // Linux. Find an interface reachable from loopback instead.
+    #[cfg(target_os = "macos")]
+    let (proxy_addr, simulated_remote) = {
+        let simulated_remote = Ipv4Addr::LOCALHOST;
+        let listen_ip = find_reachable_lan_ip_from_source(port, simulated_remote)
+            .await
+            .expect("LAN toggle test requires an interface reachable from loopback");
+        (
+            SocketAddr::new(IpAddr::V4(listen_ip), port),
+            simulated_remote,
+        )
+    };
+    #[cfg(not(target_os = "macos"))]
+    let (proxy_addr, simulated_remote) = (
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
+        Ipv4Addr::new(127, 0, 0, 2),
+    );
+    (proxy_addr, simulated_remote)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial]
+async fn tunnel_and_socks_keep_separate_lan_policies_until_explicit_patch() {
+    let [api_port, socks_port, tunnel_port, _] = available_listener_ports();
+    let (echo_addr, echo_task) = spawn_echo_server().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let config = format!(
+        r#"
+mmdb: null
+mode: direct
+bind-address: 0.0.0.0
+allow-lan: false
+socks-port: {socks_port}
+external-controller: 127.0.0.1:{api_port}
+secret: {TEST_SECRET}
+listeners:
+  - name: lan-tunnel
+    type: tunnel
+    listen: 0.0.0.0
+    port: {tunnel_port}
+    allow-lan: true
+    network: [tcp]
+    target: "{echo_addr}"
+"#
+    );
+    let _instance = ClashInstance::start(
+        Options {
+            config: Config::Str(config.clone()),
+            cwd: Some(dir.path().to_string_lossy().into_owned()),
+            rt: None,
+            log_file: None,
+            config_path: None,
+        },
+        vec![api_port, socks_port, tunnel_port],
+    )
+    .unwrap();
+
+    let (socks, source) = remote_source_for(socks_port).await;
+    let tunnel = SocketAddr::new(socks.ip(), tunnel_port);
+    let check_mixed_policy = async || {
+        let local_socks = SocketAddr::from((Ipv4Addr::LOCALHOST, socks_port));
+        let local = open_socks_tunnel(local_socks, echo_addr, None)
+            .await
+            .unwrap();
+        assert_echo(local, b"local SOCKS").await.unwrap();
+        assert!(
+            open_socks_tunnel(socks, echo_addr, Some(source))
+                .await
+                .is_err()
+        );
+        let client = connect_tcp(tunnel, Some(source)).await.unwrap();
+        assert_echo(client, b"listener allows LAN").await.unwrap();
+        assert_eq!(
+            get_runtime_config(api_port).await.unwrap()["allow-lan"],
+            true
+        );
+    };
+    check_mixed_policy().await;
+
+    let occupied = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+    let status = update_configs(
+        api_port,
+        http::Method::PATCH,
+        serde_json::json!({
+            "socks-port": occupied.local_addr().unwrap().port(),
+            "allow-lan": true,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, http::StatusCode::INTERNAL_SERVER_ERROR);
+    check_mixed_policy().await;
+
+    patch_allow_lan(api_port, true).await.unwrap();
+    let client = open_socks_tunnel(socks, echo_addr, Some(source))
+        .await
+        .unwrap();
+    assert_echo(client, b"all listeners allow LAN")
+        .await
+        .unwrap();
+
+    patch_allow_lan(api_port, false).await.unwrap();
+    assert!(
+        open_socks_tunnel(socks, echo_addr, Some(source))
+            .await
+            .is_err()
+    );
+    if let Ok(client) = connect_tcp(tunnel, Some(source)).await {
+        assert!(assert_echo(client, b"denied").await.is_err());
+    }
+
+    let status = update_configs(
+        api_port,
+        http::Method::PUT,
+        serde_json::json!({"payload": config}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, http::StatusCode::NO_CONTENT);
+    check_mixed_policy().await;
+    echo_task.abort();
 }

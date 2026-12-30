@@ -1,4 +1,10 @@
-#[cfg(any(feature = "anytls", feature = "aws-lc-rs", feature = "ring"))]
+#[cfg(any(
+    feature = "anytls",
+    feature = "hysteria",
+    feature = "tuic",
+    feature = "aws-lc-rs",
+    feature = "ring"
+))]
 use rustls::pki_types::CertificateDer;
 #[cfg(any(feature = "anytls", feature = "tuic", feature = "hysteria"))]
 use rustls::pki_types::PrivateKeyDer;
@@ -8,7 +14,13 @@ use rustls::{
     RootCertStore,
     client::{WebPkiServerVerifier, danger::ServerCertVerifier},
 };
-#[cfg(any(feature = "anytls", feature = "aws-lc-rs", feature = "ring"))]
+#[cfg(any(
+    feature = "anytls",
+    feature = "hysteria",
+    feature = "tuic",
+    feature = "aws-lc-rs",
+    feature = "ring"
+))]
 use tracing::warn;
 
 use std::sync::{Arc, LazyLock};

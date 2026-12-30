@@ -119,28 +119,41 @@ impl serde::Serialize for OutboundProxyProtocol {
     }
 }
 
-/// The `type` values handled by built-in protocols in this build.
+// Keep capability reporting and disabled-feature diagnostics in sync.
+// Each tuple contains the YAML type, Cargo feature, and build availability.
+pub(crate) const OPTIONAL_OUTBOUNDS: &[(&str, &str, bool)] = &[
+    ("ss", "shadowsocks", cfg!(feature = "shadowsocks")),
+    ("anytls", "anytls", cfg!(feature = "anytls")),
+    ("wireguard", "wireguard", cfg!(feature = "wireguard")),
+    ("trojan", "trojan", cfg!(feature = "trojan")),
+    ("hysteria2", "hysteria", cfg!(feature = "hysteria")),
+    ("vmess", "vmess", cfg!(feature = "vmess")),
+    ("tuic", "tuic", cfg!(feature = "tuic")),
+    ("ssh", "ssh", cfg!(feature = "ssh")),
+    ("shadowquic", "shadowquic", cfg!(feature = "shadowquic")),
+    ("tailscale", "tailscale", cfg!(feature = "tailscale")),
+    ("tor", "onion", cfg!(feature = "onion")),
+    ("naive", "naive", cfg!(feature = "naive")),
+];
+
+pub(crate) fn disabled_outbound_feature(protocol: &str) -> Option<&'static str> {
+    OPTIONAL_OUTBOUNDS
+        .iter()
+        .find_map(|&(name, feature, enabled)| {
+            (!enabled && name == protocol).then_some(feature)
+        })
+}
+
+/// All reserved protocol names, including features omitted from this build.
 #[cfg(feature = "plugin")]
 pub fn builtin_types() -> &'static [&'static str] {
-    // Reserve disabled protocols, too. A plugin cannot take over their YAML.
-    &[
-        "direct",
-        "reject",
-        "ss",
-        "socks5",
-        "anytls",
-        "vless",
-        "wireguard",
-        "trojan",
-        "hysteria2",
-        "vmess",
-        "tuic",
-        "ssh",
-        "shadowquic",
-        "tailscale",
-        "tor",
-        "naive",
-    ]
+    static TYPES: std::sync::LazyLock<Vec<&str>> = std::sync::LazyLock::new(|| {
+        ["direct", "reject", "socks5", "vless"]
+            .into_iter()
+            .chain(OPTIONAL_OUTBOUNDS.iter().map(|entry| entry.0))
+            .collect()
+    });
+    &TYPES
 }
 
 #[cfg(feature = "plugin")]
@@ -326,9 +339,9 @@ impl OutboundProxyProtocol {
                 p.common_opts.connect_via.as_deref()
             }
             #[cfg(feature = "tailscale")]
-            OutboundProxyProtocol::Tailscale(_) => None,
+            OutboundProxyProtocol::Tailscale(p) => p.connect_via.as_deref(),
             #[cfg(feature = "onion")]
-            OutboundProxyProtocol::Tor(_) => None,
+            OutboundProxyProtocol::Tor(p) => p.connect_via.as_deref(),
             #[cfg(feature = "naive")]
             OutboundProxyProtocol::Naive(p) => p.common_opts.connect_via.as_deref(),
             #[cfg(feature = "plugin")]
@@ -403,6 +416,8 @@ pub struct OutboundVmess {
 #[serde(rename_all = "kebab-case")]
 pub struct OutboundTor {
     pub name: String,
+    #[serde(alias = "dialer-proxy", skip_serializing_if = "Option::is_none")]
+    pub connect_via: Option<String>,
     pub interface: Option<String>,
     pub routing_mark: Option<u32>,
 }
@@ -513,6 +528,8 @@ pub struct OutboundSsh {
 #[serde(rename_all = "kebab-case")]
 pub struct OutboundTailscale {
     pub name: String,
+    #[serde(alias = "dialer-proxy", skip_serializing_if = "Option::is_none")]
+    pub connect_via: Option<String>,
     pub state_dir: Option<String>,
     pub auth_key: Option<String>,
     pub hostname: Option<String>,
@@ -570,6 +587,13 @@ impl TryFrom<HashMap<String, Value>> for OutboundProxyProtocol {
     type Error = crate::Error;
 
     fn try_from(mapping: HashMap<String, Value>) -> Result<Self, Self::Error> {
+        if let Some(protocol) = mapping.get("type").and_then(Value::as_str)
+            && let Some(feature) = disabled_outbound_feature(protocol)
+        {
+            return Err(Error::InvalidConfig(format!(
+                "{protocol} requires the '{feature}' feature"
+            )));
+        }
         let name = mapping
             .get("name")
             .and_then(|x| x.as_str())
@@ -790,6 +814,25 @@ pub struct CommonConfigOptions {
     /// nothing
     #[serde(alias = "dialer-proxy")]
     pub connect_via: Option<String>,
+}
+
+#[cfg(any(
+    feature = "tuic",
+    feature = "shadowquic",
+    feature = "naive",
+    feature = "tailscale",
+    feature = "onion"
+))]
+pub(crate) fn reject_dialer(
+    protocol: &str,
+    connect_via: Option<&str>,
+) -> Result<(), Error> {
+    if connect_via.is_some() {
+        return Err(Error::InvalidConfig(format!(
+            "{protocol}: connect-via/dialer-proxy is not supported"
+        )));
+    }
+    Ok(())
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Default, Clone)]

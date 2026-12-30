@@ -17,34 +17,9 @@ struct Platform {
 }
 
 pub async fn get() -> Json<Capabilities> {
-    #[allow(unused_mut)]
-    let mut outbound_protocols = vec!["direct", "reject", "socks5", "vless"];
-    #[cfg(feature = "shadowsocks")]
-    outbound_protocols.push("ss");
-    #[cfg(feature = "anytls")]
-    outbound_protocols.push("anytls");
-    #[cfg(feature = "wireguard")]
-    outbound_protocols.push("wireguard");
-    #[cfg(feature = "trojan")]
-    outbound_protocols.push("trojan");
-    #[cfg(feature = "hysteria")]
-    outbound_protocols.push("hysteria2");
-    #[cfg(feature = "vmess")]
-    outbound_protocols.push("vmess");
-    #[cfg(feature = "tuic")]
-    outbound_protocols.push("tuic");
-    #[cfg(feature = "ssh")]
-    outbound_protocols.push("ssh");
-    #[cfg(feature = "shadowquic")]
-    outbound_protocols.push("shadowquic");
-    #[cfg(feature = "tailscale")]
-    outbound_protocols.push("tailscale");
-    #[cfg(feature = "onion")]
-    outbound_protocols.push("tor");
-    #[cfg(feature = "naive")]
-    outbound_protocols.push("naive");
+    use crate::config::internal::proxy::OPTIONAL_OUTBOUNDS;
 
-    #[allow(unused_mut)]
+    let mut outbound_protocols = vec!["direct", "reject", "socks5", "vless"];
     let mut features = Vec::new();
     macro_rules! add_feature {
         ($feature:literal, $name:literal) => {
@@ -57,18 +32,12 @@ pub async fn get() -> Json<Capabilities> {
     add_feature!("aws-lc-rs", "aws-lc-rs");
     add_feature!("ring", "ring");
     add_feature!("ws", "ws");
-    add_feature!("anytls", "anytls");
-    add_feature!("shadowsocks", "shadowsocks");
-    add_feature!("wireguard", "wireguard");
-    add_feature!("trojan", "trojan");
-    add_feature!("hysteria", "hysteria");
-    add_feature!("vmess", "vmess");
-    add_feature!("tuic", "tuic");
-    add_feature!("ssh", "ssh");
-    add_feature!("shadowquic", "shadowquic");
-    add_feature!("tailscale", "tailscale");
-    add_feature!("onion", "onion");
-    add_feature!("naive", "naive");
+    for &(protocol, feature, enabled) in OPTIONAL_OUTBOUNDS {
+        if enabled {
+            outbound_protocols.push(protocol);
+            features.push(feature);
+        }
+    }
     add_feature!("plugin", "plugin");
 
     add_feature!("tun", "tun");

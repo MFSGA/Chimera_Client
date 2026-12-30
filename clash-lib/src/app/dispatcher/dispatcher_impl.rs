@@ -1492,6 +1492,9 @@ impl Dispatcher {
 
         let s = sess.clone();
         let ss = sess.clone();
+        // A UDP tunnel dispatches its entire listening socket here. A failure
+        // for one source must not end the listener for all other clients.
+        let shared_tunnel = sess.typ == crate::session::Type::Tunnel;
         let mut t1 = tokio::spawn(async move {
             let mut pending_retry = None;
             let mut stale_retries = 0;
@@ -1523,8 +1526,11 @@ impl Dispatcher {
                 {
                     warn!(
                         destination = %packet.dst_addr,
-                        "ending UDP association because IPv6 is disabled"
+                        "dropping UDP packet because IPv6 is disabled"
                     );
+                    if shared_tunnel {
+                        continue;
+                    }
                     break;
                 }
 
@@ -1642,7 +1648,10 @@ impl Dispatcher {
                         ),
                     )
                     .await;
-                    warn!(error = %err, "rule-selected interface unavailable; ending UDP association");
+                    warn!(error = %err, "dropping UDP packet because the rule-selected interface is unavailable");
+                    if shared_tunnel {
+                        continue;
+                    }
                     break;
                 }
 
@@ -2044,6 +2053,9 @@ impl Dispatcher {
                         error = %planning_error,
                         "dropping UDP packet because required network path is unavailable"
                     );
+                    if shared_tunnel {
+                        continue;
+                    }
                     // A hard interface requirement is a property of the UDP
                     // association, not just this datagram. End that
                     // association so later packets cannot look like a live

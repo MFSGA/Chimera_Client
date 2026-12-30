@@ -212,6 +212,18 @@ impl ProxySetProvider {
                 Error::InvalidConfig(format!("{parser_name}: proxies is empty"))
             })?;
             let declared_count = proxies.len();
+            // Check before deserialization: some types discard unknown fields,
+            // and a duplicate alias could otherwise be skipped as a parse error.
+            if proxies.iter().any(|node| {
+                ["connect-via", "dialer-proxy"]
+                    .iter()
+                    .any(|&key| node.get(key).is_some_and(|value| !value.is_null()))
+            }) {
+                return Err(Error::InvalidConfig(format!(
+                    "{parser_name}: connect-via/dialer-proxy is only supported in the main configuration"
+                ))
+                .into());
+            }
 
             let accepted: Vec<AnyOutboundHandler> = proxies
                 .into_iter()
@@ -1945,6 +1957,43 @@ proxies:
             .await
             .expect("legacy mode still allows domain downlinks");
         assert_eq!(provider.proxies().await[0].name(), "leaking-xhttp");
+    }
+
+    #[tokio::test]
+    async fn provider_dialer_cannot_be_silently_replaced_by_direct() {
+        for content in [
+            br#"
+proxies:
+  - {name: usable, type: socks5, server: localhost, port: 1080}
+  - {name: chained, type: socks5, server: localhost, port: 1081, dialer-proxy: REJECT}
+"#.as_slice(),
+            br#"
+proxies:
+  - {name: usable, type: socks5, server: localhost, port: 1080}
+  - {name: chained, type: direct, connect-via: REJECT}
+"#.as_slice(),
+            br#"
+proxies:
+  - {name: usable, type: socks5, server: localhost, port: 1080}
+  - {name: chained, type: socks5, server: localhost, port: 1081, connect-via: DIRECT, dialer-proxy: REJECT}
+"#.as_slice(),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("nodes.yaml");
+            let provider =
+                provider_with_refresh(path.to_string_lossy().into_owned(), content);
+            provider.initialize().await.unwrap();
+            let before = provider.strict_content_snapshot().await.unwrap();
+            let error = provider
+                .update()
+                .await
+                .expect_err("unsupported provider dialer");
+            assert!(error.to_string().contains("dialer-proxy"), "{error}");
+            let after = provider.strict_content_snapshot().await.unwrap();
+            assert_eq!(after.revision, before.revision);
+            assert!(Arc::ptr_eq(&before.proxies[0], &after.proxies[0]));
+            assert_eq!(std::fs::read(&path).unwrap(), VALID);
+        }
     }
 
     #[tokio::test]

@@ -181,6 +181,7 @@ impl Handler {
         self.conn
             .get_or_dial(
                 iface,
+                sess.so_mark,
                 |c| c.connection.close_reason().is_none(),
                 |retired| {
                     retired
@@ -188,7 +189,8 @@ impl Handler {
                         .close(0u32.into(), b"outbound interface gone")
                 },
                 || async {
-                    let last_peer = self.conn.get(iface).map(|c| c.peer);
+                    let last_peer =
+                        self.conn.get(iface, sess.so_mark).map(|c| c.peer);
                     let peer = self
                         .resolve_peer(resolver, last_peer)
                         .await

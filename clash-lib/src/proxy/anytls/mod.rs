@@ -617,6 +617,60 @@ mod tests {
         })
     }
 
+    #[tokio::test]
+    async fn handler_reuses_one_tcp_connection_for_two_v2_streams()
+    -> anyhow::Result<()> {
+        use crate::app::dns::MockClashResolver;
+        use std::time::Duration;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let mut handler =
+            make_handler(true, false).with_pool(PoolOptions::default());
+        handler.opts.port = listener.local_addr()?.port();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await?;
+            // A second dial would now fail, even if it used the same address.
+            drop(listener);
+            let mut hash = [0; 32];
+            socket.read_exact(&mut hash).await?;
+            assert_eq!(&hash, Sha256::digest(b"secret").as_slice());
+            let padding = socket.read_u16().await?;
+            socket.read_exact(&mut vec![0; padding as usize]).await?;
+            session::tests::serve_echo(Box::new(socket)).await;
+            io::Result::Ok(())
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for port in [80, 443] {
+                let sess = Session {
+                    destination: SocksAddr::try_from((
+                        "example.org".to_owned(),
+                        port,
+                    ))?,
+                    ..Default::default()
+                };
+                let (mut stream, _) = handler
+                    .open_with_connector(
+                        &sess,
+                        Arc::new(MockClashResolver::new()),
+                        GLOBAL_DIRECT_CONNECTOR.as_ref(),
+                    )
+                    .await?;
+                stream.write_u16(port).await?;
+                assert_eq!(stream.read_u16().await?, port);
+                drop(stream);
+                while handler.pool.as_ref().unwrap().load().len() == 0 {
+                    tokio::task::yield_now().await;
+                }
+            }
+            assert_eq!(handler.reset_connection_pool().await?, 1);
+            server.await??;
+            anyhow::Ok(())
+        })
+        .await??;
+        Ok(())
+    }
+
     async fn read_frame_raw(
         r: &mut (impl AsyncReadExt + Unpin),
     ) -> (u8, u32, Vec<u8>) {

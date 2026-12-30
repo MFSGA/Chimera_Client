@@ -1870,6 +1870,7 @@ impl<T: ReadExactBase> ReadExt for T {
 }
 
 #[cfg(any(
+    feature = "anytls",
     feature = "tuic",
     feature = "shadowquic",
     feature = "tailscale",
@@ -1877,6 +1878,7 @@ impl<T: ReadExactBase> ReadExt for T {
 ))]
 mod guarded;
 #[cfg(any(
+    feature = "anytls",
     feature = "tuic",
     feature = "shadowquic",
     feature = "tailscale",

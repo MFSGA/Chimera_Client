@@ -3,7 +3,7 @@ use std::time::Duration;
 use wind_quinn::VarInt;
 
 use crate::{
-    config::internal::proxy::OutboundTuic,
+    config::internal::proxy::{OutboundTuic, reject_dialer},
     proxy::{
         HandlerCommonOptions,
         tuic::{Handler, HandlerOptions, types::CongestionControl},
@@ -25,15 +25,13 @@ impl TryFrom<&OutboundTuic> for Handler {
     type Error = crate::Error;
 
     fn try_from(s: &OutboundTuic) -> Result<Self, Self::Error> {
+        reject_dialer("tuic", s.common_opts.connect_via.as_deref())?;
         let heartbeat_interval =
             Duration::from_millis(s.heartbeat_interval.unwrap_or(3000));
         Ok(Handler::new(HandlerOptions {
             name: s.common_opts.name.to_owned(),
             server: s.common_opts.server.to_owned(),
-            common_opts: HandlerCommonOptions {
-                connector: s.common_opts.connect_via.clone(),
-                ..Default::default()
-            },
+            common_opts: HandlerCommonOptions::default(),
             port: s.common_opts.port,
             uuid: s.uuid.to_owned(),
             password: s.password.to_owned(),

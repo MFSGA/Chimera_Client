@@ -848,6 +848,13 @@ impl OutboundManager {
         outbound: OutboundProxyProtocol,
         context: &OutboundContext,
     ) -> Result<Option<AnyOutboundHandler>, Error> {
+        // Only static handlers participate in init_handler_connectors. Publishing
+        // a provider node with a dialer would otherwise bypass the requested hop.
+        if outbound.connect_via().is_some() {
+            return Err(Error::InvalidConfig(
+                "connect-via/dialer-proxy is only supported in the main configuration".into(),
+            ));
+        }
         // A subscription must not select identity files on the client host.
         #[cfg(feature = "tailscale")]
         if let OutboundProxyProtocol::Tailscale(config) = &outbound
@@ -1841,6 +1848,37 @@ mod tests {
                 matches!(result, Err(crate::Error::InvalidConfig(_))),
                 "{fields}"
             );
+        }
+    }
+
+    #[test]
+    fn provider_nodes_require_a_supported_dial_path() {
+        for fields in [
+            "type: socks5",
+            #[cfg(feature = "ssh")]
+            "type: ssh, username: test, password: test",
+            #[cfg(feature = "vmess")]
+            "type: vmess, uuid: 00000000-0000-0000-0000-000000000000, alterId: 0",
+            #[cfg(feature = "tailscale")]
+            "type: tailscale",
+            #[cfg(feature = "onion")]
+            "type: tor",
+            #[cfg(feature = "plugin")]
+            "type: local-plugin",
+        ] {
+            for key in ["connect-via", "dialer-proxy"] {
+                let node = serde_yaml::from_str(&format!(
+                    "{{name: test, server: localhost, port: 443, {fields}, {key}: REJECT}}"
+                )).unwrap();
+                let result = OutboundManager::load_provider_outbound(
+                    node,
+                    &Default::default(),
+                );
+                assert!(
+                    matches!(result, Err(crate::Error::InvalidConfig(error)) if error.contains("dialer-proxy")),
+                    "{fields} {key}"
+                );
+            }
         }
     }
 
