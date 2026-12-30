@@ -565,39 +565,60 @@ fn parse_config_definition(payload: &str) -> Result<def::Config, ValidationIssue
     })?;
     def::Config::validate_privacy_fields(&value)
         .map_err(|error| config_issue("privacy_field", &error))?;
-    serde_path_to_error::deserialize(value.clone()).map_err(|error| {
-        let path = error.path().to_string();
-        // Map entries can be private host names, selectors or provider IDs.
-        // Keep schema paths and proxy indices for clients that highlight fields.
-        let field = match path.split('.').next() {
-            Some(section @ ("hosts" | "proxy-providers" | "rule-providers")) => {
-                section
+    let parsed: def::Config = serde_path_to_error::deserialize(value.clone())
+        .map_err(|error| {
+            let path = error.path().to_string();
+            // Map entries can be private host names, selectors or provider IDs.
+            // Keep schema paths and proxy indices for clients that highlight fields.
+            let field = match path.split('.').next() {
+                Some(section @ ("hosts" | "proxy-providers" | "rule-providers")) => {
+                    section
+                }
+                Some("dns") if path.starts_with("dns.fallback-filter.") => {
+                    path.as_str()
+                }
+                Some("dns" | "tun") => path
+                    .match_indices('.')
+                    .nth(1)
+                    .map_or(path.as_str(), |(index, _)| &path[..index]),
+                _ => path.as_str(),
+            };
+            let detail = error.inner().to_string();
+            let kind = [
+                "unknown field",
+                "unknown variant",
+                "missing field",
+                "duplicate field",
+                "invalid type",
+            ]
+            .into_iter()
+            .find(|kind| detail.starts_with(kind))
+            .unwrap_or("invalid value");
+            ValidationIssue {
+                code: "config_deserialization",
+                node: node_for_config_path(&value, &path),
+                field_path: (!field.is_empty()).then(|| field.to_owned()),
+                message: kind.to_owned(),
             }
-            Some("dns") if path.starts_with("dns.fallback-filter.") => path.as_str(),
-            Some("dns" | "tun") => path
-                .match_indices('.')
-                .nth(1)
-                .map_or(path.as_str(), |(index, _)| &path[..index]),
-            _ => path.as_str(),
-        };
-        let detail = error.inner().to_string();
-        let kind = [
-            "unknown field",
-            "unknown variant",
-            "missing field",
-            "duplicate field",
-            "invalid type",
-        ]
-        .into_iter()
-        .find(|kind| detail.starts_with(kind))
-        .unwrap_or("invalid value");
-        ValidationIssue {
-            code: "config_deserialization",
-            node: node_for_config_path(&value, &path),
-            field_path: (!field.is_empty()).then(|| field.to_owned()),
-            message: kind.to_owned(),
+        })?;
+    #[cfg(feature = "plugin")]
+    for (index, proxy) in parsed.proxy.iter().flatten().enumerate() {
+        if let crate::config::internal::proxy::OutboundProxyProtocol::Plugin(plugin) =
+            proxy
+            && !parsed
+                .plugins
+                .as_ref()
+                .is_some_and(|plugins| plugins.contains_key(&plugin.plugin))
+        {
+            return Err(ValidationIssue {
+                code: "config_deserialization",
+                node: Some(plugin.name.clone()),
+                field_path: Some(format!("proxies[{index}].type")),
+                message: "unknown variant".into(),
+            });
         }
-    })
+    }
+    Ok(parsed)
 }
 
 fn invalid_config_response(issue: ValidationIssue) -> Json<ValidateConfigResponse> {

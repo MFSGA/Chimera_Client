@@ -3275,7 +3275,10 @@ mod tests {
         let DirectStreamAttemptOutcome::Connected { attempt, .. } = outcome else {
             panic!("the second hedged attempt should win");
         };
-        assert_eq!(attempt.endpoint, "127.0.0.2:443".parse().unwrap());
+        assert_eq!(
+            attempt.endpoint,
+            "127.0.0.2:443".parse::<std::net::SocketAddr>().unwrap()
+        );
         assert_eq!(attempt_count.load(Ordering::SeqCst), 2);
         assert!(
             loser_cancelled.load(Ordering::SeqCst),
@@ -3331,7 +3334,10 @@ mod tests {
         let DirectStreamAttemptOutcome::Connected { attempt, .. } = outcome else {
             panic!("the next attempt should win after the first attempt fails");
         };
-        assert_eq!(attempt.endpoint, "127.0.0.2:443".parse().unwrap());
+        assert_eq!(
+            attempt.endpoint,
+            "127.0.0.2:443".parse::<std::net::SocketAddr>().unwrap()
+        );
         assert_eq!(attempt_count.load(Ordering::SeqCst), 2);
         assert_eq!(failure_count.load(Ordering::SeqCst), 1);
     }

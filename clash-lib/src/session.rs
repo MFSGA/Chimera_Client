@@ -301,6 +301,8 @@ pub enum Type {
     #[cfg(all(target_os = "linux", feature = "redir"))]
     Redir,
     Tunnel,
+    #[cfg(feature = "hysteria")]
+    Hysteria2,
     Shadowsocks,
     #[cfg(feature = "anytls")]
     Anytls,

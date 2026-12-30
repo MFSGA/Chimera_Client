@@ -1,6 +1,6 @@
 #[cfg(any(feature = "anytls", feature = "aws-lc-rs", feature = "ring"))]
 use rustls::pki_types::CertificateDer;
-#[cfg(feature = "anytls")]
+#[cfg(any(feature = "anytls", feature = "tuic", feature = "hysteria"))]
 use rustls::pki_types::PrivateKeyDer;
 #[cfg(any(feature = "aws-lc-rs", feature = "ring"))]
 use rustls::pki_types::{ServerName, UnixTime};
@@ -19,7 +19,7 @@ pub static GLOBAL_ROOT_STORE: LazyLock<Arc<RootCertStore>> = LazyLock::new(|| {
 });
 
 /// Load a PEM certificate chain and private key from inline PEM or file paths.
-#[cfg(feature = "anytls")]
+#[cfg(any(feature = "anytls", feature = "tuic", feature = "hysteria"))]
 pub fn load_cert_and_key(
     cert: &str,
     key: &str,
@@ -78,7 +78,7 @@ pub fn load_cert_and_key(
     Ok((certs, private_key))
 }
 
-#[cfg(feature = "anytls")]
+#[cfg(any(feature = "anytls", feature = "tuic"))]
 pub fn build_tls_client_config(
     verifier: Arc<dyn ServerCertVerifier>,
     tls_cert: Option<&str>,
@@ -258,5 +258,43 @@ impl ServerCertVerifier for NoHostnameTlsVerifier {
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
         self.0.supported_verify_schemes()
+    }
+}
+
+#[cfg(any(feature = "naive", feature = "vmess", feature = "tuic"))]
+pub(crate) fn is_inline_pem(value: &str) -> bool {
+    value.contains("-----BEGIN")
+}
+
+#[cfg(feature = "naive")]
+pub(crate) fn read_pem(value: &str) -> std::io::Result<String> {
+    if is_inline_pem(value) {
+        Ok(value.to_owned())
+    } else {
+        std::fs::read_to_string(value)
+    }
+}
+
+#[cfg(feature = "hysteria")]
+pub fn resolve_server_cert_and_key(
+    certificate: Option<&str>,
+    private_key: Option<&str>,
+    who: &str,
+) -> std::io::Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
+    match (certificate, private_key) {
+        (Some(cert), Some(key)) => load_cert_and_key(cert, key),
+        (None, None) => {
+            let rcgen::CertifiedKey { cert, signing_key } =
+                rcgen::generate_simple_self_signed(vec!["localhost".to_string()])
+                    .map_err(std::io::Error::other)?;
+            let cert_der = CertificateDer::from(cert.der().to_vec());
+            let key_der = PrivateKeyDer::try_from(signing_key.serialize_der())
+                .map_err(std::io::Error::other)?;
+            Ok((vec![cert_der], key_der))
+        }
+        _ => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{who}: certificate and private-key must be specified together"),
+        )),
     }
 }

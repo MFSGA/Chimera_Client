@@ -10,6 +10,11 @@ edition = { workspace = true }
 default = ["standard", "aws-lc-rs", "dashboard"]
 
 standard = [
+    "vmess",
+    "tuic",
+    "ssh",
+    "shadowquic",
+    "tailscale",
     "shadowsocks",
     "wireguard",
     "trojan",
@@ -25,8 +30,15 @@ standard = [
     "extended-health-check",
 ]
 
-plus = ["standard", "onion"]
-onion = []
+plus = ["standard", "onion", "plugin"]
+vmess = ["clash-lib/vmess"]
+tuic = ["clash-lib/tuic"]
+ssh = ["clash-lib/ssh"]
+shadowquic = ["clash-lib/shadowquic"]
+tailscale = ["clash-lib/tailscale"]
+onion = ["clash-lib/onion"]
+plugin = ["clash-lib/plugin"]
+naive = ["clash-lib/naive"]
 
 ws = ["clash-lib/ws"]
 

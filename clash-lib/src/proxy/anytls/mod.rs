@@ -4,7 +4,7 @@ use std::{collections::HashMap, io, sync::Arc};
 use async_trait::async_trait;
 use bytes::{BufMut, BytesMut};
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
@@ -24,21 +24,24 @@ use crate::{
 use super::{
     AnyStream, ConnectorType, DialWithConnector, HandlerCommonOptions,
     OutboundHandler, OutboundType, PlainProxyAPIResponse,
-    utils::{GLOBAL_DIRECT_CONNECTOR, RemoteConnector},
+    utils::{GLOBAL_DIRECT_CONNECTOR, NetworkPoolContext, RemoteConnector},
 };
 mod datagram;
 use datagram::OutboundDatagramAnytls;
 pub mod inbound;
 
-// AnyTLS frame command bytes (see the anytls protocol spec).
-const CMD_WASTE: u8 = 0;
-const CMD_SYN: u8 = 1;
-const CMD_PSH: u8 = 2;
-const CMD_FIN: u8 = 3;
-const CMD_SETTINGS: u8 = 4;
-const CMD_ALERT: u8 = 5;
-const CMD_UPDATE_PADDING_SCHEME: u8 = 6;
-const CMD_SERVER_SETTINGS: u8 = 10;
+mod framing;
+mod padding;
+mod pool;
+mod session;
+use framing::{
+    CMD_ALERT, CMD_FIN, CMD_PSH, CMD_SERVER_SETTINGS, CMD_SETTINGS, CMD_SYN,
+    CMD_UPDATE_PADDING_SCHEME, CMD_WASTE,
+};
+pub(crate) use pool::PoolOptions;
+use pool::{Route, SessionPool};
+use session::{CurrentPadding, Session as AnytlsSession};
+
 /// Stream ID used for our single-stream multiplexing.
 const STREAM_ID: u32 = 1;
 
@@ -61,6 +64,8 @@ pub struct HandlerOptions {
 
 pub struct Handler {
     opts: HandlerOptions,
+    pool: Option<arc_swap::ArcSwap<SessionPool>>,
+    padding: Arc<CurrentPadding>,
 
     connector: tokio::sync::RwLock<Option<Arc<dyn RemoteConnector>>>,
 }
@@ -78,13 +83,95 @@ impl std::fmt::Debug for Handler {
 impl Handler {
     const DUPLEX_BUFFER_SIZE: usize = 64 * 1024;
     const RELAY_BUFFER_SIZE: usize = 16 * 1024;
-    const UDP_OVER_TCP_V2_MAGIC_ADDR: &str = "sp.v2.udp-over-tcp.arpa";
+    const UDP_OVER_TCP_V2_MAGIC_ADDR: &str = framing::UDP_OVER_TCP_V2_MAGIC_HOST;
 
     pub fn new(opts: HandlerOptions) -> Self {
         Self {
             opts,
+            pool: None,
+            padding: Default::default(),
             connector: Default::default(),
         }
+    }
+
+    pub(crate) fn with_pool(mut self, options: PoolOptions) -> Self {
+        self.pool = Some(arc_swap::ArcSwap::from_pointee(SessionPool::new(options)));
+        self
+    }
+
+    async fn open_with_connector(
+        &self,
+        sess: &Session,
+        resolver: ThreadSafeDNSResolver,
+        connector: &dyn RemoteConnector,
+    ) -> io::Result<(AnyStream, NetworkPoolContext)> {
+        // A dialer proxy may select a different hop on every request.
+        let pool = self
+            .pool
+            .as_ref()
+            .filter(|_| connector.supports_generation_only_local_route_pooling())
+            .map(|pool| pool.load_full());
+        let route = Route::from(sess);
+        let put_back = |pool: &Arc<SessionPool>| {
+            let (pool, route) = (Arc::downgrade(pool), route.clone());
+            move |session| {
+                if let Some(pool) = pool.upgrade() {
+                    pool.put(session, route);
+                }
+            }
+        };
+        let pool_context =
+            connector.connection_pool_context(sess.iface.as_ref()).await;
+        if let Some(pool) = &pool {
+            while let Some(session) = pool.take(&route) {
+                let connected = session.context.clone();
+                if pool_context.verify_reused_path(&connected).is_err() {
+                    continue;
+                }
+                match session.open_stream(&sess.destination, put_back(pool)).await {
+                    Ok(stream) => {
+                        connector
+                            .connection_pool_context(sess.iface.as_ref())
+                            .await
+                            .verify_reused_path(&connected)?;
+                        return Ok((stream, connected));
+                    }
+                    Err(err) => {
+                        debug!("anytls {} idle session failed: {err}", self.name())
+                    }
+                }
+            }
+        }
+        let (stream, pool_context) = connector
+            .connect_stream_with_pool_context(
+                resolver,
+                self.opts.server.as_str(),
+                self.opts.port,
+                sess.iface.as_ref(),
+                #[cfg(target_os = "linux")]
+                sess.so_mark,
+                pool_context,
+            )
+            .await?;
+
+        let stream = match pool {
+            Some(pool) => {
+                let stream = self.wrap_stream(stream).await?;
+                let session = AnytlsSession::connect(
+                    self.name(),
+                    stream,
+                    &self.opts.password,
+                    self.padding.clone(),
+                    pool_context.clone(),
+                )
+                .await?;
+                session
+                    .open_stream(&sess.destination, put_back(&pool))
+                    .await?
+            }
+            None => self.inner_proxy_stream(stream, sess).await?,
+        };
+        Ok((stream, pool_context))
     }
 
     async fn inner_proxy_stream(
@@ -92,6 +179,11 @@ impl Handler {
         s: AnyStream,
         sess: &Session,
     ) -> io::Result<AnyStream> {
+        self.open_anytls_stream(self.wrap_stream(s).await?, sess)
+            .await
+    }
+
+    async fn wrap_stream(&self, s: AnyStream) -> io::Result<AnyStream> {
         let s = if let Some(tls_client) = self.opts.tls.as_ref() {
             tls_client.proxy_stream(s).await?
         } else {
@@ -104,7 +196,7 @@ impl Handler {
             s
         };
 
-        self.open_anytls_stream(s, sess).await
+        Ok(s)
     }
 
     async fn open_anytls_stream(
@@ -128,14 +220,19 @@ impl Handler {
         let mut handshake = BytesMut::new();
         handshake.put_slice(password.as_slice()); // sha256(password) – 32 B
         handshake.put_u16(0); // padding0 length = 0 (no padding)
-        handshake.extend_from_slice(&Self::encode_frame(
+        handshake.extend_from_slice(&framing::encode_frame(
             CMD_SETTINGS,
             0,
             settings.as_bytes(),
         )?);
-        handshake.extend_from_slice(&Self::encode_frame(CMD_SYN, STREAM_ID, &[])?);
-        handshake
-            .extend_from_slice(&Self::encode_frame(CMD_PSH, STREAM_ID, &addr_buf)?);
+        handshake.extend_from_slice(&framing::encode_frame(
+            CMD_SYN,
+            STREAM_ID,
+            &[],
+        )?);
+        handshake.extend_from_slice(&framing::encode_frame(
+            CMD_PSH, STREAM_ID, &addr_buf,
+        )?);
 
         stream.write_all(&handshake).await?;
         stream.flush().await?;
@@ -168,7 +265,7 @@ impl Handler {
 
                         if n == 0 {
                             if let Err(err) =
-                                Self::write_frame(&mut remote_write, CMD_FIN, STREAM_ID, &[])
+                                framing::write_frame(&mut remote_write, CMD_FIN, STREAM_ID, &[])
                                     .await
                             {
                                 debug!("anytls {} send FIN failed: {}", name_a, err);
@@ -180,7 +277,7 @@ impl Handler {
                             break;
                         }
 
-                        if let Err(err) = Self::write_frame(
+                        if let Err(err) = framing::write_frame(
                             &mut remote_write,
                             CMD_PSH,
                             STREAM_ID,
@@ -202,7 +299,7 @@ impl Handler {
                 tokio::select! {
                     biased;
                     _ = cancel_b.cancelled() => break,
-                    result = Self::read_frame(&mut remote_read) => {
+                    result = framing::read_frame(&mut remote_read) => {
                         let (cmd, stream_id, data) = match result {
                             Ok(frame) => frame,
                             Err(err) => {
@@ -259,61 +356,6 @@ impl Handler {
         Ok(Box::new(app_stream))
     }
 
-    /// Encodes a frame into a `BytesMut` without any I/O.
-    fn encode_frame(
-        command: u8,
-        stream_id: u32,
-        data: &[u8],
-    ) -> io::Result<BytesMut> {
-        if data.len() > u16::MAX as usize {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "anytls frame payload exceeds 65535 bytes",
-            ));
-        }
-        let mut buf = BytesMut::with_capacity(7 + data.len());
-        buf.put_u8(command);
-        buf.put_u32(stream_id);
-        buf.put_u16(data.len() as u16);
-        buf.put_slice(data);
-        Ok(buf)
-    }
-
-    async fn write_frame(
-        writer: &mut (impl AsyncWrite + Unpin),
-        command: u8,
-        stream_id: u32,
-        data: &[u8],
-    ) -> io::Result<()> {
-        if data.len() > u16::MAX as usize {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "anytls frame payload exceeds 65535 bytes",
-            ));
-        }
-
-        writer.write_u8(command).await?;
-        writer.write_u32(stream_id).await?;
-        writer.write_u16(data.len() as u16).await?;
-        if !data.is_empty() {
-            writer.write_all(data).await?;
-        }
-        Ok(())
-    }
-
-    async fn read_frame(
-        reader: &mut (impl AsyncRead + Unpin),
-    ) -> io::Result<(u8, u32, Vec<u8>)> {
-        let command = reader.read_u8().await?;
-        let stream_id = reader.read_u32().await?;
-        let data_len = reader.read_u16().await? as usize;
-        let mut data = vec![0u8; data_len];
-        if data_len > 0 {
-            reader.read_exact(&mut data).await?;
-        }
-        Ok((command, stream_id, data))
-    }
-
     fn encode_uot_connect_request(dst_addr: &crate::session::SocksAddr) -> BytesMut {
         let mut request = BytesMut::new();
         request.put_u8(1); // isConnect = true (UoT v2 connect mode)
@@ -325,9 +367,16 @@ impl Handler {
 #[async_trait]
 impl OutboundHandler for Handler {
     async fn reset_connection_pool(&self) -> io::Result<u32> {
+        // In-flight streams only hold a weak reference to the retired pool.
+        let idle = self.pool.as_ref().map_or(0, |pool| {
+            let retired = pool.swap(Arc::new(pool.load().empty()));
+            u32::try_from(retired.len()).unwrap_or(u32::MAX)
+        });
         match &self.opts.transport {
-            Some(transport) => transport.reset_connection_pool().await,
-            None => Ok(0),
+            Some(transport) => {
+                Ok(idle.saturating_add(transport.reset_connection_pool().await?))
+            }
+            None => Ok(idle),
         }
     }
 
@@ -401,21 +450,8 @@ impl OutboundHandler for Handler {
         resolver: ThreadSafeDNSResolver,
         connector: &dyn RemoteConnector,
     ) -> io::Result<BoxedChainedStream> {
-        let pool_context =
-            connector.connection_pool_context(sess.iface.as_ref()).await;
-        let (stream, pool_context) = connector
-            .connect_stream_with_pool_context(
-                resolver,
-                self.opts.server.as_str(),
-                self.opts.port,
-                sess.iface.as_ref(),
-                #[cfg(target_os = "linux")]
-                sess.so_mark,
-                pool_context,
-            )
-            .await?;
-
-        let s = self.inner_proxy_stream(stream, sess).await?;
+        let (s, pool_context) =
+            self.open_with_connector(sess, resolver, connector).await?;
         let s = crate::proxy::utils::observe_proxy_target_stream(
             s,
             &pool_context,
@@ -436,20 +472,6 @@ impl OutboundHandler for Handler {
         resolver: ThreadSafeDNSResolver,
         connector: &dyn RemoteConnector,
     ) -> io::Result<BoxedChainedDatagram> {
-        let pool_context =
-            connector.connection_pool_context(sess.iface.as_ref()).await;
-        let (stream, pool_context) = connector
-            .connect_stream_with_pool_context(
-                resolver,
-                self.opts.server.as_str(),
-                self.opts.port,
-                sess.iface.as_ref(),
-                #[cfg(target_os = "linux")]
-                sess.so_mark,
-                pool_context,
-            )
-            .await?;
-
         // AnyTLS UDP follows udp-over-tcp v2:
         // 1) open stream to sp.v2.udp-over-tcp.arpa
         // 2) send connect request (isConnect + real udp destination)
@@ -460,7 +482,9 @@ impl OutboundHandler for Handler {
             0,
         ))?;
 
-        let mut stream = self.inner_proxy_stream(stream, &proxy_sess).await?;
+        let (mut stream, pool_context) = self
+            .open_with_connector(&proxy_sess, resolver, connector)
+            .await?;
         let request = Self::encode_uot_connect_request(&sess.destination);
         stream.write_all(&request).await?;
         stream.flush().await?;
@@ -667,10 +691,10 @@ mod tests {
     #[tokio::test]
     async fn test_write_read_frame_roundtrip() {
         let (mut a, mut b) = duplex(4096);
-        Handler::write_frame(&mut a, CMD_PSH, STREAM_ID, b"hello")
+        framing::write_frame(&mut a, CMD_PSH, STREAM_ID, b"hello")
             .await
             .unwrap();
-        let (cmd, sid, data) = Handler::read_frame(&mut b).await.unwrap();
+        let (cmd, sid, data) = framing::read_frame(&mut b).await.unwrap();
         assert_eq!(cmd, CMD_PSH);
         assert_eq!(sid, STREAM_ID);
         assert_eq!(data, b"hello");
@@ -679,10 +703,10 @@ mod tests {
     #[tokio::test]
     async fn test_write_frame_empty_payload() {
         let (mut a, mut b) = duplex(4096);
-        Handler::write_frame(&mut a, CMD_SYN, STREAM_ID, &[])
+        framing::write_frame(&mut a, CMD_SYN, STREAM_ID, &[])
             .await
             .unwrap();
-        let (cmd, sid, data) = Handler::read_frame(&mut b).await.unwrap();
+        let (cmd, sid, data) = framing::read_frame(&mut b).await.unwrap();
         assert_eq!(cmd, CMD_SYN);
         assert_eq!(sid, STREAM_ID);
         assert!(data.is_empty());
@@ -692,7 +716,7 @@ mod tests {
     async fn test_write_frame_rejects_oversized_payload() {
         let (mut a, _b) = duplex(4096);
         let oversized = vec![0u8; u16::MAX as usize + 1];
-        let err = Handler::write_frame(&mut a, CMD_PSH, STREAM_ID, &oversized)
+        let err = framing::write_frame(&mut a, CMD_PSH, STREAM_ID, &oversized)
             .await
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
@@ -771,7 +795,7 @@ mod tests {
 
         // Send a PSH frame from server → client; verify app stream receives it.
         let payload = b"response data";
-        Handler::write_frame(&mut server, CMD_PSH, STREAM_ID, payload)
+        framing::write_frame(&mut server, CMD_PSH, STREAM_ID, payload)
             .await
             .unwrap();
 
@@ -947,7 +971,7 @@ mod path_health_tests {
     use tokio_rustls::TlsAcceptor;
 
     use super::{
-        CMD_PSH, CMD_SETTINGS, CMD_SYN, Handler, HandlerOptions, STREAM_ID,
+        CMD_PSH, CMD_SETTINGS, CMD_SYN, Handler, HandlerOptions, STREAM_ID, framing,
     };
     use crate::{
         app::{
@@ -1067,7 +1091,7 @@ mod path_health_tests {
             assert_eq!(auth, Sha256::digest(TEST_PASSWORD.as_bytes()).as_slice());
             assert_eq!(tls.read_u16().await.expect("read padding length"), 0);
 
-            let (command, stream_id, settings) = Handler::read_frame(&mut tls)
+            let (command, stream_id, settings) = framing::read_frame(&mut tls)
                 .await
                 .expect("read AnyTLS SETTINGS frame");
             assert_eq!((command, stream_id), (CMD_SETTINGS, 0));
@@ -1076,13 +1100,13 @@ mod path_health_tests {
             assert!(settings.starts_with("v=2\nclient=clash-rs/"));
             assert!(settings.contains(super::CLIENT_PADDING_SCHEME_MD5));
 
-            let (command, stream_id, syn) = Handler::read_frame(&mut tls)
+            let (command, stream_id, syn) = framing::read_frame(&mut tls)
                 .await
                 .expect("read AnyTLS SYN frame");
             assert_eq!((command, stream_id), (CMD_SYN, STREAM_ID));
             assert!(syn.is_empty());
 
-            let (command, stream_id, encoded_target) = Handler::read_frame(&mut tls)
+            let (command, stream_id, encoded_target) = framing::read_frame(&mut tls)
                 .await
                 .expect("read AnyTLS target frame");
             assert_eq!((command, stream_id), (CMD_PSH, STREAM_ID));
@@ -1090,12 +1114,12 @@ mod path_health_tests {
                 .expect("AnyTLS target frame should contain a destination");
 
             let (command, stream_id, request) =
-                timeout(Duration::from_secs(3), Handler::read_frame(&mut tls))
+                timeout(Duration::from_secs(3), framing::read_frame(&mut tls))
                     .await
                     .expect("timed out reading tunneled AnyTLS target request")
                     .expect("failed to read tunneled AnyTLS target request");
             assert_eq!((command, stream_id), (CMD_PSH, STREAM_ID));
-            tls.write_all(&Handler::encode_frame(CMD_PSH, STREAM_ID, b"R").unwrap())
+            tls.write_all(&framing::encode_frame(CMD_PSH, STREAM_ID, b"R").unwrap())
                 .await
                 .expect("write tunneled AnyTLS target response");
             tls.flush().await.expect("flush tunneled AnyTLS response");
@@ -1303,7 +1327,7 @@ mod path_health_tests {
             assert_eq!(auth, Sha256::digest(TEST_PASSWORD.as_bytes()).as_slice());
             assert_eq!(tls.read_u16().await.expect("read padding length"), 0);
 
-            let (command, stream_id, settings) = Handler::read_frame(&mut tls)
+            let (command, stream_id, settings) = framing::read_frame(&mut tls)
                 .await
                 .expect("read AnyTLS SETTINGS frame");
             assert_eq!((command, stream_id), (CMD_SETTINGS, 0));
@@ -1312,14 +1336,14 @@ mod path_health_tests {
             assert!(settings.starts_with("v=2\nclient=clash-rs/"));
             assert!(settings.contains(super::CLIENT_PADDING_SCHEME_MD5));
 
-            let (command, stream_id, syn) = Handler::read_frame(&mut tls)
+            let (command, stream_id, syn) = framing::read_frame(&mut tls)
                 .await
                 .expect("read AnyTLS SYN frame");
             assert_eq!((command, stream_id), (CMD_SYN, STREAM_ID));
             assert!(syn.is_empty());
 
             let (command, stream_id, encoded_magic_target) =
-                Handler::read_frame(&mut tls)
+                framing::read_frame(&mut tls)
                     .await
                     .expect("read AnyTLS UDP-over-TCP stream target");
             assert_eq!((command, stream_id), (CMD_PSH, STREAM_ID));
@@ -1337,7 +1361,7 @@ mod path_health_tests {
             let mut request = Vec::with_capacity(expected_request_len);
             while request.len() < expected_request_len {
                 let (command, stream_id, data) =
-                    timeout(Duration::from_secs(3), Handler::read_frame(&mut tls))
+                    timeout(Duration::from_secs(3), framing::read_frame(&mut tls))
                         .await
                         .expect(
                             "timed out reading AnyTLS UDP-over-TCP application data",
@@ -1362,7 +1386,7 @@ mod path_health_tests {
             response.put_u16(payload.len() as u16);
             response.extend_from_slice(payload);
             let frame =
-                Handler::encode_frame(CMD_PSH, STREAM_ID, &response).unwrap();
+                framing::encode_frame(CMD_PSH, STREAM_ID, &response).unwrap();
             tls.write_all(&frame)
                 .await
                 .expect("write AnyTLS UDP-over-TCP echo response");

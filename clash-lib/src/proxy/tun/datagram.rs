@@ -1005,8 +1005,14 @@ mod tests {
         task.await.unwrap();
 
         assert_eq!(reply.metadata.id, 0x4d21);
-        assert_eq!(reply_source, "192.0.2.53:53".parse().unwrap());
-        assert_eq!(reply_destination, "192.0.2.10:43000".parse().unwrap());
+        assert_eq!(
+            reply_source,
+            "192.0.2.53:53".parse::<std::net::SocketAddr>().unwrap()
+        );
+        assert_eq!(
+            reply_destination,
+            "192.0.2.10:43000".parse::<std::net::SocketAddr>().unwrap()
+        );
         let forwarded = forwarded
             .expect("slow DNS blocked the TUN UDP receive loop")
             .expect("dispatcher channel closed before forwarding ordinary UDP");

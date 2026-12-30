@@ -28,3 +28,11 @@ pub use proxy_connector::*;
 pub use shared_handler::{
     OutboundHandlerRegistry, SharedOutboundHandler, direct_only_registry,
 };
+
+#[cfg(any(feature = "tuic", feature = "shadowquic"))]
+mod dial_cache;
+#[cfg(any(feature = "tuic", feature = "shadowquic"))]
+pub use dial_cache::DialCache;
+
+#[cfg(feature = "shadowquic")]
+pub(crate) use platform::must_bind_socket_on_interface;

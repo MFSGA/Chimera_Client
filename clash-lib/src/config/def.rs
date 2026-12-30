@@ -136,6 +136,7 @@ pub struct Config {
     /// 3. Proxy settings
     #[serde(rename = "proxies")]
     pub proxy: Option<Vec<OutboundProxyProtocol>>,
+    pub plugins: Option<std::collections::HashMap<String, PluginDef>>,
     /// 11. HTTP and SOCKS5 proxy authentication
     #[serde(default)]
     pub authentication: Vec<String>,
@@ -213,6 +214,7 @@ pub struct Config {
     pub tun: Option<TunConfig>,
     /// 12
     pub listeners: Option<Vec<InboundOpts>>,
+    pub tunnels: Option<Vec<super::tunnel::Tunnel>>,
     // 13. these options has default vals,
     // and needs extra processing
     /// Globally enable IPv6 for proxy traffic and DNS responses.
@@ -1790,4 +1792,11 @@ rule-providers:
             Some(3)
         );
     }
+}
+
+#[derive(Deserialize, Clone, Debug)]
+#[serde(rename_all = "kebab-case")]
+pub struct PluginDef {
+    /// Path to the plugin's `.wasm` component.
+    pub path: String,
 }

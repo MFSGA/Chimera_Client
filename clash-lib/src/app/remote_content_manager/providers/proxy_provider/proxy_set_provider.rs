@@ -84,6 +84,24 @@ impl ProxySetProvider {
         hc: HealthCheck,
         protect_provider_dns: bool,
     ) -> anyhow::Result<Self> {
+        Self::new_with_context(
+            name,
+            interval,
+            vehicle,
+            hc,
+            protect_provider_dns,
+            Default::default(),
+        )
+    }
+
+    pub(crate) fn new_with_context(
+        name: String,
+        interval: Duration,
+        vehicle: ThreadSafeProviderVehicle,
+        hc: HealthCheck,
+        protect_provider_dns: bool,
+        context: crate::app::outbound::manager::OutboundContext,
+    ) -> anyhow::Result<Self> {
         let hc = Arc::new(hc);
 
         if hc.auto() {
@@ -199,6 +217,18 @@ impl ProxySetProvider {
                 .into_iter()
                 .filter_map(|mapping| {
                     match OutboundProxyProtocol::try_from(mapping) {
+                        #[cfg(feature = "plugin")]
+                        Ok(OutboundProxyProtocol::Plugin(p))
+                            if !context.plugins.contains(&p.plugin) =>
+                        {
+                            warn!(
+                                provider = parser_name.as_str(),
+                                "skipping proxy {} with unknown type {}",
+                                p.name,
+                                p.plugin
+                            );
+                            None
+                        }
                         Ok(proxy) => Some(proxy),
                         Err(e) => {
                             warn!(
@@ -218,7 +248,7 @@ impl ProxySetProvider {
                         // the safe subset, retaining last good proxies/cache.
                         return Some(Err(error));
                     }
-                    match OutboundManager::load_provider_outbound(proxy) {
+                    match OutboundManager::load_provider_outbound(proxy, &context) {
                         Ok(handler) => handler.map(Ok),
                         Err(e) => Some(Err(e)),
                     }

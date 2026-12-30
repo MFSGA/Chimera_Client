@@ -219,6 +219,26 @@ pub trait Transport: Send + Sync {
         Ok((self.proxy_stream(stream).await?, None))
     }
 }
+#[cfg(feature = "anytls")]
+pub(crate) mod browser_tls;
+#[cfg(feature = "anytls")]
+#[path = "reality/sync_adapter.rs"]
+mod sync_adapter;
+
+#[cfg(any(feature = "shadowsocks", feature = "anytls"))]
+fn profiled_tls_provider()
+-> std::io::Result<rustls_shadow_tls::crypto::CryptoProvider> {
+    #[cfg(feature = "aws-lc-rs")]
+    return Ok(rustls_shadow_tls::crypto::aws_lc_rs::default_provider());
+    #[cfg(all(not(feature = "aws-lc-rs"), feature = "ring"))]
+    return Ok(rustls_shadow_tls::crypto::ring::default_provider());
+    #[cfg(not(any(feature = "aws-lc-rs", feature = "ring")))]
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "TLS handshake requires an aws-lc-rs or ring TLS provider",
+    ))
+}
+
 #[cfg(feature = "reality")]
 pub mod reality;
 
@@ -317,4 +337,43 @@ mod s04br_tests {
                 .contains("handshake failure")
         );
     }
+}
+
+mod h2;
+mod message_io;
+use crate::common::errors::ProxyError;
+pub use h2::Client as H2Client;
+
+/// An h2 failure as an `io::Error`: a socket error keeps its kind, an error
+/// h2 found in the peer's data is a protocol error, and a reset or GOAWAY
+/// from the peer is a reset.
+pub(crate) fn h2_io_error(e: ::h2::Error) -> std::io::Error {
+    use std::io::{Error, ErrorKind};
+    match e.get_io().map(Error::kind) {
+        Some(kind) => Error::new(kind, e),
+        None if e.is_library() => ProxyError::MalformedData(e.into()).into(),
+        None if e.is_reset() || e.is_go_away() => {
+            Error::new(ErrorKind::ConnectionReset, e)
+        }
+        None => Error::other(e),
+    }
+}
+
+#[cfg(any(feature = "shadowquic", feature = "hysteria"))]
+/// How long a proxy server may take to answer a handshake.
+const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Fails `handshake` if the server accepts the connection but never answers.
+#[cfg(any(feature = "shadowquic", feature = "hysteria"))]
+pub async fn handshake_deadline<T>(
+    handshake: impl Future<Output = std::io::Result<T>>,
+) -> std::io::Result<T> {
+    tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake)
+        .await
+        .unwrap_or_else(|_| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "proxy handshake timed out",
+            ))
+        })
 }

@@ -105,6 +105,41 @@ fn build_handler(
 ) -> Result<Arc<dyn InboundHandlerTrait>, crate::Error> {
     let fw_mark = listener.common_opts().fw_mark;
     match listener {
+        InboundOpts::Tunnel {
+            common_opts,
+            network,
+            target,
+            proxy,
+        } => Ok(Arc::new(crate::proxy::tunnel::TunnelInbound {
+            listen: (common_opts.listen.0, common_opts.port).into(),
+            dispatcher,
+            allow_lan,
+            network: network.clone(),
+            target: target.parse().map_err(|_| {
+                crate::Error::InvalidConfig("invalid tunnel target".into())
+            })?,
+            fw_mark,
+            proxy: proxy.clone(),
+        })),
+        #[cfg(feature = "hysteria")]
+        InboundOpts::Hysteria2 {
+            common_opts,
+            password,
+            certificate,
+            private_key,
+            users,
+        } => {
+            use crate::proxy::hysteria2::inbound::Hysteria2Inbound;
+            Ok(Arc::new(Hysteria2Inbound::new(
+                common_opts,
+                password,
+                users,
+                certificate.as_deref(),
+                private_key.as_deref(),
+                allow_lan,
+                dispatcher,
+            )?))
+        }
         InboundOpts::Socks { common_opts, .. } => Ok(Arc::new(SocksInbound::new(
             (common_opts.listen.0, common_opts.port).into(),
             allow_lan,

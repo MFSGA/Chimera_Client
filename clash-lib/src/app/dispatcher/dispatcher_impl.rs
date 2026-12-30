@@ -749,10 +749,15 @@ impl Dispatcher {
     }
 
     #[instrument(skip(self, sess, lhs))]
-    pub async fn dispatch_stream(
+    pub async fn dispatch_stream(&self, sess: Session, lhs: Box<dyn ClientStream>) {
+        self.dispatch_stream_to(sess, lhs, None).await;
+    }
+
+    pub(crate) async fn dispatch_stream_to(
         &self,
         mut sess: Session,
         mut lhs: Box<dyn ClientStream>,
+        fixed_outbound: Option<&str>,
     ) {
         let inbound_destination = sess.destination.clone();
         let process_destination = process_lookup_destination(&inbound_destination);
@@ -822,14 +827,15 @@ impl Dispatcher {
         if find_process_mode == FindProcessMode::Always {
             find_process(&mut sess);
         }
-        let (outbound_name, rule) = match mode {
-            RunMode::Global => (PROXY_GLOBAL, None),
-            RunMode::Rule => {
+        let (outbound_name, rule) = match (fixed_outbound, mode) {
+            (Some(name), _) => (name, None),
+            (None, RunMode::Global) => (PROXY_GLOBAL, None),
+            (None, RunMode::Rule) => {
                 self.router
                     .match_route_with_process(&mut sess, &mut find_process)
                     .await
             }
-            RunMode::Direct => (PROXY_DIRECT, None),
+            (None, RunMode::Direct) => (PROXY_DIRECT, None),
         };
 
         let rule_summary = rule_summary(rule.map(Box::as_ref));
@@ -1440,6 +1446,15 @@ impl Dispatcher {
         sess: Session,
         udp_inbound: AnyInboundDatagram,
     ) -> tokio::sync::oneshot::Sender<u8> {
+        self.dispatch_datagram_to(sess, udp_inbound, None).await
+    }
+
+    pub(crate) async fn dispatch_datagram_to(
+        &self,
+        sess: Session,
+        udp_inbound: AnyInboundDatagram,
+        fixed_outbound: Option<String>,
+    ) -> tokio::sync::oneshot::Sender<u8> {
         let outbound_handle_guard =
             TimeoutUdpSessionManager::new(self.network_generation.clone());
 
@@ -1477,7 +1492,7 @@ impl Dispatcher {
 
         let s = sess.clone();
         let ss = sess.clone();
-        let t1 = tokio::spawn(async move {
+        let mut t1 = tokio::spawn(async move {
             let mut pending_retry = None;
             let mut stale_retries = 0;
             loop {
@@ -1584,14 +1599,15 @@ impl Dispatcher {
                     find_process(&mut sess);
                 }
 
-                let (outbound_name, rule) = match mode {
-                    RunMode::Global => (PROXY_GLOBAL, None),
-                    RunMode::Rule => {
+                let (outbound_name, rule) = match (fixed_outbound.as_deref(), mode) {
+                    (Some(name), _) => (name, None),
+                    (None, RunMode::Global) => (PROXY_GLOBAL, None),
+                    (None, RunMode::Rule) => {
                         router
                             .match_route_with_process(&mut sess, &mut find_process)
                             .await
                     }
-                    RunMode::Direct => (PROXY_DIRECT, None),
+                    (None, RunMode::Direct) => (PROXY_DIRECT, None),
                 };
 
                 let rule_summary = rule_summary(rule.map(Box::as_ref));
@@ -1692,8 +1708,9 @@ impl Dispatcher {
                         continue;
                     }
                 };
-                let track_global_selector =
-                    should_track_global_selector(mode, selected.handler.proto());
+                let track_global_selector = (fixed_outbound.is_none()
+                    || outbound_name == PROXY_GLOBAL)
+                    && should_track_global_selector(mode, selected.handler.proto());
                 let is_dynamic_group = matches!(
                     selected.handler.proto(),
                     OutboundType::Selector
@@ -2646,7 +2663,7 @@ impl Dispatcher {
         });
 
         let ss = s.clone();
-        let t2 = tokio::spawn(async move {
+        let mut t2 = tokio::spawn(async move {
             while let Some(packet) = remote_receiver_r.recv().await {
                 match local_w.send(packet).await {
                     Ok(_) => {}
@@ -2662,18 +2679,13 @@ impl Dispatcher {
         let (close_sender, close_receiver) = tokio::sync::oneshot::channel::<u8>();
 
         tokio::spawn(async move {
-            match close_receiver.await {
-                Ok(_) => {
-                    trace!("UDP close signal for {} received", s);
-                }
-                Err(_) => {
-                    trace!(
-                        "UDP close sender for {} dropped before explicit close; treating as normal shutdown",
-                        s
-                    );
-                }
+            // End both halves when the owner closes or either half finishes.
+            // This also releases idle per-client QUIC datagram sessions.
+            tokio::select! {
+                _ = close_receiver => trace!("UDP close signal for {s}"),
+                _ = &mut t1 => trace!("UDP inbound ended for {s}"),
+                _ = &mut t2 => trace!("UDP outbound ended for {s}"),
             }
-
             t1.abort();
             t2.abort();
         });
@@ -3843,7 +3855,10 @@ mod tests {
                 temp.path().join("cache.db").to_str().unwrap(),
                 false,
             ),
-            temp.path().to_string_lossy().to_string(),
+            crate::app::outbound::manager::OutboundContext {
+                cwd: temp.path().to_string_lossy().to_string(),
+                ..Default::default()
+            },
             None,
             registry,
             network_path_source,
@@ -4052,7 +4067,10 @@ mod tests {
                 temp.path().join("cache.db").to_str().unwrap(),
                 false,
             ),
-            temp.path().to_string_lossy().to_string(),
+            crate::app::outbound::manager::OutboundContext {
+                cwd: temp.path().to_string_lossy().to_string(),
+                ..Default::default()
+            },
             None,
             registry,
             network_path_source,

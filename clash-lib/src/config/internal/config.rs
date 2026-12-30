@@ -28,6 +28,7 @@ use crate::{
 };
 
 pub struct Config {
+    pub plugins: HashMap<String, def::PluginDef>,
     /// 1
     pub rules: Vec<RuleType>,
     /// 2
@@ -60,14 +61,17 @@ pub struct Config {
 /// In TUN + Fake-IP this hostname would escape to the OS resolver, including
 /// macOS service-scoped DNS paths which the TUN DNS hijack cannot guarantee.
 fn xhttp_secondary_system_dns_risk(
-    vless: &crate::config::internal::proxy::OutboundVless,
+    network: Option<&str>,
+    server: &str,
+    alpn: Option<&[String]>,
+    opts: Option<&crate::config::internal::proxy::XhttpOpt>,
 ) -> Option<&'static str> {
-    if vless.network.as_deref() != Some("xhttp") {
+    if network != Some("xhttp") {
         return None;
     }
-    let opts = vless.xhttp_opts.as_ref()?;
+    let opts = opts?;
     // The HTTP/3 transport uses the managed connector instead.
-    if matches!(vless.alpn.as_deref(), Some([version]) if version == "h3") {
+    if matches!(alpn, Some([version]) if version == "h3") {
         return None;
     }
     if let Some(download) = opts
@@ -77,7 +81,7 @@ fn xhttp_secondary_system_dns_risk(
         .or(opts.download_settings.as_ref())
     {
         let server = if download.address.is_empty() {
-            &vless.common_opts.server
+            server
         } else {
             &download.address
         };
@@ -85,14 +89,14 @@ fn xhttp_secondary_system_dns_risk(
             return Some("download-settings");
         }
     }
-    if matches!(vless.alpn.as_deref(), Some([version]) if version == "http/1.1")
+    if matches!(alpn, Some([version]) if version == "http/1.1")
         && let Some(upload) = opts.upload_settings.as_ref()
         && upload.address.parse::<IpAddr>().is_err()
     {
         return Some("upload-settings");
     }
-    if matches!(vless.alpn.as_deref(), Some([version]) if version == "http/1.1")
-        && vless.common_opts.server.parse::<IpAddr>().is_err()
+    if matches!(alpn, Some([version]) if version == "http/1.1")
+        && server.parse::<IpAddr>().is_err()
     {
         return Some("http/1.1");
     }
@@ -104,11 +108,32 @@ fn xhttp_secondary_system_dns_risk(
 pub(crate) fn validate_xhttp_secondary_managed_dns(
     outbound: &OutboundProxyProtocol,
 ) -> Result<(), Error> {
-    if let OutboundProxyProtocol::Vless(vless) = outbound
-        && let Some(context) = xhttp_secondary_system_dns_risk(vless)
-    {
+    let (protocol, network, server, alpn, opts) = match outbound {
+        OutboundProxyProtocol::Vless(p) => (
+            "vless",
+            &p.network,
+            &p.common_opts.server,
+            &p.alpn,
+            &p.xhttp_opts,
+        ),
+        #[cfg(feature = "vmess")]
+        OutboundProxyProtocol::Vmess(p) => (
+            "vmess",
+            &p.network,
+            &p.common_opts.server,
+            &p.alpn,
+            &p.xhttp_opts,
+        ),
+        _ => return Ok(()),
+    };
+    if let Some(context) = xhttp_secondary_system_dns_risk(
+        network.as_deref(),
+        server,
+        alpn.as_deref(),
+        opts.as_ref(),
+    ) {
         return Err(Error::InvalidConfig(format!(
-            "vless xhttp {context} requires an IP-literal secondary endpoint in TUN + Fake-IP; system DNS lookup is not protected by proxy-server-nameserver"
+            "{protocol} xhttp {context} requires an IP-literal secondary endpoint in TUN + Fake-IP; system DNS lookup is not protected by proxy-server-nameserver"
         )));
     }
     Ok(())
@@ -227,6 +252,38 @@ fn validate_macos_fake_ip_dns_egress(
 
 impl Config {
     pub fn validate(mut self) -> Result<Self, crate::Error> {
+        #[cfg(feature = "plugin")]
+        if let Some(name) = self
+            .plugins
+            .keys()
+            .find(|n| super::proxy::builtin_types().contains(&n.as_str()))
+        {
+            return Err(Error::InvalidConfig(format!(
+                "plugin `{name}` has the name of a built-in proxy type"
+            )));
+        }
+        #[cfg(feature = "plugin")]
+        for proxy in self.proxies.values() {
+            use super::proxy::{OutboundProxyProtocol, builtin_types};
+            if let OutboundProxy::ProxyServer(OutboundProxyProtocol::Plugin(p)) =
+                proxy
+                && !self.plugins.contains_key(&p.plugin)
+            {
+                return Err(Error::InvalidConfig(format!(
+                    "proxy `{}` has unknown type `{}`: expected one of {} or a \
+                     type declared under `plugins`",
+                    p.name,
+                    p.plugin,
+                    builtin_types().join(", ")
+                )));
+            }
+        }
+        #[cfg(not(feature = "plugin"))]
+        if !self.plugins.is_empty() {
+            return Err(Error::InvalidConfig(
+                "plugins require the 'plugin' feature".into(),
+            ));
+        }
         dns::config::validate_doh3_listener_feature(self.dns.listen.doh3.is_some())?;
         validate_default_nameserver_bootstrap(&self.dns.default_nameserver)?;
         #[cfg(target_os = "macos")]
@@ -523,8 +580,49 @@ impl Config {
                 )));
             }
         }
-        #[cfg(feature = "anytls")]
         for opts in &self.listeners {
+            if let super::listener::InboundOpts::Tunnel {
+                proxy: Some(name), ..
+            } = opts
+                // Provider membership can change after the configuration loads.
+                && self.proxy_providers.is_empty()
+                && name != super::proxy::PROXY_GLOBAL
+                && !self.proxies.contains_key(name)
+                && !self.proxy_groups.contains_key(name)
+            {
+                return Err(Error::InvalidConfig(format!(
+                    "proxy `{name}` referenced in a tunnel was not found"
+                )));
+            }
+            #[cfg(feature = "hysteria")]
+            if let InboundOpts::Hysteria2 {
+                common_opts,
+                password,
+                certificate,
+                private_key,
+                users,
+            } = opts
+            {
+                if certificate.is_some() != private_key.is_some() {
+                    return Err(Error::InvalidConfig(format!(
+                        "hysteria2 inbound '{}': certificate and private-key must be specified together",
+                        common_opts.name
+                    )));
+                }
+                let mut passwords = HashSet::new();
+                if (users.is_empty() && password.is_empty())
+                    || users.iter().any(|user| {
+                        user.password.is_empty()
+                            || !passwords.insert(user.password.as_str())
+                    })
+                {
+                    return Err(Error::InvalidConfig(format!(
+                        "hysteria2 inbound '{}': empty or duplicate password",
+                        common_opts.name
+                    )));
+                }
+            }
+            #[cfg(feature = "anytls")]
             if let InboundOpts::Anytls {
                 common_opts,
                 users,

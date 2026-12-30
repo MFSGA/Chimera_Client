@@ -1,3 +1,5 @@
+#[cfg(feature = "shadowquic")]
+use shadowquic::config::CongestionControl as SQCongestionControl;
 use std::{
     collections::HashMap,
     fmt::{Display, Formatter},
@@ -28,7 +30,7 @@ impl OutboundProxy {
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Debug)]
-#[serde(tag = "type")]
+#[serde(tag = "type", remote = "Self")]
 #[allow(clippy::large_enum_variant)]
 pub enum OutboundProxyProtocol {
     #[serde(rename = "direct")]
@@ -55,6 +57,122 @@ pub enum OutboundProxyProtocol {
     #[cfg(feature = "hysteria")]
     #[serde(rename = "hysteria2")]
     Hysteria2(OutboundHysteria2),
+    #[cfg(feature = "vmess")]
+    #[serde(rename = "vmess")]
+    Vmess(OutboundVmess),
+    #[cfg(feature = "tuic")]
+    #[serde(rename = "tuic")]
+    Tuic(OutboundTuic),
+    #[cfg(feature = "ssh")]
+    #[serde(rename = "ssh")]
+    Ssh(OutboundSsh),
+    #[cfg(feature = "shadowquic")]
+    #[serde(rename = "shadowquic")]
+    ShadowQuic(OutboundShadowQuic),
+    #[cfg(feature = "tailscale")]
+    #[serde(rename = "tailscale")]
+    Tailscale(OutboundTailscale),
+    #[cfg(feature = "onion")]
+    #[serde(rename = "tor")]
+    Tor(OutboundTor),
+    #[cfg(feature = "naive")]
+    #[serde(rename = "naive")]
+    Naive(OutboundNaive),
+    #[cfg(feature = "plugin")]
+    #[serde(skip)]
+    Plugin(OutboundPlugin),
+}
+
+impl<'de> Deserialize<'de> for OutboundProxyProtocol {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[cfg(feature = "plugin")]
+        {
+            use serde::de::Error as _;
+            let value = Value::deserialize(deserializer)?;
+            if let Some(typ) = value.get("type").and_then(Value::as_str)
+                && !builtin_types().contains(&typ)
+            {
+                return OutboundPlugin::from_value(value)
+                    .map(OutboundProxyProtocol::Plugin)
+                    .map_err(D::Error::custom);
+            }
+            OutboundProxyProtocol::deserialize(value).map_err(D::Error::custom)
+        }
+        #[cfg(not(feature = "plugin"))]
+        OutboundProxyProtocol::deserialize(deserializer)
+    }
+}
+
+impl serde::Serialize for OutboundProxyProtocol {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        match self {
+            #[cfg(feature = "plugin")]
+            OutboundProxyProtocol::Plugin(p) => p.raw.serialize(serializer),
+            _ => OutboundProxyProtocol::serialize(self, serializer),
+        }
+    }
+}
+
+/// The `type` values handled by built-in protocols in this build.
+#[cfg(feature = "plugin")]
+pub fn builtin_types() -> &'static [&'static str] {
+    // Reserve disabled protocols, too. A plugin cannot take over their YAML.
+    &[
+        "direct",
+        "reject",
+        "ss",
+        "socks5",
+        "anytls",
+        "vless",
+        "wireguard",
+        "trojan",
+        "hysteria2",
+        "vmess",
+        "tuic",
+        "ssh",
+        "shadowquic",
+        "tailscale",
+        "tor",
+        "naive",
+    ]
+}
+
+#[cfg(feature = "plugin")]
+#[derive(Debug, Clone)]
+pub struct OutboundPlugin {
+    pub name: String,
+    /// The plugin serving this proxy: the entry's `type`.
+    pub plugin: String,
+    pub server: Option<String>,
+    pub connect_via: Option<String>,
+    pub raw: Value,
+}
+
+#[cfg(feature = "plugin")]
+impl OutboundPlugin {
+    fn from_value(raw: Value) -> Result<Self, String> {
+        // Absent or null is `None`; any other non-string is an error.
+        let field = |k: &str| match raw.get(k) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(s)) => Ok(Some(s.clone())),
+            Some(_) => Err(format!("field `{k}` must be a string")),
+        };
+        let name = field("name")?.ok_or("missing field `name`")?;
+        let plugin = field("type")?.ok_or("missing field `type`")?;
+        Ok(Self {
+            name,
+            plugin,
+            server: field("server")?,
+            connect_via: field("dialer-proxy")?.or(field("connect-via")?),
+            raw,
+        })
+    }
 }
 
 impl OutboundProxyProtocol {
@@ -77,10 +195,26 @@ impl OutboundProxyProtocol {
             OutboundProxyProtocol::Trojan(proxy) => Some(&proxy.common_opts.server),
             #[cfg(feature = "hysteria")]
             OutboundProxyProtocol::Hysteria2(proxy) => Some(&proxy.server),
+            #[cfg(feature = "vmess")]
+            OutboundProxyProtocol::Vmess(p) => Some(&p.common_opts.server),
+            #[cfg(feature = "tuic")]
+            OutboundProxyProtocol::Tuic(p) => Some(&p.common_opts.server),
+            #[cfg(feature = "ssh")]
+            OutboundProxyProtocol::Ssh(p) => Some(&p.common_opts.server),
+            #[cfg(feature = "shadowquic")]
+            OutboundProxyProtocol::ShadowQuic(p) => Some(&p.common_opts.server),
+            #[cfg(feature = "tailscale")]
+            OutboundProxyProtocol::Tailscale(_) => None,
+            #[cfg(feature = "onion")]
+            OutboundProxyProtocol::Tor(_) => None,
+            #[cfg(feature = "naive")]
+            OutboundProxyProtocol::Naive(p) => Some(&p.common_opts.server),
+            #[cfg(feature = "plugin")]
+            OutboundProxyProtocol::Plugin(p) => p.server.as_deref(),
         }
     }
 
-    pub(crate) fn type_name(&self) -> &'static str {
+    pub(crate) fn type_name(&self) -> &str {
         match self {
             OutboundProxyProtocol::Direct(_) => "direct",
             OutboundProxyProtocol::Reject(_) => "reject",
@@ -96,6 +230,22 @@ impl OutboundProxyProtocol {
             OutboundProxyProtocol::Trojan(_) => "trojan",
             #[cfg(feature = "hysteria")]
             OutboundProxyProtocol::Hysteria2(_) => "hysteria2",
+            #[cfg(feature = "vmess")]
+            OutboundProxyProtocol::Vmess(_) => "vmess",
+            #[cfg(feature = "tuic")]
+            OutboundProxyProtocol::Tuic(_) => "tuic",
+            #[cfg(feature = "ssh")]
+            OutboundProxyProtocol::Ssh(_) => "ssh",
+            #[cfg(feature = "shadowquic")]
+            OutboundProxyProtocol::ShadowQuic(_) => "shadowquic",
+            #[cfg(feature = "tailscale")]
+            OutboundProxyProtocol::Tailscale(_) => "tailscale",
+            #[cfg(feature = "onion")]
+            OutboundProxyProtocol::Tor(_) => "tor",
+            #[cfg(feature = "naive")]
+            OutboundProxyProtocol::Naive(_) => "naive",
+            #[cfg(feature = "plugin")]
+            OutboundProxyProtocol::Plugin(p) => &p.plugin,
         }
     }
 
@@ -117,6 +267,22 @@ impl OutboundProxyProtocol {
             OutboundProxyProtocol::Trojan(trojan) => &trojan.common_opts.name,
             #[cfg(feature = "hysteria")]
             OutboundProxyProtocol::Hysteria2(hysteria2) => &hysteria2.name,
+            #[cfg(feature = "vmess")]
+            OutboundProxyProtocol::Vmess(p) => &p.common_opts.name,
+            #[cfg(feature = "tuic")]
+            OutboundProxyProtocol::Tuic(p) => &p.common_opts.name,
+            #[cfg(feature = "ssh")]
+            OutboundProxyProtocol::Ssh(p) => &p.common_opts.name,
+            #[cfg(feature = "shadowquic")]
+            OutboundProxyProtocol::ShadowQuic(p) => &p.common_opts.name,
+            #[cfg(feature = "tailscale")]
+            OutboundProxyProtocol::Tailscale(p) => &p.name,
+            #[cfg(feature = "onion")]
+            OutboundProxyProtocol::Tor(p) => &p.name,
+            #[cfg(feature = "naive")]
+            OutboundProxyProtocol::Naive(p) => &p.common_opts.name,
+            #[cfg(feature = "plugin")]
+            OutboundProxyProtocol::Plugin(p) => &p.name,
         }
     }
 
@@ -149,8 +315,255 @@ impl OutboundProxyProtocol {
             }
             #[cfg(feature = "hysteria")]
             OutboundProxyProtocol::Hysteria2(_) => None,
+            #[cfg(feature = "vmess")]
+            OutboundProxyProtocol::Vmess(p) => p.common_opts.connect_via.as_deref(),
+            #[cfg(feature = "tuic")]
+            OutboundProxyProtocol::Tuic(p) => p.common_opts.connect_via.as_deref(),
+            #[cfg(feature = "ssh")]
+            OutboundProxyProtocol::Ssh(p) => p.common_opts.connect_via.as_deref(),
+            #[cfg(feature = "shadowquic")]
+            OutboundProxyProtocol::ShadowQuic(p) => {
+                p.common_opts.connect_via.as_deref()
+            }
+            #[cfg(feature = "tailscale")]
+            OutboundProxyProtocol::Tailscale(_) => None,
+            #[cfg(feature = "onion")]
+            OutboundProxyProtocol::Tor(_) => None,
+            #[cfg(feature = "naive")]
+            OutboundProxyProtocol::Naive(p) => p.common_opts.connect_via.as_deref(),
+            #[cfg(feature = "plugin")]
+            OutboundProxyProtocol::Plugin(p) => p.connect_via.as_deref(),
         }
     }
+}
+
+#[cfg(feature = "naive")]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
+#[serde(rename_all = "kebab-case")]
+pub struct OutboundNaive {
+    #[serde(flatten)]
+    pub common_opts: CommonConfigOptions,
+    #[serde(deserialize_with = "utils::deserialize_text")]
+    pub username: String,
+    #[serde(deserialize_with = "utils::deserialize_text")]
+    pub password: String,
+    /// HTTP/2 by default; QUIC when true.
+    #[serde(default)]
+    pub quic: bool,
+    pub concurrency: Option<u32>,
+    pub congestion_controller: Option<String>,
+    /// File path or inline PEM containing trusted server CA certificates.
+    pub ca_cert: Option<String>,
+    pub cronet_lib_path: Option<String>,
+    /// CONNECT deadline in milliseconds, including engine initialization.
+    pub request_timeout: Option<u64>,
+    /// UoT v2 requires a compatible server and is opt-in.
+    #[serde(default)]
+    pub udp: bool,
+    /// Recognized so unsupported TLS bypasses/overrides cannot be ignored.
+    pub skip_cert_verify: Option<bool>,
+    pub sni: Option<String>,
+}
+
+#[cfg(feature = "vmess")]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Default)]
+#[serde(rename_all = "kebab-case")]
+pub struct OutboundVmess {
+    pub alpn: Option<Vec<String>>,
+    #[serde(flatten)]
+    pub common_opts: CommonConfigOptions,
+    pub uuid: String,
+    #[serde(alias = "alterId")]
+    pub alter_id: u16,
+    pub cipher: Option<String>,
+    pub udp: Option<bool>,
+    pub tls: Option<bool>,
+    pub skip_cert_verify: Option<bool>,
+    /// SHA-256 of the server's certificate in hex. It may be self-signed then.
+    pub fingerprint: Option<String>,
+    #[serde(alias = "servername")]
+    pub server_name: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_network")]
+    pub network: Option<String>,
+    pub ws_opts: Option<WsOpt>,
+    pub h2_opts: Option<H2Opt>,
+    pub grpc_opts: Option<GrpcOpt>,
+    #[serde(alias = "splithttp-opts")]
+    pub xhttp_opts: Option<XhttpOpt>,
+    /// File path or inline PEM client certificate for mTLS.
+    /// Must be set together with `tls-key`.
+    pub tls_cert: Option<String>,
+    /// File path or inline PEM client private key for mTLS.
+    /// Must be set together with `tls-cert`.
+    pub tls_key: Option<String>,
+}
+
+#[cfg(feature = "onion")]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Default)]
+#[serde(rename_all = "kebab-case")]
+pub struct OutboundTor {
+    pub name: String,
+    pub interface: Option<String>,
+    pub routing_mark: Option<u32>,
+}
+
+#[cfg(feature = "tuic")]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Default)]
+#[serde(rename_all = "kebab-case")]
+pub struct OutboundTuic {
+    #[serde(flatten)]
+    pub common_opts: CommonConfigOptions,
+    pub uuid: uuid::Uuid,
+    #[serde(deserialize_with = "utils::deserialize_text")]
+    pub password: String,
+    /// override field 'server' dns record
+    pub ip: Option<String>,
+    pub heartbeat_interval: Option<u64>,
+    /// h3
+    pub alpn: Option<Vec<String>>,
+    pub disable_sni: Option<bool>,
+    pub reduce_rtt: Option<bool>,
+    /// millis
+    pub request_timeout: Option<u64>,
+    pub udp_relay_mode: Option<String>,
+    pub congestion_controller: Option<String>,
+    /// bytes
+    pub max_udp_relay_packet_size: Option<u64>,
+    pub fast_open: Option<bool>,
+    pub skip_cert_verify: Option<bool>,
+    pub max_open_stream: Option<u64>,
+    pub sni: Option<String>,
+    /// millis
+    pub gc_interval: Option<u64>,
+    /// millis
+    pub gc_lifetime: Option<u64>,
+    pub send_window: Option<u64>,
+    pub receive_window: Option<u64>,
+    /// File path or inline PEM client certificate for mTLS.
+    /// Must be set together with `tls-key`.
+    pub tls_cert: Option<String>,
+    /// File path or inline PEM client private key for mTLS.
+    /// Must be set together with `tls-cert`.
+    pub tls_key: Option<String>,
+}
+
+#[cfg(feature = "shadowquic")]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Default)]
+#[serde(rename_all = "kebab-case")]
+pub struct OutboundShadowQuic {
+    #[serde(flatten)]
+    pub common_opts: CommonConfigOptions,
+    /// jls password, must be the same as the server
+    #[serde(deserialize_with = "utils::deserialize_text")]
+    pub password: String,
+    /// jls username, must be the same as the server
+    #[serde(deserialize_with = "utils::deserialize_text")]
+    pub username: String,
+    /// server name, must be the same as the server jls_upstream
+    /// domain name
+    pub server_name: String,
+    /// alpn, default to "h3"
+    pub alpn: Option<Vec<String>>,
+    /// initial mtu, must be larger than min mtu, at least to be 1200.
+    /// 1400 is recommended for high packet loss network. default to be 1300
+    pub initial_mtu: Option<u16>,
+    /// congestion control, default to "bbr"
+    pub congestion_control: Option<SQCongestionControl>, // bbr, new-reno, cubic
+    /// set to true to enable zero rtt, default to true
+    pub zero_rtt: Option<bool>,
+    /// if true, use quic stream to send UDP, otherwise use quic datagram
+    /// extension, similar to native UDP in TUIC
+    pub over_stream: Option<bool>,
+    /// minimum mtu, must be smaller than initial mtu, at least to be 1200.
+    /// 1400 is recommended for high packet loss network. default to be 1290
+    pub min_mtu: Option<u16>,
+    /// keep alive interval in milliseconds
+    /// 0 means disable keep alive, should be smaller than 30_000(idle time)
+    pub keep_alive_interval: Option<u32>,
+    /// Generalized Segmentation Offload for QUIC udp connection, default to
+    /// true.
+    pub gso: Option<bool>,
+    /// MTU discovery for QUIC connection, default to true. If false, will use
+    /// initial mtu as fixed mtu. This is useful for network with stable MTU
+    /// and high packet loss.
+    pub mtu_discovery: Option<bool>,
+}
+
+#[cfg(feature = "ssh")]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Default)]
+#[serde(rename_all = "kebab-case")]
+pub struct OutboundSsh {
+    #[serde(flatten)]
+    pub common_opts: CommonConfigOptions,
+    #[serde(deserialize_with = "utils::deserialize_text")]
+    pub username: String,
+    #[serde(default, deserialize_with = "utils::deserialize_text")]
+    pub password: Option<String>,
+    pub private_key: Option<String>,
+    #[serde(default, deserialize_with = "utils::deserialize_text")]
+    pub private_key_passphrase: Option<String>,
+    /// Public keys to accept from the server. Any is accepted if not set.
+    pub host_key: Option<Vec<String>>,
+    pub host_key_algorithms: Option<Vec<String>>,
+    pub totp_opt: Option<TotpOption>,
+}
+
+#[cfg(feature = "tailscale")]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Default, Clone)]
+#[serde(rename_all = "kebab-case")]
+pub struct OutboundTailscale {
+    pub name: String,
+    pub state_dir: Option<String>,
+    pub auth_key: Option<String>,
+    pub hostname: Option<String>,
+    pub control_url: Option<String>,
+    pub client_name: Option<String>,
+    #[serde(default)]
+    pub ephemeral: bool,
+}
+
+#[cfg(feature = "tailscale")]
+impl OutboundTailscale {
+    /// Resolve a relative `state_dir` against `cwd` so that configs can use
+    /// portable relative paths (e.g. `state-dir: "tailscale"`) instead of
+    /// platform-specific absolute paths.
+    ///
+    /// `cwd` is normally the absolute directory containing the config file.
+    /// Relative `cwd` values (such as the default `.`) are made absolute
+    /// against the process working directory when possible, so the resolved
+    /// path does not depend on the working directory at open time.
+    ///
+    /// Because `state_dir` is a `String`, non-UTF-8 paths are converted
+    /// lossily; prefer a UTF-8 working directory to avoid silent corruption.
+    pub fn resolve_state_dir(&mut self, cwd: &std::path::Path) {
+        if let Some(ref state_dir) = self.state_dir {
+            let path = std::path::Path::new(state_dir);
+            if path.is_relative() {
+                let cwd =
+                    std::path::absolute(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+                self.state_dir = Some(cwd.join(path).to_string_lossy().into_owned());
+            }
+        }
+    }
+}
+
+#[cfg(feature = "ssh")]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
+#[serde(rename_all = "kebab-case")]
+pub enum TotpOption {
+    OtpAuth(String),
+    Common(Totp),
+}
+
+#[cfg(feature = "ssh")]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Default, Clone)]
+#[serde(rename_all = "kebab-case")]
+pub struct Totp {
+    pub secret: String,
+    pub screw: u8,
+    pub step: u64,
+    pub digits: usize,
+    pub algorithm: totp_rs::Algorithm,
 }
 
 impl TryFrom<HashMap<String, Value>> for OutboundProxyProtocol {
@@ -190,6 +603,22 @@ impl Display for OutboundProxyProtocol {
             OutboundProxyProtocol::Trojan(_) => write!(f, "Trojan"),
             #[cfg(feature = "hysteria")]
             OutboundProxyProtocol::Hysteria2(_) => write!(f, "Hysteria2"),
+            #[cfg(feature = "vmess")]
+            OutboundProxyProtocol::Vmess(_) => f.write_str("Vmess"),
+            #[cfg(feature = "tuic")]
+            OutboundProxyProtocol::Tuic(_) => f.write_str("Tuic"),
+            #[cfg(feature = "ssh")]
+            OutboundProxyProtocol::Ssh(_) => f.write_str("Ssh"),
+            #[cfg(feature = "shadowquic")]
+            OutboundProxyProtocol::ShadowQuic(_) => f.write_str("ShadowQuic"),
+            #[cfg(feature = "tailscale")]
+            OutboundProxyProtocol::Tailscale(_) => f.write_str("Tailscale"),
+            #[cfg(feature = "onion")]
+            OutboundProxyProtocol::Tor(_) => f.write_str("Tor"),
+            #[cfg(feature = "naive")]
+            OutboundProxyProtocol::Naive(_) => f.write_str("Naive"),
+            #[cfg(feature = "plugin")]
+            OutboundProxyProtocol::Plugin(p) => f.write_str(&p.plugin),
         }
     }
 }
@@ -249,16 +678,11 @@ pub struct OutboundAnytls {
     pub alpn: Option<Vec<String>>,
     pub sni: Option<String>,
     pub skip_cert_verify: Option<bool>,
-    /// Parsed for config compatibility; currently not applied by the runtime.
     pub fingerprint: Option<String>,
-    /// Parsed for config compatibility; currently not applied by the runtime.
     pub client_fingerprint: Option<String>,
     pub udp: Option<bool>,
-    /// Parsed for config compatibility; currently not applied by the runtime.
     pub idle_session_check_interval: Option<u64>,
-    /// Parsed for config compatibility; currently not applied by the runtime.
     pub idle_session_timeout: Option<u64>,
-    /// Parsed for config compatibility; currently not applied by the runtime.
     pub min_idle_session: Option<u64>,
     /// File path or inline PEM client certificate for mTLS.
     /// Must be set together with `tls-key`.
@@ -368,7 +792,7 @@ pub struct CommonConfigOptions {
     pub connect_via: Option<String>,
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Debug, Default)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Default, Clone)]
 #[serde(rename_all = "kebab-case")]
 #[allow(dead_code)]
 pub struct WsOpt {
@@ -380,7 +804,7 @@ pub struct WsOpt {
     pub v2ray_http_upgrade_fast_open: Option<bool>,
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Debug, Default)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Default, Clone)]
 #[serde(rename_all = "kebab-case")]
 #[allow(dead_code)]
 pub struct H2Opt {
@@ -388,7 +812,7 @@ pub struct H2Opt {
     pub path: Option<String>,
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Debug, Default)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Default, Clone)]
 #[serde(rename_all = "kebab-case")]
 #[allow(dead_code)]
 pub struct GrpcOpt {
@@ -575,8 +999,10 @@ pub struct OutboundVless {
     #[serde(alias = "servername", alias = "serverName")]
     pub server_name: Option<String>,
     pub sni: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_network")]
     pub network: Option<String>,
-    #[serde(alias = "xhttpOpts")]
+    pub h2_opts: Option<H2Opt>,
+    #[serde(alias = "xhttpOpts", alias = "splithttp-opts")]
     pub xhttp_opts: Option<XhttpOpt>,
     #[cfg(feature = "ws")]
     pub ws_opts: Option<WsOpt>,
@@ -1652,4 +2078,17 @@ mod anytls_tests {
         assert_eq!(config.idle_session_timeout, Some(300));
         assert_eq!(config.min_idle_session, Some(2));
     }
+}
+
+fn deserialize_network<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    let network = <Option<String> as serde::Deserialize>::deserialize(deserializer)?;
+    Ok(network.map(|v| {
+        if v == "splithttp" {
+            "xhttp".to_owned()
+        } else {
+            v
+        }
+    }))
 }

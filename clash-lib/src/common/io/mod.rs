@@ -941,7 +941,7 @@ fn vision_splice_probe(
 }
 
 #[cfg(test)]
-async fn copy_buf_bidirectional_with_timeout<A, B>(
+pub(crate) async fn copy_buf_bidirectional_with_timeout<A, B>(
     a: &mut A,
     b: &mut B,
     size: usize,
@@ -1868,3 +1868,21 @@ impl<T: ReadExactBase> ReadExt for T {
         }
     }
 }
+
+#[cfg(any(
+    feature = "tuic",
+    feature = "shadowquic",
+    feature = "tailscale",
+    feature = "plugin"
+))]
+mod guarded;
+#[cfg(any(
+    feature = "tuic",
+    feature = "shadowquic",
+    feature = "tailscale",
+    feature = "plugin"
+))]
+pub use guarded::Guarded;
+
+#[cfg(feature = "vmess")]
+pub mod chunked;

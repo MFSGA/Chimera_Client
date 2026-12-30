@@ -69,6 +69,7 @@ pub(super) fn convert(mut c: def::Config) -> Result<config::Config, crate::Error
     validate_dns_tun_ipv6(c.ipv6, &dns, &tun)?;
 
     config::Config {
+        plugins: c.plugins.take().unwrap_or_default(),
         proxies: c.proxy.take().unwrap_or_default().into_iter().try_fold(
             HashMap::from([
                 (

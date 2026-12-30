@@ -2,26 +2,14 @@
 // hashes it. Changing the bytes on the wire would invalidate Finished.
 use rand::{RngExt, distr::Distribution};
 use rustls_shadow_tls::{
-    ClientConfig, ClientConnection, RootCertStore, crypto::CryptoProvider,
-    pki_types::ServerName,
+    ClientConfig, ClientConnection, RootCertStore, pki_types::ServerName,
 };
 use std::{io, io::Write, sync::Arc};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+use super::super::profiled_tls_provider as provider;
 use super::{prelude::*, stream::ProxyTlsStream, utils::Hmac};
 use crate::{common::errors::map_io_error, proxy::AnyStream};
-
-fn provider() -> io::Result<CryptoProvider> {
-    #[cfg(feature = "aws-lc-rs")]
-    return Ok(rustls_shadow_tls::crypto::aws_lc_rs::default_provider());
-    #[cfg(all(not(feature = "aws-lc-rs"), feature = "ring"))]
-    return Ok(rustls_shadow_tls::crypto::ring::default_provider());
-    #[cfg(not(any(feature = "aws-lc-rs", feature = "ring")))]
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "ShadowTLS handshake requires an aws-lc-rs or ring TLS provider",
-    ))
-}
 
 pub(super) async fn connect(
     stream: &mut ProxyTlsStream<AnyStream>,

@@ -23,6 +23,33 @@ use crate::{
 
 use downcast_rs::{Downcast, impl_downcast};
 
+#[cfg(feature = "naive")]
+pub mod naive;
+#[cfg(feature = "plugin")]
+pub mod plugin;
+#[cfg(feature = "tuic")]
+mod quic_offload;
+#[cfg(feature = "shadowquic")]
+pub mod shadowquic;
+#[cfg(feature = "ssh")]
+pub mod ssh;
+#[cfg(feature = "tailscale")]
+pub mod tailscale;
+#[cfg(feature = "onion")]
+pub mod tor;
+#[cfg(feature = "tuic")]
+pub mod tuic;
+#[cfg(feature = "vmess")]
+pub mod vmess;
+#[cfg(any(feature = "tuic", feature = "naive"))]
+mod wind;
+/// The plugins one configuration declares, by the proxy type they provide.
+#[cfg(feature = "plugin")]
+#[derive(Clone, Default)]
+pub struct Plugins {
+    by_type: Arc<std::collections::HashMap<String, Arc<plugin::LoadedPlugin>>>,
+}
+
 pub mod direct;
 pub mod reject;
 
@@ -49,6 +76,7 @@ pub mod tproxy;
 pub mod trojan;
 #[cfg(feature = "tun")]
 pub mod tun;
+pub mod tunnel;
 pub mod utils;
 pub mod vless;
 #[cfg(feature = "wireguard")]
@@ -228,6 +256,8 @@ impl_downcast!(ClientStream);
 #[derive(Serialize, Deserialize, Clone, Copy, Debug)]
 pub enum OutboundType {
     Shadowsocks,
+    Naive,
+    Plugin,
     Vmess,
     Vless,
     Trojan,
@@ -258,6 +288,8 @@ impl Display for OutboundType {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             OutboundType::Shadowsocks => write!(f, "Shadowsocks"),
+            OutboundType::Naive => f.write_str("Naive"),
+            OutboundType::Plugin => f.write_str("Plugin"),
             OutboundType::Vmess => write!(f, "Vmess"),
             OutboundType::Vless => write!(f, "Vless"),
             OutboundType::Trojan => write!(f, "Trojan"),
@@ -313,8 +345,130 @@ pub type AnyOutboundDatagram =
 
 /// Plain outbound implements this trait to serialize itself for rest API
 /// response.
+/// The fields a proxy adds to its API entry, depending on its type. Must not
+/// contain passwords, UUIDs or keys: `password` and `private_key` only tell
+/// that there is one.
+#[derive(Default, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct ProxyInfo {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tls: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sni: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skip_cert_verify: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disable_sni: Option<bool>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub alpn: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub password: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub private_key: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub public_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cipher: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alter_id: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub obfs: Option<&'static str>,
+    /// `true` for Shadowsocks, else the name of the plugin.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plugin: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub udp_relay_mode: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quic: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state_dir: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hostname: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub control_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ephemeral: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auth_key_set: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<serde_json::Value>,
+}
+
 #[async_trait]
 pub trait PlainProxyAPIResponse: OutboundHandler {
     /// used in the API responses.
-    async fn as_map(&self) -> HashMap<String, Box<dyn ErasedSerialize + Send>>;
+    fn info(&self) -> ProxyInfo {
+        ProxyInfo::default()
+    }
+
+    async fn as_map(&self) -> HashMap<String, Box<dyn ErasedSerialize + Send>> {
+        let mut fields: HashMap<String, Box<dyn ErasedSerialize + Send>> =
+            HashMap::new();
+        fields.insert("name".into(), Box::new(self.name().to_owned()));
+        fields.insert("type".into(), Box::new(self.proto().to_string()));
+        if let Ok(serde_json::Value::Object(info)) =
+            serde_json::to_value(self.info())
+        {
+            for (key, value) in info {
+                fields.insert(key, Box::new(value));
+            }
+        }
+        fields
+    }
+}
+
+#[cfg(any(
+    feature = "vmess",
+    feature = "tuic",
+    feature = "ssh",
+    feature = "shadowquic",
+    feature = "tailscale",
+    feature = "onion",
+    feature = "naive",
+    feature = "plugin"
+))]
+async fn chained_stream(
+    io: AnyStream,
+    name: &str,
+    paths: impl IntoIterator<Item = crate::app::flow::NetworkPathId>,
+) -> BoxedChainedStream {
+    use crate::app::dispatcher::{ChainedStream, ChainedStreamWrapper};
+    let chained = ChainedStreamWrapper::new_with_network_path_ids(
+        io,
+        paths.into_iter().collect(),
+    );
+    chained.append_to_chain(name).await;
+    Box::new(chained)
+}
+
+#[cfg(any(
+    feature = "vmess",
+    feature = "tuic",
+    feature = "shadowquic",
+    feature = "tailscale",
+    feature = "naive",
+    feature = "plugin"
+))]
+async fn chained_datagram(
+    io: AnyOutboundDatagram,
+    name: &str,
+    paths: impl IntoIterator<Item = crate::app::flow::NetworkPathId>,
+) -> BoxedChainedDatagram {
+    use crate::app::dispatcher::{ChainedDatagram, ChainedDatagramWrapper};
+    let chained = ChainedDatagramWrapper::new_with_network_path_ids(
+        io,
+        paths.into_iter().collect(),
+    );
+    chained.append_to_chain(name).await;
+    Box::new(chained)
 }

@@ -846,6 +846,26 @@ pub async fn new_udp_socket(
     // address or interface.
     family_hint: Option<std::net::SocketAddr>,
 ) -> std::io::Result<UdpSocket> {
+    UdpSocket::from_std(new_udp_socket_blocking(
+        src,
+        iface,
+        #[cfg(target_os = "linux")]
+        so_mark,
+        ipv6_enabled,
+        family_hint,
+    )?)
+}
+
+pub(crate) fn new_udp_socket_blocking(
+    src: Option<SocketAddr>,
+    iface: Option<&OutboundInterface>,
+    #[cfg(target_os = "linux")] so_mark: Option<u32>,
+    ipv6_enabled: bool,
+    // Optional family hint for the socket.
+    // If not provided, the family will be determined based on the source
+    // address or interface.
+    family_hint: Option<std::net::SocketAddr>,
+) -> std::io::Result<std::net::UdpSocket> {
     if !ipv6_enabled
         && (family_hint.is_some_and(|addr| addr.is_ipv6())
             || src.is_some_and(|addr| addr.is_ipv6()))
@@ -957,7 +977,7 @@ pub async fn new_udp_socket(
     socket.set_broadcast(true)?;
     socket.set_nonblocking(true)?;
 
-    UdpSocket::from_std(socket.into())
+    Ok(socket.into())
 }
 
 /// Create an outbound UDP socket protected from being routed back into TUN.

@@ -11,3 +11,8 @@ pub mod trie;
 pub mod utils;
 
 pub mod defer;
+
+#[cfg(feature = "vmess")]
+pub mod crypto;
+#[cfg(any(feature = "tuic", feature = "shadowquic", feature = "naive"))]
+pub mod singleflight;

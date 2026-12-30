@@ -26,12 +26,33 @@ pub(super) fn convert(
         c.bind_address
     };
 
-    let inbounds = raw.unwrap_or_default().into_iter().collect::<Vec<_>>();
+    let mut inbounds = raw.unwrap_or_default();
+    for tunnel in c.tunnels.iter().flatten() {
+        inbounds.push(
+            tunnel.to_listener(c.routing_mark, c.allow_lan.unwrap_or_default())?,
+        );
+    }
+    let mut tunnel_sockets = HashSet::new();
 
     let mut all_inbounds = HashSet::new();
-    for inbound in inbounds {
+    for mut inbound in inbounds {
+        if let InboundOpts::Tunnel {
+            common_opts,
+            network,
+            target,
+            ..
+        } = &mut inbound
+        {
+            crate::config::tunnel::validate_listener(
+                (common_opts.listen.0, common_opts.port).into(),
+                network,
+                target,
+                c.ipv6,
+                &mut tunnel_sockets,
+            )?;
+        }
         if all_inbounds.contains(&inbound) {
-            warn!("Duplicate inbound listener found: {:?}", inbound);
+            warn!(name = %inbound.common_opts().name, "Duplicate inbound listener");
             continue;
         }
         all_inbounds.insert(inbound);

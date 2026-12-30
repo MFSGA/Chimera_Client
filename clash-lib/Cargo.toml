@@ -22,6 +22,7 @@ futures = "0.3"
 async-recursion = { version = "1", optional = true }
 async-trait = "0.1"
 http = "1"
+h2 = "0.4"
 hyper = { version = "1", features = ["http1", "http2", "client", "server"] }
 hyper-util = { version = "0.1", features = ["full"] }
 
@@ -165,7 +166,49 @@ sha1 = "0.11"
 
 byteorder = "1"
 
+aes = { version = "0.9", optional = true }
+cfb-mode = { version = "0.9", optional = true }
+const-fnv1a-hash = { version = "1", optional = true }
+crc32fast = { version = "1", optional = true }
+wind-tuic = { version = "=0.2.2", optional = true, default-features = false, features = ["client", "quinn"] }
+wind-core = { version = "=0.2.2", optional = true, default-features = false }
+wind-quic = { version = "=0.2.2", optional = true, default-features = false, features = ["quinn"] }
+wind-quinn = { package = "wind-quinn", version = "=0.1.0-0ebaf7e.1", optional = true, default-features = false, features = ["runtime-tokio"] }
+wind-quinn-proto = { package = "wind-quinn-proto", version = "=0.1.0-0ebaf7e.1", optional = true, default-features = false }
+aes-gcm = { version = "0.11", optional = true }
+wind-naive = { version = "=0.2.2", optional = true, default-features = false }
+russh = { version = "0.67.1", default-features = false, features = [
+    "aws-lc-rs",
+    "cipher-aes-ctr",
+    "cipher-aes-gcm",
+    "hash-sha1",
+    "kex-dh",
+    "kex-ecdh",
+    "key-ecdsa",
+    "key-encryption",
+    "key-rsa",
+], optional = true }
+dirs = { version = "7.0", optional = true }
+totp-rs = { version = "6", features = ["serde"], optional = true }
+ssh-key = { optional = true, version = "0.7", features = ["std"] }
+shadowquic = { version = "0.4.13", optional = true, default-features = false, features = ["aws-lc-rs"] }
+rustls-jls = { version = "1.3", optional = true, default-features = false }
+tailscale = { version = "0.8.1", optional = true }
+arti-client = { version = "0.49", optional = true, default-features = false, features = ["tokio", "rustls", "static-sqlite"] }
+tor-rtcompat = { version = "0.49", optional = true, default-features = false, features = ["tokio", "rustls"] }
+wasmtime = { version = "52", optional = true, default-features = false, features = ["runtime", "std", "cranelift", "parallel-compilation", "async", "component-model", "component-model-async"] }
+wasmtime-wasi = { version = "52", optional = true, default-features = false, features = ["p2", "p3"] }
+
 [features]
+vmess = ["dep:aes-gcm", "aws-lc-rs", "dep:aes", "dep:cfb-mode", "dep:const-fnv1a-hash", "dep:crc32fast"]
+tuic = ["aws-lc-rs", "dep:wind-tuic", "dep:wind-core", "dep:wind-quic", "dep:wind-quinn", "dep:wind-quinn-proto"]
+naive = ["dep:wind-naive", "dep:wind-core", "wind-naive/dynamic"]
+ssh = ["dep:russh", "dep:dirs", "dep:totp-rs", "dep:ssh-key"]
+shadowquic = ["aws-lc-rs", "dep:shadowquic", "shadowquic?/shadowquic-quinn", "dep:rustls-jls"]
+tailscale = ["dep:tailscale"]
+onion = ["dep:arti-client", "dep:tor-rtcompat", "arti-client/onion-service-client"]
+plugin = ["dep:wasmtime", "dep:wasmtime-wasi"]
+
 default = [
     "zero_copy",
     "tls",
@@ -215,7 +258,7 @@ dns-doh3-ring = ["ring", "chimera-dns/doh3-ring"]
 
 ws = ["tokio-tungstenite"]
 
-anytls = ["tls", "dep:rcgen"]
+anytls = ["tls", "dep:rcgen", "dep:rustls-shadow-tls"]
 shadowsocks = ["dep:shadowsocks", "dep:blake3", "dep:rustls-shadow-tls"]
 wireguard = ["dep:async-recursion", "dep:boringtun", "dep:smoltcp"]
 trojan = ["tls"]
@@ -226,6 +269,9 @@ hysteria = [
     "dep:blake2",
     "dep:digest",
     "dep:chimera-hysteria2-core",
+    "dep:h3",
+    "dep:h3-quinn",
+    "dep:rcgen",
 ]
 xhttp-h3 = [
     "tls",
@@ -281,6 +327,14 @@ rtnetlink = "0.24"
 anyhow = "1"
 
 [dev-dependencies]
+hex = "0.4"
+chacha20poly1305 = "0.11"
+aead = "0.6"
+rand_chacha = "0.10"
+tracing-test = "0.2"
+eyre = "0.6"
+wind-tuic = { version = "=0.2.2", default-features = false, features = ["server", "client", "quinn"] }
+wind-base = "=0.2.2"
 bollard = "0.21"
 rcgen = "0.14"
 mockall = "0.15.0"

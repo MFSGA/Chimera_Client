@@ -59,6 +59,21 @@ use crate::{
     },
 };
 
+#[cfg(any(feature = "vmess", feature = "tuic"))]
+fn validate_provider_client_auth(
+    cert: Option<&str>,
+    key: Option<&str>,
+) -> Result<(), Error> {
+    for pem in [cert, key].into_iter().flatten() {
+        if !crate::common::tls::is_inline_pem(pem) {
+            return Err(Error::InvalidConfig(
+                "provider client certificates and keys must be inline PEM".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 static RESERVED_PROVIDER_NAME: &str = "default";
 
 #[derive(serde::Serialize)]
@@ -86,7 +101,15 @@ struct DeferredProxyProvider {
     required: bool,
 }
 
+#[derive(Clone, Default)]
+pub(crate) struct OutboundContext {
+    pub cwd: String,
+    #[cfg(feature = "plugin")]
+    pub plugins: crate::proxy::Plugins,
+}
+
 pub struct OutboundManager {
+    context: OutboundContext,
     /// name -> handler
     /// handlers: HashMap<String, AnyOutboundHandler>,
     /// proxy_names: Vec<String>,
@@ -145,7 +168,10 @@ impl OutboundManager {
             proxy_names,
             dns_resolver,
             cache_store,
-            cwd,
+            OutboundContext {
+                cwd,
+                ..Default::default()
+            },
             fw_mark,
             registry,
             NetworkPathSource::default(),
@@ -162,7 +188,7 @@ impl OutboundManager {
         proxy_names: Vec<String>,
         dns_resolver: ThreadSafeDNSResolver,
         cache_store: ThreadSafeCacheFile,
-        cwd: String,
+        context: OutboundContext,
         fw_mark: Option<u32>,
         registry: OutboundHandlerRegistry,
         network_path_source: NetworkPathSource,
@@ -178,6 +204,7 @@ impl OutboundManager {
         let selector_control = HashMap::new();
         let proxy_manager = ProxyManager::new(dns_resolver.clone(), fw_mark);
         let mut m = Self {
+            context,
             registry,
             // proxy_names: proxy_names_ref,
             proxy_manager,
@@ -194,7 +221,6 @@ impl OutboundManager {
         debug!("initializing proxy providers");
         m.deferred_proxy_providers = m
             .load_proxy_providers(
-                cwd,
                 proxy_providers,
                 dns_resolver,
                 protect_provider_dns,
@@ -818,35 +844,90 @@ impl OutboundManager {
         Ok(())
     }
 
-    #[cfg(feature = "wireguard")]
     pub(crate) fn load_provider_outbound(
         outbound: OutboundProxyProtocol,
+        context: &OutboundContext,
     ) -> Result<Option<AnyOutboundHandler>, Error> {
-        match outbound {
-            OutboundProxyProtocol::Wireguard(wg) => {
-                let handler: wg::Handler = wg.try_into()?;
-                Ok(Some(Arc::new(handler) as AnyOutboundHandler))
-            }
-            outbound => Ok(Self::load_plain_outbounds(vec![outbound]).pop()),
+        // A subscription must not select identity files on the client host.
+        #[cfg(feature = "tailscale")]
+        if let OutboundProxyProtocol::Tailscale(config) = &outbound
+            && config.state_dir.is_some()
+        {
+            return Err(Error::InvalidConfig(
+                "tailscale: state-dir is only allowed in the main configuration"
+                    .into(),
+            ));
         }
-    }
-
-    #[cfg(not(feature = "wireguard"))]
-    pub(crate) fn load_provider_outbound(
-        outbound: OutboundProxyProtocol,
-    ) -> Result<Option<AnyOutboundHandler>, Error> {
-        Ok(Self::load_plain_outbounds(vec![outbound]).pop())
+        #[cfg(feature = "ssh")]
+        if let OutboundProxyProtocol::Ssh(config) = &outbound
+            && let Some(key) = &config.private_key
+            && !key.contains("PRIVATE KEY")
+        {
+            return Err(Error::InvalidConfig(
+                "ssh: provider private-key must be an inline OpenSSH key".into(),
+            ));
+        }
+        #[cfg(feature = "tuic")]
+        if let OutboundProxyProtocol::Tuic(config) = &outbound {
+            validate_provider_client_auth(
+                config.tls_cert.as_deref(),
+                config.tls_key.as_deref(),
+            )?;
+        }
+        #[cfg(feature = "vmess")]
+        if let OutboundProxyProtocol::Vmess(config) = &outbound {
+            validate_provider_client_auth(
+                config.tls_cert.as_deref(),
+                config.tls_key.as_deref(),
+            )?;
+            if let Some(opts) = &config.xhttp_opts {
+                let extra = opts
+                    .extra
+                    .as_ref()
+                    .and_then(|e| e.download_settings.as_ref());
+                for leg in [
+                    opts.upload_settings.as_ref(),
+                    opts.download_settings.as_ref(),
+                    extra,
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    validate_provider_client_auth(
+                        leg.certificate.as_deref(),
+                        leg.private_key.as_deref(),
+                    )?;
+                }
+            }
+        }
+        #[cfg(feature = "naive")]
+        if let OutboundProxyProtocol::Naive(config) = &outbound {
+            config.validate_provider_options()?;
+        }
+        #[cfg(feature = "wireguard")]
+        if let OutboundProxyProtocol::Wireguard(wg) = outbound {
+            let handler: wg::Handler = wg.try_into()?;
+            return Ok(Some(Arc::new(handler)));
+        }
+        Ok(Self::load_plain_with_context(vec![outbound], context).pop())
     }
 
     pub fn load_plain_outbounds(
         outbounds: Vec<OutboundProxyProtocol>,
+    ) -> Vec<AnyOutboundHandler> {
+        Self::load_plain_with_context(outbounds, &OutboundContext::default())
+    }
+
+    pub(crate) fn load_plain_with_context(
+        outbounds: Vec<OutboundProxyProtocol>,
+        context: &OutboundContext,
     ) -> Vec<AnyOutboundHandler> {
         outbounds
             .into_iter()
             .filter_map(|outbound| {
                 let name = outbound.name().to_owned();
                 let protocol = outbound.to_string().to_ascii_lowercase();
-                match Self::try_load_plain_outbound(outbound) {
+                match Self::try_load_plain_outbound(outbound, context) {
                     Ok(handler) => Some(handler),
                     Err(err) => {
                         error!(
@@ -869,7 +950,21 @@ impl OutboundManager {
             .map(|outbound| {
                 let name = outbound.name().to_owned();
                 let protocol = outbound.type_name().to_owned();
-                match Self::try_load_plain_outbound(outbound) {
+                let result = match outbound {
+                    // The candidate's declarations were checked by InternalConfig.
+                    // Offline validation must not instantiate WASM or consult live plugins.
+                    #[cfg(feature = "plugin")]
+                    OutboundProxyProtocol::Plugin(config) => serde_json::to_string(
+                        &config.raw,
+                    )
+                    .map(|_| ())
+                    .map_err(|_| {
+                        Error::InvalidConfig("invalid plugin configuration".into())
+                    }),
+                    other => Self::try_load_plain_outbound(other, &self.context)
+                        .map(|_| ()),
+                };
+                match result {
                     Ok(_) => OutboundValidationResult {
                         name,
                         protocol,
@@ -896,8 +991,45 @@ impl OutboundManager {
 
     fn try_load_plain_outbound(
         outbound: OutboundProxyProtocol,
+        _context: &OutboundContext,
     ) -> Result<AnyOutboundHandler, Error> {
         match outbound {
+            #[cfg(feature = "plugin")]
+            OutboundProxyProtocol::Plugin(config) => Ok(Arc::new(
+                crate::proxy::plugin::Handler::new(config, &_context.plugins)?,
+            )),
+            #[cfg(feature = "vmess")]
+            OutboundProxyProtocol::Vmess(config) => {
+                Ok(Arc::new(crate::proxy::vmess::Handler::try_from(config)?))
+            }
+            #[cfg(feature = "tuic")]
+            OutboundProxyProtocol::Tuic(config) => {
+                Ok(Arc::new(crate::proxy::tuic::Handler::try_from(config)?))
+            }
+            #[cfg(feature = "ssh")]
+            OutboundProxyProtocol::Ssh(config) => {
+                Ok(Arc::new(crate::proxy::ssh::Handler::try_from(config)?))
+            }
+            #[cfg(feature = "shadowquic")]
+            OutboundProxyProtocol::ShadowQuic(config) => Ok(Arc::new(
+                crate::proxy::shadowquic::Handler::try_from(config)?,
+            )),
+            #[cfg(feature = "tailscale")]
+            OutboundProxyProtocol::Tailscale(mut config) => {
+                config.resolve_state_dir(std::path::Path::new(&_context.cwd));
+                Ok(Arc::new(crate::proxy::tailscale::Handler::try_from(
+                    config,
+                )?))
+            }
+            #[cfg(feature = "onion")]
+            OutboundProxyProtocol::Tor(config) => {
+                Ok(Arc::new(crate::proxy::tor::Handler::try_from(config)?))
+            }
+            #[cfg(feature = "naive")]
+            OutboundProxyProtocol::Naive(mut config) => {
+                config.resolve_paths(std::path::Path::new(&_context.cwd));
+                Ok(Arc::new(crate::proxy::naive::Handler::try_from(config)?))
+            }
             OutboundProxyProtocol::Direct(d) => {
                 Ok(Arc::new(direct::Handler::new(&d.name)))
             }
@@ -989,6 +1121,7 @@ impl OutboundManager {
 
         // let handlers = &mut self.handlers;
         let proxy_manager = &self.proxy_manager;
+
         let provider_registry = &mut self.proxy_providers;
         let selector_control = &mut self.selector_control;
 
@@ -1348,13 +1481,13 @@ impl OutboundManager {
 
     async fn load_proxy_providers(
         &mut self,
-        cwd: String,
         proxy_providers: HashMap<String, OutboundProxyProviderDef>,
         resolver: ThreadSafeDNSResolver,
         protect_provider_dns: bool,
         defer_http_provider_initialization: bool,
         groups: &[OutboundGroupProtocol],
     ) -> Result<Vec<DeferredProxyProvider>, Error> {
+        let cwd = &self.context.cwd;
         let provider_registry = &mut self.proxy_providers;
         let mut deferred_provider_names = HashSet::new();
         let mut deferred_providers = Vec::new();
@@ -1375,7 +1508,7 @@ impl OutboundManager {
                     let vehicle = Arc::new(http_vehicle::Vehicle::new(
                         url,
                         &http.path,
-                        Some(&cwd),
+                        Some(cwd),
                         resolver.clone(),
                     ))
                         as ThreadSafeProviderVehicle;
@@ -1394,12 +1527,13 @@ impl OutboundManager {
                         self.proxy_manager.clone(),
                     );
                     let provider: ThreadSafeProxyProvider = Arc::new(RwLock::new(
-                        ProxySetProvider::new_with_dns_privacy(
+                        ProxySetProvider::new_with_context(
                             name.clone(),
                             Duration::from_secs(http.interval),
                             vehicle,
                             health_check,
                             protect_provider_dns,
+                            self.context.clone(),
                         )
                         .map_err(|x| {
                             Error::InvalidConfig(format!(
@@ -1438,7 +1572,7 @@ impl OutboundManager {
                     let path = if path_buf.is_absolute() {
                         path_buf
                     } else {
-                        PathBuf::from(&cwd).join(path_buf)
+                        PathBuf::from(cwd).join(path_buf)
                     };
                     let vehicle = Arc::new(file_vehicle::Vehicle::new(
                         path.to_str().ok_or_else(|| {
@@ -1533,12 +1667,13 @@ impl OutboundManager {
                     );
 
                     let provider: ThreadSafeProxyProvider = Arc::new(RwLock::new(
-                        ProxySetProvider::new_with_dns_privacy(
+                        ProxySetProvider::new_with_context(
                             name.clone(),
                             Duration::from_secs(file.interval.unwrap_or_default()),
                             vehicle,
                             health_check,
                             protect_provider_dns,
+                            self.context.clone(),
                         )
                         .map_err(|x| {
                             Error::InvalidConfig(format!(
@@ -1677,6 +1812,38 @@ mod tests {
         assert_eq!(resets.load(Ordering::SeqCst), 2);
     }
 
+    #[cfg(any(
+        feature = "ssh",
+        feature = "tailscale",
+        feature = "vmess",
+        feature = "tuic"
+    ))]
+    #[test]
+    fn providers_cannot_select_local_identity_files() {
+        let nodes = [
+            #[cfg(feature = "ssh")]
+            "type: ssh, server: localhost, port: 22, username: test, private-key: ~/key",
+            #[cfg(feature = "tailscale")]
+            "type: tailscale, state-dir: state",
+            #[cfg(feature = "tuic")]
+            "type: tuic, server: localhost, port: 443, uuid: 00000000-0000-0000-0000-000000000000, password: test, tls-cert: cert.pem",
+            #[cfg(feature = "vmess")]
+            "type: vmess, server: localhost, port: 443, uuid: test, alterId: 0, tls-key: private.pem",
+            #[cfg(feature = "vmess")]
+            "type: vmess, server: localhost, port: 443, uuid: test, alterId: 0, network: splithttp, splithttp-opts: {extra: {downloadSettings: {private-key: private.pem}}}",
+        ];
+        for fields in nodes {
+            let node =
+                serde_yaml::from_str(&format!("{{name: test, {fields}}}")).unwrap();
+            let result =
+                OutboundManager::load_provider_outbound(node, &Default::default());
+            assert!(
+                matches!(result, Err(crate::Error::InvalidConfig(_))),
+                "{fields}"
+            );
+        }
+    }
+
     #[cfg(feature = "wireguard")]
     #[test]
     fn provider_wireguard_conversion_is_strict() {
@@ -1694,6 +1861,7 @@ udp: true
         .expect("wireguard config should parse");
         let handler = OutboundManager::load_provider_outbound(
             OutboundProxyProtocol::Wireguard(valid),
+            &Default::default(),
         )
         .expect("valid provider wireguard should convert")
         .expect("wireguard provider should produce a handler");
@@ -1713,6 +1881,7 @@ ip: not-an-ip
         assert!(
             OutboundManager::load_provider_outbound(
                 OutboundProxyProtocol::Wireguard(invalid),
+                &Default::default(),
             )
             .is_err(),
             "provider loading must propagate WireGuard conversion errors"
@@ -1880,6 +2049,7 @@ ip: not-an-ip
             .map(|handler| (handler.name().to_owned(), handler))
             .collect::<HashMap<_, _>>();
         OutboundManager {
+            context: Default::default(),
             proxy_providers: HashMap::new(),
             deferred_proxy_providers: Vec::new(),
             proxy_manager: ProxyManager::new(dns, None),

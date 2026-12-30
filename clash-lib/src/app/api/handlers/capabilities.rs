@@ -29,6 +29,20 @@ pub async fn get() -> Json<Capabilities> {
     outbound_protocols.push("trojan");
     #[cfg(feature = "hysteria")]
     outbound_protocols.push("hysteria2");
+    #[cfg(feature = "vmess")]
+    outbound_protocols.push("vmess");
+    #[cfg(feature = "tuic")]
+    outbound_protocols.push("tuic");
+    #[cfg(feature = "ssh")]
+    outbound_protocols.push("ssh");
+    #[cfg(feature = "shadowquic")]
+    outbound_protocols.push("shadowquic");
+    #[cfg(feature = "tailscale")]
+    outbound_protocols.push("tailscale");
+    #[cfg(feature = "onion")]
+    outbound_protocols.push("tor");
+    #[cfg(feature = "naive")]
+    outbound_protocols.push("naive");
 
     #[allow(unused_mut)]
     let mut features = Vec::new();
@@ -48,6 +62,15 @@ pub async fn get() -> Json<Capabilities> {
     add_feature!("wireguard", "wireguard");
     add_feature!("trojan", "trojan");
     add_feature!("hysteria", "hysteria");
+    add_feature!("vmess", "vmess");
+    add_feature!("tuic", "tuic");
+    add_feature!("ssh", "ssh");
+    add_feature!("shadowquic", "shadowquic");
+    add_feature!("tailscale", "tailscale");
+    add_feature!("onion", "onion");
+    add_feature!("naive", "naive");
+    add_feature!("plugin", "plugin");
+
     add_feature!("tun", "tun");
     #[cfg(all(feature = "tproxy", target_os = "linux"))]
     features.push("tproxy");

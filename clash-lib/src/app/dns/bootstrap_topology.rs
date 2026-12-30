@@ -22,6 +22,36 @@ use super::{bootstrap_provider::StrictProviderObservation, config::NameServer};
 fn proxy_endpoints(proxy: &OutboundProxyProtocol) -> Option<(&str, Option<&str>)> {
     match proxy {
         OutboundProxyProtocol::Direct(_) | OutboundProxyProtocol::Reject(_) => None,
+        #[cfg(feature = "vmess")]
+        OutboundProxyProtocol::Vmess(p) => {
+            Some((&p.common_opts.server, p.common_opts.connect_via.as_deref()))
+        }
+        #[cfg(feature = "tuic")]
+        OutboundProxyProtocol::Tuic(p) => {
+            Some((&p.common_opts.server, p.common_opts.connect_via.as_deref()))
+        }
+        #[cfg(feature = "ssh")]
+        OutboundProxyProtocol::Ssh(p) => {
+            Some((&p.common_opts.server, p.common_opts.connect_via.as_deref()))
+        }
+        #[cfg(feature = "shadowquic")]
+        OutboundProxyProtocol::ShadowQuic(p) => {
+            Some((&p.common_opts.server, p.common_opts.connect_via.as_deref()))
+        }
+        #[cfg(feature = "tailscale")]
+        OutboundProxyProtocol::Tailscale(_) => None,
+        #[cfg(feature = "onion")]
+        OutboundProxyProtocol::Tor(_) => None,
+        #[cfg(feature = "naive")]
+        OutboundProxyProtocol::Naive(p) => {
+            Some((&p.common_opts.server, p.common_opts.connect_via.as_deref()))
+        }
+        #[cfg(feature = "plugin")]
+        OutboundProxyProtocol::Plugin(p) => p
+            .server
+            .as_deref()
+            .map(|host| (host, p.connect_via.as_deref())),
+
         #[cfg(feature = "shadowsocks")]
         OutboundProxyProtocol::Ss(p) => {
             Some((&p.common_opts.server, p.common_opts.connect_via.as_deref()))

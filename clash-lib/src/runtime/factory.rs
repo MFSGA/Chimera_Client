@@ -204,7 +204,12 @@ pub(super) async fn create_components_with_cache_store(
     );
 
     debug!("initializing bootstrap outbounds");
-    let plain_outbounds = OutboundManager::load_plain_outbounds(
+    let outbound_context = crate::app::outbound::manager::OutboundContext {
+        cwd: cwd.to_string_lossy().into_owned(),
+        #[cfg(feature = "plugin")]
+        plugins: crate::proxy::plugin::load(&config.plugins, &cwd).await?,
+    };
+    let plain_outbounds = OutboundManager::load_plain_with_context(
         config
             .proxies
             .into_values()
@@ -213,6 +218,7 @@ pub(super) async fn create_components_with_cache_store(
                 _ => None,
             })
             .collect(),
+        &outbound_context,
     );
 
     // Create a shared outbound registry seeded with plain outbounds.
@@ -420,7 +426,7 @@ pub(super) async fn create_components_with_cache_store(
         config.proxy_names,
         dns_resolver.clone(),
         cache_store.clone(),
-        cwd.to_string_lossy().to_string(),
+        outbound_context,
         config.general.routing_mask,
         outbound_registry.clone(),
         network_path_source.clone(),

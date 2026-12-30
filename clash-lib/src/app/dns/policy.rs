@@ -268,6 +268,23 @@ fn compile_action(
 fn proxy_server_hostname(node: &OutboundProxyProtocol) -> Option<&str> {
     match node {
         OutboundProxyProtocol::Direct(_) | OutboundProxyProtocol::Reject(_) => None,
+        #[cfg(feature = "vmess")]
+        OutboundProxyProtocol::Vmess(p) => Some(&p.common_opts.server),
+        #[cfg(feature = "tuic")]
+        OutboundProxyProtocol::Tuic(p) => Some(&p.common_opts.server),
+        #[cfg(feature = "ssh")]
+        OutboundProxyProtocol::Ssh(p) => Some(&p.common_opts.server),
+        #[cfg(feature = "shadowquic")]
+        OutboundProxyProtocol::ShadowQuic(p) => Some(&p.common_opts.server),
+        #[cfg(feature = "tailscale")]
+        OutboundProxyProtocol::Tailscale(_) => None,
+        #[cfg(feature = "onion")]
+        OutboundProxyProtocol::Tor(_) => None,
+        #[cfg(feature = "naive")]
+        OutboundProxyProtocol::Naive(p) => Some(&p.common_opts.server),
+        #[cfg(feature = "plugin")]
+        OutboundProxyProtocol::Plugin(p) => p.server.as_deref(),
+
         #[cfg(feature = "shadowsocks")]
         OutboundProxyProtocol::Ss(node) => Some(&node.common_opts.server),
         OutboundProxyProtocol::Socks5(node) => Some(&node.common_opts.server),

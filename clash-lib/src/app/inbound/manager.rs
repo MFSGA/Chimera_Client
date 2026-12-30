@@ -380,6 +380,9 @@ impl InboundManager {
                 InboundOpts::Shadowsocks { .. } => {}
                 #[cfg(feature = "anytls")]
                 InboundOpts::Anytls { .. } => {}
+                InboundOpts::Tunnel { .. } => {}
+                #[cfg(feature = "hysteria")]
+                InboundOpts::Hysteria2 { .. } => {}
             }
         }
         ports
@@ -481,6 +484,9 @@ impl InboundManager {
                 InboundOpts::Shadowsocks { .. } => false,
                 #[cfg(feature = "anytls")]
                 InboundOpts::Anytls { .. } => false,
+                InboundOpts::Tunnel { .. } => false,
+                #[cfg(feature = "hysteria")]
+                InboundOpts::Hysteria2 { .. } => false,
             })
             .collect();
 
@@ -501,6 +507,9 @@ impl InboundManager {
                 InboundOpts::Shadowsocks { .. } => None,
                 #[cfg(feature = "anytls")]
                 InboundOpts::Anytls { .. } => None,
+                InboundOpts::Tunnel { .. } => None,
+                #[cfg(feature = "hysteria")]
+                InboundOpts::Hysteria2 { .. } => None,
             };
             let Some(port) = new_port else {
                 warn!(

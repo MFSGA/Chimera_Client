@@ -20,7 +20,7 @@ pub(crate) fn is_inbound_client_allowed(
 /// Shared allow-lan policy lets a runtime config update change access without
 /// closing listeners that may still have accepted connections or be in TCP
 /// `TIME_WAIT`.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct AllowLanState(Arc<AtomicBool>);
 
 impl AllowLanState {
@@ -34,6 +34,17 @@ impl AllowLanState {
 
     pub(crate) fn set(&self, allow_lan: bool) {
         self.0.store(allow_lan, Ordering::Relaxed);
+    }
+
+    /// UDP sockets bound to a wildcard may not report the packet's destination IP.
+    pub(crate) fn permits_datagram(
+        &self,
+        peer: SocketAddr,
+        local: SocketAddr,
+    ) -> bool {
+        self.permits(peer, local)
+            || (local.ip().is_unspecified()
+                && peer.ip().to_canonical().is_loopback())
     }
 
     pub(crate) fn permits(

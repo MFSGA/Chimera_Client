@@ -1,5 +1,7 @@
 #![allow(dead_code)]
 
+pub(crate) mod inbound;
+
 mod codec;
 mod salamander;
 mod udp_hop;

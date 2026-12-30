@@ -196,27 +196,32 @@ fn validate_vless_config(s: &OutboundVless) -> Result<(), Error> {
         }
     }
 
+    validate_stream_transport(s, "vless")
+}
+
+pub(super) fn validate_stream_transport(
+    s: &OutboundVless,
+    protocol: &str,
+) -> Result<(), Error> {
     match (&s.certificate, &s.private_key) {
         (Some(_), Some(_)) | (None, None) => {}
         _ => {
-            return Err(Error::InvalidConfig(
-                "vless certificate and private-key must both be set or both omitted"
-                    .to_owned(),
-            ));
+            return Err(Error::InvalidConfig(format!(
+                "{protocol} certificate and private-key must both be set or both omitted"
+            )));
         }
     }
 
     if s.certificate.is_some() {
         if s.reality_opts.is_some() {
-            return Err(Error::InvalidConfig(
-                "vless certificate/private-key client auth is not supported with reality"
-                    .to_owned(),
-            ));
+            return Err(Error::InvalidConfig(format!(
+                "{protocol} certificate/private-key client auth is not supported with reality"
+            )));
         }
         if !vless_standard_tls_enabled(s) {
-            return Err(Error::InvalidConfig(
-                "vless certificate/private-key requires standard TLS".to_owned(),
-            ));
+            return Err(Error::InvalidConfig(format!(
+                "{protocol} certificate/private-key requires standard TLS"
+            )));
         }
     }
 
@@ -233,20 +238,21 @@ fn validate_vless_config(s: &OutboundVless) -> Result<(), Error> {
         } else {
             Some(s.reality_opts.is_some())
         },
-        "vless",
+        protocol,
     )?;
 
     if matches!(s.network.as_deref(), Some("xhttp")) {
         resolve_xhttp_http_version(s)?;
     }
 
-    if matches!(s.network.as_deref(), Some("grpc"))
+    if matches!(s.network.as_deref(), Some("grpc" | "h2"))
         && let Some(alpn) = s.alpn.as_ref()
         && alpn.as_slice() != ["h2"]
     {
-        return Err(Error::InvalidConfig(
-            "vless grpc requires alpn: [h2]".to_owned(),
-        ));
+        return Err(Error::InvalidConfig(format!(
+            "{protocol} {} requires alpn: [h2]",
+            s.network.as_deref().unwrap_or_default()
+        )));
     }
 
     #[cfg(feature = "ws")]
@@ -254,18 +260,17 @@ fn validate_vless_config(s: &OutboundVless) -> Result<(), Error> {
         && let Some(ws_opts) = s.ws_opts.as_ref()
     {
         if ws_opts.max_early_data.is_some_and(|value| value < 0) {
-            return Err(Error::InvalidConfig(
-                "vless ws max-early-data must not be negative".to_owned(),
-            ));
+            return Err(Error::InvalidConfig(format!(
+                "{protocol} ws max-early-data must not be negative"
+            )));
         }
 
         let http_upgrade = ws_opts.v2ray_http_upgrade.unwrap_or(false);
         let fast_open = ws_opts.v2ray_http_upgrade_fast_open.unwrap_or(false);
         if fast_open && !http_upgrade {
-            return Err(Error::InvalidConfig(
-                "vless ws v2ray-http-upgrade-fast-open requires v2ray-http-upgrade"
-                    .to_owned(),
-            ));
+            return Err(Error::InvalidConfig(format!(
+                "{protocol} ws v2ray-http-upgrade-fast-open requires v2ray-http-upgrade"
+            )));
         }
     }
 
@@ -313,7 +318,7 @@ fn vless_standard_tls_enabled(s: &OutboundVless) -> bool {
     s.tls.unwrap_or_default() && s.reality_opts.is_none()
 }
 
-fn build_transport(
+pub(super) fn build_transport(
     network: Option<&str>,
     s: &OutboundVless,
 ) -> Result<Option<Box<dyn Transport>>, Error> {
@@ -327,6 +332,23 @@ fn build_transport(
             }
         }
         "ws" => build_ws_transport(s),
+        "h2" => {
+            let opts = s.h2_opts.as_ref();
+            let hosts = opts
+                .and_then(|o| o.host.clone())
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| vec![s.common_opts.server.clone()]);
+            let path = opts.and_then(|o| o.path.as_deref()).unwrap_or("/");
+            let path = path.parse().map_err(|e| {
+                Error::InvalidConfig(format!("invalid h2 path: {e}"))
+            })?;
+            Ok(Some(Box::new(crate::proxy::transport::H2Client::new(
+                hosts,
+                Default::default(),
+                http::Method::GET,
+                path,
+            ))))
+        }
         "grpc" => build_grpc_transport(s),
         "xhttp" => build_xhttp_transport(s),
         other => Err(Error::InvalidConfig(format!(
@@ -335,7 +357,7 @@ fn build_transport(
     }
 }
 
-fn build_tls_transport(
+pub(super) fn build_tls_transport(
     network: Option<&str>,
     s: &OutboundVless,
     skip_cert_verify: bool,
@@ -366,8 +388,8 @@ fn build_tls_transport(
         return build_xhttp_reality_transport(s);
     }
 
-    if matches!(network, Some("grpc")) && s.reality_opts.is_some() {
-        return build_grpc_reality_transport(s);
+    if matches!(network, Some("grpc" | "h2")) && s.reality_opts.is_some() {
+        return build_h2_reality_transport(s);
     }
 
     if !s.tls.unwrap_or_default() {
@@ -409,7 +431,7 @@ fn resolve_vless_alpn(
                 .map(|item| (*item).to_owned())
                 .collect(),
         ),
-        Some("grpc" | "xhttp") => Some(
+        Some("grpc" | "h2" | "xhttp") => Some(
             DEFAULT_H2_ALPN
                 .iter()
                 .map(|item| (*item).to_owned())
@@ -443,20 +465,20 @@ fn build_xhttp_reality_transport(
     }
 }
 
-fn build_grpc_reality_transport(
+fn build_h2_reality_transport(
     s: &OutboundVless,
 ) -> Result<Option<Box<dyn Transport>>, Error> {
     #[cfg(feature = "reality")]
     {
         let reality_opts = s.reality_opts.as_ref().ok_or_else(|| {
             Error::InvalidConfig(
-                "vless grpc reality requires reality_opts".to_owned(),
+                "vless HTTP/2 reality requires reality_opts".to_owned(),
             )
         })?;
         let client = build_reality_transport_from_opts(
             reality_opts,
             resolve_reality_server_name(s),
-            resolve_vless_alpn(s, Some("grpc")),
+            resolve_vless_alpn(s, s.network.as_deref()),
         )?;
         Ok(Some(Box::new(client)))
     }
@@ -464,7 +486,7 @@ fn build_grpc_reality_transport(
     {
         let _ = s;
         Err(Error::InvalidConfig(
-            "vless grpc reality requires reality feature".to_owned(),
+            "vless HTTP/2 reality requires reality feature".to_owned(),
         ))
     }
 }
@@ -1070,7 +1092,7 @@ fn build_xhttp_download_config(
     }))
 }
 
-fn xhttp_upload_server_port(s: &OutboundVless) -> (String, u16) {
+pub(super) fn xhttp_upload_server_port(s: &OutboundVless) -> (String, u16) {
     let upload_settings = s
         .xhttp_opts
         .as_ref()
@@ -3752,6 +3774,67 @@ udp: true
         assert!(
             err.to_string().contains("vless grpc requires alpn: [h2]"),
             "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn vless_h2_and_splithttp_resolve_to_the_expected_transports() {
+        let base = "name: p, server: example.com, port: 443, uuid: b831381d-6324-4d53-ad4f-8cda48b30811, tls: true";
+        let mut h2: OutboundVless = serde_yaml::from_str(&format!(
+            "{{{base}, network: h2, h2-opts: {{host: [example.com], path: /test}}}}"
+        ))
+        .unwrap();
+        assert_eq!(h2.h2_opts.as_ref().unwrap().path.as_deref(), Some("/test"));
+        assert_eq!(
+            resolve_vless_alpn(&h2, h2.network.as_deref()).unwrap(),
+            ["h2"]
+        );
+        validate_vless_config(&h2).unwrap();
+        assert!(
+            build_transport(h2.network.as_deref(), &h2)
+                .unwrap()
+                .is_some()
+        );
+        h2.alpn = Some(vec!["http/1.1".to_string()]);
+        assert!(validate_vless_config(&h2).is_err());
+
+        let split: OutboundVless = serde_yaml::from_str(&format!(
+            "{{{base}, network: splithttp, splithttp-opts: {{path: /split}}}}"
+        ))
+        .unwrap();
+        assert_eq!(split.network.as_deref(), Some("xhttp"));
+        assert_eq!(
+            split.xhttp_opts.as_ref().unwrap().path.as_deref(),
+            Some("/split")
+        );
+        validate_vless_config(&split).unwrap();
+        assert!(
+            build_transport(split.network.as_deref(), &split)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[cfg(feature = "reality")]
+    #[test]
+    fn vless_h2_reality_builds_security_even_without_a_tls_flag() {
+        let outbound = OutboundVless {
+            common_opts: CommonConfigOptions {
+                server: "example.com".to_owned(),
+                ..Default::default()
+            },
+            network: Some("h2".to_owned()),
+            reality_opts: Some(OutboundTrojanRealityOpts {
+                public_key: TEST_REALITY_PUBLIC_KEY.to_owned(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        validate_vless_config(&outbound).unwrap();
+        assert!(
+            build_tls_transport(outbound.network.as_deref(), &outbound, false)
+                .unwrap()
+                .is_some()
         );
     }
 

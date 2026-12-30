@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 
 use super::config::BindAddress;
 
-#[cfg(any(feature = "anytls", feature = "shadowsocks"))]
+#[cfg(any(feature = "anytls", feature = "shadowsocks", feature = "hysteria"))]
 #[derive(Serialize, Deserialize, Debug, Clone, Hash, Eq, PartialEq)]
 pub struct InboundUser {
     pub name: String,
@@ -14,6 +14,35 @@ pub struct InboundUser {
 #[serde(tag = "type")]
 #[serde(rename_all = "kebab-case")]
 pub enum InboundOpts {
+    #[serde(alias = "tunnel")]
+    Tunnel {
+        #[serde(flatten)]
+        common_opts: CommonInboundOpts,
+        network: Vec<String>,
+        target: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        proxy: Option<String>,
+    },
+    #[cfg(feature = "hysteria")]
+    #[serde(alias = "hysteria2")]
+    Hysteria2 {
+        #[serde(flatten)]
+        common_opts: CommonInboundOpts,
+        password: String,
+        /// File path or inline PEM certificate chain. When absent, an
+        /// ephemeral self-signed certificate is generated at startup.
+        #[serde(default)]
+        certificate: Option<String>,
+        /// File path or inline PEM private key. When absent, an ephemeral
+        /// self-signed certificate is generated at startup.
+        #[serde(rename = "private-key", default)]
+        private_key: Option<String>,
+        /// Optional multi-user list. Each entry's `password` field is the
+        /// plaintext Hysteria2 auth password; `name` is used for traffic
+        /// attribution. When empty, `password` is used directly.
+        #[serde(default)]
+        users: Vec<InboundUser>,
+    },
     #[serde(alias = "socks")]
     Socks {
         #[serde(flatten)]
@@ -77,6 +106,9 @@ pub enum InboundOpts {
 impl InboundOpts {
     pub fn common_opts(&self) -> &CommonInboundOpts {
         match self {
+            InboundOpts::Tunnel { common_opts, .. } => common_opts,
+            #[cfg(feature = "hysteria")]
+            InboundOpts::Hysteria2 { common_opts, .. } => common_opts,
             InboundOpts::Socks { common_opts, .. } => common_opts,
             #[cfg(feature = "http_port")]
             InboundOpts::Http { common_opts, .. } => common_opts,
@@ -95,6 +127,9 @@ impl InboundOpts {
 
     pub fn common_opts_mut(&mut self) -> &mut CommonInboundOpts {
         match self {
+            InboundOpts::Tunnel { common_opts, .. } => common_opts,
+            #[cfg(feature = "hysteria")]
+            InboundOpts::Hysteria2 { common_opts, .. } => common_opts,
             InboundOpts::Socks { common_opts, .. } => common_opts,
             #[cfg(feature = "http_port")]
             InboundOpts::Http { common_opts, .. } => common_opts,
@@ -115,6 +150,9 @@ impl InboundOpts {
         match self {
             #[cfg(feature = "http_port")]
             InboundOpts::Http { .. } => "http",
+            InboundOpts::Tunnel { .. } => "tunnel",
+            #[cfg(feature = "hysteria")]
+            InboundOpts::Hysteria2 { .. } => "hysteria2",
             InboundOpts::Socks { .. } => "socks",
             #[cfg(feature = "mixed_port")]
             InboundOpts::Mixed { .. } => "mixed",

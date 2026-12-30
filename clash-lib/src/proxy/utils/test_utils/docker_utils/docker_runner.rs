@@ -412,8 +412,16 @@ impl DockerTestRunnerBuilder {
 
     /// Keep QUIC on the host's loopback route without leaving the container's
     /// network namespace, where netem applies to eth0.
-    pub fn loopback_udp_port(mut self, host_port: u16, container_port: u16) -> Self {
-        let port = format!("{container_port}/udp");
+    pub fn loopback_udp_port(self, host_port: u16, container_port: u16) -> Self {
+        self.loopback_port(host_port, format!("{container_port}/udp"))
+    }
+
+    #[cfg(feature = "vmess")]
+    pub fn loopback_tcp_port(self, host_port: u16, container_port: u16) -> Self {
+        self.loopback_port(host_port, format!("{container_port}/tcp"))
+    }
+
+    fn loopback_port(mut self, host_port: u16, port: String) -> Self {
         self.exposed_ports = vec![port.clone()];
         self.host_config.port_bindings = Some(HashMap::from([(
             port,
