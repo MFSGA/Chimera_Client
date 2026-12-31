@@ -556,3 +556,14 @@ cargo clippy --offline --locked -p clash-lib --all-targets --all-features -- -D 
 错误投递，修复后 1024 组全部正确。另有 256 组在单一关联内交替发送四个 IPv4 与 IPv6
 回环报文，均由同一端口收发，内容、来源与编号正确。未验证其他 macOS 版本、iOS 或特权 TUN。
 此修复仅纠正本项目创建的双栈套接字，不能控制其他服务端的端口分配。回退时先撤销本提交。
+
+### AnyTLS 非池化上传帧刷新（4ae9d93e 基线）
+
+发行任务 53012489631 在 AnyTLS 第三轮 32 MiB 上传后等待回执超时。
+本地用 BufWriter 复现了同类停顿，未证实远端失败的唯一根因。
+参考 clash-rs 624b4265 的 session 写后刷新和 meow-rs 058db74f 的 writer 刷新屏障。
+非池化路径在 PSH 完成后刷新，失败则取消双向中继。未调整超时、握手和池化协议。
+
+- 修复前运行 `cargo test --offline --locked -p clash-lib --features anytls --lib -- proxy::anytls::tests::test_open_anytls_stream_relays_data`，等待请求帧 2 秒超时。
+- 修复后 `cargo test --offline --locked -p clash-lib --features anytls --lib -- proxy::anytls::` 64 项通过，`cargo fmt --all -- --check` 通过。
+- 尚需 Linux Docker 吞吐复测，观察逐帧刷新对吞吐的影响。
