@@ -8,6 +8,11 @@ pins pnpm for CI and Nix, while `pnpm-lock.yaml` pins the complete dependency gr
 Use a version manager that reads `.node-version`, or enter the repository's
 `nix develop` shell for the matching local Node.js and pnpm versions.
 
+Run `pnpm build` to type-check with TypeScript 7 via the pinned
+`typescript-compiler` alias. ESLint still loads the TypeScript 6 API from
+`typescript`. Keep the two versions separate until typescript-eslint supports
+the new API. A bare `tsc` can resolve to the older executable.
+
 ## Stack
 
 - **Vite** + **React 19** + **TypeScript**
