@@ -2,6 +2,9 @@
 //! adapt meow-rs 058db74f meow-tunnel/src/{rule_ir,match_engine}.rs.
 //! MIT, copyright 2026 Max Lv. Full notice in compiled/domain_index.rs.
 mod domain_index;
+mod ip_batch;
+
+use std::net::IpAddr;
 
 use ipnet::IpNet;
 
@@ -33,7 +36,22 @@ pub(super) struct CompiledRuleSlot {
     op: RuleOp,
 }
 
+pub(super) enum Decision {
+    NeedIp,
+    Miss,
+    Hit(usize),
+}
+
 enum RuleOp {
+    Batch {
+        table: Box<ip_batch::IpCidrBatch>,
+        src: bool,
+        no_resolve: bool,
+    },
+    Country {
+        code: Box<str>,
+        no_resolve: bool,
+    },
     IpCidr {
         net: IpNet,
         src: bool,
@@ -44,7 +62,7 @@ enum RuleOp {
     Network(Network),
     Match,
     /// Reuse the full matcher for composite rules, providers, process
-    /// attribution, regex, GeoIP, and non-indexed domain patterns.
+    /// attribution, regex and non-indexed domain patterns.
     Matcher,
 }
 
@@ -55,41 +73,80 @@ impl CompiledRuleSlot {
         rules: &[Box<dyn RuleMatcher>],
         sess: &mut Session,
         allow_ip_resolution: bool,
+        geo_ip: Option<IpAddr>,
         find_process: &mut dyn FnMut(&mut Session),
-    ) -> Option<bool> {
-        Some(match self.op {
+    ) -> Decision {
+        let needs_ip = |no_resolve: bool| {
+            !no_resolve
+                && allow_ip_resolution
+                && sess.resolved_ip.is_none()
+                && sess.destination.is_domain()
+        };
+        let matched = match &self.op {
             RuleOp::Match => true,
-            RuleOp::SrcPort(port) => sess.source.port() == port,
-            RuleOp::DstPort(port) => sess.destination.port() == port,
-            RuleOp::Network(network) => sess.network == network,
+            RuleOp::SrcPort(port) => sess.source.port() == *port,
+            RuleOp::DstPort(port) => sess.destination.port() == *port,
+            RuleOp::Network(network) => sess.network == *network,
             RuleOp::IpCidr {
                 net,
                 src,
                 no_resolve,
             } => {
-                if src {
+                if *src {
                     net.contains(&sess.source.ip())
                 } else {
-                    if !no_resolve
-                        && allow_ip_resolution
-                        && sess.resolved_ip.is_none()
-                        && sess.destination.is_domain()
-                    {
-                        return None;
+                    if needs_ip(*no_resolve) {
+                        return Decision::NeedIp;
                     }
                     sess.resolved_ip
                         .or(sess.destination.ip())
                         .is_some_and(|ip| net.contains(&ip))
                 }
             }
-            RuleOp::Matcher => {
-                return rules[self.rule_index].evaluate_for_route_with_process(
-                    sess,
-                    allow_ip_resolution,
-                    find_process,
-                );
+            RuleOp::Batch {
+                table,
+                src,
+                no_resolve,
+            } => {
+                if needs_ip(*no_resolve) {
+                    return Decision::NeedIp;
+                }
+                let ip = if *src {
+                    Some(sess.source.ip())
+                } else {
+                    sess.resolved_ip.or(sess.destination.ip())
+                };
+                return ip
+                    .and_then(|ip| table.first(ip))
+                    .map_or(Decision::Miss, Decision::Hit);
             }
-        })
+            RuleOp::Country { code, no_resolve }
+                if geo_ip.is_some()
+                    && geo_ip == sess.resolved_ip.or(sess.destination.ip()) =>
+            {
+                if needs_ip(*no_resolve) {
+                    return Decision::NeedIp;
+                }
+                sess.country.as_deref() == Some(code.as_ref())
+            }
+            RuleOp::Country { .. } | RuleOp::Matcher => {
+                let Some(hit) = rules[self.rule_index]
+                    .evaluate_for_route_with_process(
+                        sess,
+                        allow_ip_resolution,
+                        find_process,
+                    )
+                else {
+                    return Decision::NeedIp;
+                };
+                hit
+            }
+        };
+        if matched {
+            Decision::Hit(self.rule_index)
+        } else {
+            Decision::Miss
+        }
     }
 }
 
@@ -102,7 +159,11 @@ impl CompiledRuleSet {
         let mut index = domain_index::Builder::new();
         let indexed = rules.len() > LINEAR_SCAN_RULE_LIMIT;
         let mut slots = Vec::new();
+        let mut next = 0;
         for (rule_index, rule) in rules.iter().enumerate() {
+            if rule_index < next {
+                continue;
+            }
             let op = match predicate(rule) {
                 RuleType::Domain { domain, .. }
                     if indexed && index.insert_rule(rule_index, domain, false) =>
@@ -132,11 +193,40 @@ impl CompiledRuleSet {
                     src: true,
                     no_resolve: true,
                 },
+                RuleType::GeoIP {
+                    country_code,
+                    no_resolve,
+                    ..
+                } => RuleOp::Country {
+                    code: country_code.as_str().into(),
+                    no_resolve: *no_resolve,
+                },
                 RuleType::Match { .. } => RuleOp::Match,
                 _ => RuleOp::Matcher,
             };
+            if let RuleOp::IpCidr {
+                src, no_resolve, ..
+            } = op
+                && let Some((table, len)) = ip_batch::IpCidrBatch::compile(
+                    rules, rule_index, src, no_resolve,
+                )
+            {
+                // Keep the common first hit as cheap as a single inline rule.
+                slots.push(CompiledRuleSlot { rule_index, op });
+                slots.push(CompiledRuleSlot {
+                    rule_index: rule_index + 1,
+                    op: RuleOp::Batch {
+                        table,
+                        src,
+                        no_resolve,
+                    },
+                });
+                next = rule_index + len;
+                summary.inline_rules += len;
+                continue;
+            }
             let terminal = matches!(op, RuleOp::Match);
-            if !matches!(op, RuleOp::Matcher) {
+            if !matches!(op, RuleOp::Matcher | RuleOp::Country { .. }) {
                 summary.inline_rules += 1;
             }
             slots.push(CompiledRuleSlot { rule_index, op });

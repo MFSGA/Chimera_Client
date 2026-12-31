@@ -378,3 +378,45 @@ meow 对照要点：meow `RuleSet` 暴露 `should_resolve_ip()`，Classical set 
 | `cargo test --offline --locked -p clash-lib --lib --no-default-features -- --test-threads=3` | 扩展检查 1,199 通过、20 失败、9 忽略。远端原版 782 通过、24 失败、9 忽略。剩余 20 项均在原版失败，涉及 DNS/TUN 配置、直连模拟和 XHTTP 夹具。该档位仅有编译支持，完整单测仍待修复。 |
 
 本轮未操作真实 TUN 或更改主机路由。后续按测试名逐个处理无默认功能的旧失败，不放宽正常 CI。回退时先撤销第二批合并，再按相反顺序撤销第一批，不改写共享历史。
+
+## v0.36.0 第一批 · CIDR 与 GeoIP
+
+基线 origin/master 4ae9d93e，本地 master c03bb0a4，开发分支 codex/ai-v036。锁定 ref 624b4265、ref-meow 058db74f、ref-mihomo 95492550。只读参考更新后的 clash-rs 0b623aa9 和 meow-rs 387a890e，未改子模块指针。无新增依赖、配置或 feature。
+
+- 文本、YAML 和 MRS 的 IP 提供者使用 meow-rs 的 ip_set.rs 与 MIT 测试，合并相邻或重叠区间。保留 MRS 的地址族校验和映射地址转换，直接传递解析后的 CIDR。不同目标的顶层规则不能按集合合并。
+- 顶层借用 clash-rs 的连续前缀批处理和最小原始序号选择。至少 8 条连续、同方向、同解析策略的 CIDR 才建表。首条保留直接比较，其余用树索引。保留本地域名索引、接口、进程识别和 MCP 离线预览。inlineRules 按原规则计数。
+- GeoIP 仅复用本次顶层求值已执行的同地址查询，包括未命中。已有 country 的会话仍走原匹配器。组合规则和独立提供者不共享结果。未采用 meow-rs 启动时扫描整个 MMDB 的方案，当前 MmdbLookup 只暴露单地址查找，新增全库遍历需先验证启动与内存代价。
+
+### 本机验证
+
+macOS arm64，Rust 1.100.1。基线 `cargo test --offline --locked -p clash-lib --lib app::router::` 55 项通过。
+
+- `cargo test --offline --locked -p clash-lib --features mcp --lib -- app::router:: rule_provider app::api::mcp::` 125 项通过。
+- `CARGO_INCREMENTAL=0 CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_DEBUG=0 CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 cargo test --release --locked --offline -p clash-lib --lib bench_route036 -- --ignored --nocapture --test-threads=1` 单独运行两个手工基准。同一测试二进制加 `--test-threads=2 app::router:: rule_provider` 100 项通过。
+- `cargo check --locked --offline -p clash-lib --no-default-features`、`cargo fmt --all -- --check`、`cargo clippy --offline --locked -p clash-lib --all-targets --all-features -- -D warnings` 均通过，Cargo 仍有已有清单警告。
+
+### 交替运行十轮的中位数
+
+基线归档只追加相同的两项基准。每轮路由各 1 万次、提供者各 20 万次，建表每轮一次。单位 ns，build 统计整次构造，其余为单次平均耗时。provider 为 16384 个 /24，1 表示连续、2 表示间隔一个网段。first、last、miss 对应顶层 CIDR 首条、末条和未命中。geo64 使用模拟 MMDB，反映重复查询成本。4 条规则首次构造包含初始化开销，不可跨规模比较。
+
+|场景|4ae9d93e|0be68a54|变化|
+|---|---:|---:|---:|
+| provider-build-1 | 1394229.00 | 571604.00 | -59.00% |
+| provider-1 | 10.39 | 0.70 | -93.31% |
+| provider-build-2 | 1420437.50 | 616125.50 | -56.62% |
+| provider-2 | 15.43 | 7.14 | -53.70% |
+| build-4 | 17687.50 | 21937.50 | +24.03% |
+| first-4 | 15.12 | 15.71 | +3.91% |
+| last-4 | 37.53 | 38.26 | +1.94% |
+| miss-4 | 38.25 | 38.58 | +0.84% |
+| build-64 | 3021.00 | 11396.00 | +277.23% |
+| first-64 | 15.16 | 15.93 | +5.10% |
+| last-64 | 496.94 | 74.91 | -84.92% |
+| miss-64 | 487.33 | 28.12 | -94.23% |
+| build-4096 | 56437.00 | 249354.50 | +341.83% |
+| first-4096 | 15.05 | 16.03 | +6.54% |
+| last-4096 | 30752.43 | 70.99 | -99.77% |
+| miss-4096 | 30696.38 | 28.29 | -99.91% |
+| geo64 | 2058.40 | 613.16 | -70.21% |
+
+4096 条规则建表多约 193 微秒，首条命中慢约 1 纳秒。小规则集没有明显收益。这里没有测实际公网流量、真实 MMDB、峰值 RSS、其他平台或完整 workspace。下一步使用真实规则分布测量冷热命中与内存，验证 8 条阈值。回退时按逆序撤销两笔实现提交，无持久化格式迁移。

@@ -5,11 +5,11 @@ use std::{
     io::{BufReader, Cursor, Read},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
 };
-use tracing::{debug, error, warn};
+use tracing::debug;
 
 use crate::{
     app::remote_content_manager::providers::rule_provider::{
-        RuleSetBehavior, cidr_trie::CidrTrie, provider::RuleContent,
+        RuleSetBehavior, ip_set::IpRangeSetBuilder, provider::RuleContent,
     },
     common::succinct_set::DomainSet,
 };
@@ -152,7 +152,7 @@ fn parse_ipcidr_payload<R: Read>(reader: &mut R) -> Result<RuleContent> {
     let ranges_len = read_u64_length(reader, "Ranges")?;
     debug!("Expecting {} IP ranges", ranges_len);
 
-    let mut cidr_trie = CidrTrie::new();
+    let mut ip_set = IpRangeSetBuilder::new();
 
     for i in 0..ranges_len {
         let mut range_buf = [0u8; 32];
@@ -165,38 +165,14 @@ fn parse_ipcidr_payload<R: Read>(reader: &mut R) -> Result<RuleContent> {
         let from_ip = IpAddr::from(from_ip_bytes);
         let to_ip = IpAddr::from(to_ip_bytes);
 
-        // Convert the range to CIDRs
-        match range_to_cidrs(from_ip, to_ip) {
-            Ok(cidrs) => {
-                for cidr in cidrs {
-                    // CidrTrie::insert expects a &str
-                    if !cidr_trie.insert(&cidr.to_string()) {
-                        // Log potentially invalid CIDR strings if insert fails
-                        warn!(
-                            "Failed to insert CIDR {} derived from range {} - {} \
-                             into CidrTrie",
-                            cidr, from_ip, to_ip
-                        );
-                    }
-                }
-            }
-            Err(e) => {
-                error!(
-                    "Failed to convert range {} - {} to CIDRs for range #{}: {}",
-                    from_ip, to_ip, i, e
-                );
-                // Decide whether to continue or bail out
-                // continue; // Skip this range
-                return Err(e).context(format!("Error processing IP range #{i}")); // Bail out
-            }
+        for cidr in range_to_cidrs(from_ip, to_ip)
+            .with_context(|| format!("Error processing IP range #{i}"))?
+        {
+            ip_set.add(cidr);
         }
     }
 
-    debug!(
-        "Successfully parsed and inserted CIDRs from {} ranges.",
-        ranges_len
-    );
-    Ok(RuleContent::Ipcidr(Box::new(cidr_trie)))
+    Ok(RuleContent::Ipcidr(Box::new(ip_set.build())))
 }
 
 // --- Helper Functions for Reading Data ---
@@ -380,6 +356,36 @@ fn range_to_cidrs_v6(start: Ipv6Addr, end: Ipv6Addr) -> Result<Vec<IpNet>> {
 mod tests {
     use super::*;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    #[test]
+    fn mrs_intervals_keep_inclusive_bounds_and_address_families() {
+        let mut bytes = vec![IP_CIDR_SET_VERSION];
+        bytes.extend(3i64.to_be_bytes());
+        for addr in [
+            "::ffff:192.0.2.5",
+            "::ffff:192.0.2.9",
+            "2001:db8::1",
+            "2001:db8::3",
+            "::ffff:192.0.2.2",
+            "::ffff:192.0.2.4",
+        ] {
+            bytes.extend(addr.parse::<Ipv6Addr>().unwrap().octets());
+        }
+        let RuleContent::Ipcidr(set) =
+            parse_ipcidr_payload(&mut bytes.as_slice()).unwrap()
+        else {
+            panic!("missing IP set")
+        };
+        assert_eq!(set.interval_counts(), (1, 1));
+        for addr in ["192.0.2.2", "192.0.2.9", "2001:db8::1", "2001:db8::3"] {
+            assert!(set.contains(addr.parse().unwrap()));
+        }
+        for addr in ["192.0.2.1", "192.0.2.10", "2001:db8::", "2001:db8::4"] {
+            assert!(!set.contains(addr.parse().unwrap()));
+        }
+        bytes.pop();
+        assert!(parse_ipcidr_payload(&mut bytes.as_slice()).is_err());
+    }
 
     #[test]
     fn test_range_to_cidrs_single_ip_v4() {
