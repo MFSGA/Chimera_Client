@@ -30,3 +30,8 @@ description: Diagnose routing, DNS, node health and failures on a running local 
 - check_egress 会让 Cloudflare 看到直连与代理出口。仅在用户同意后使用。结果仅代表该站点。
 - dns_query、订阅刷新及健康检查可能外联。关闭连接和重置 DNS 无法撤销。执行前说明影响范围。
 - validate_config 仅接受脱敏片段。update_config 仅影响运行时解析器的 IPv6 开关。reload_config 读取当前文件，重载后重新连接核验。
+
+## DNS 隐私和恢复
+
+- 用 inspect_dns_privacy 区分明文直连、加密传输、规则或指定出站、配置的 ECS。先说明哪些角色存在风险。unavailable 表示没有可用证据。不要把健康、加密、配置角色或出口对照当成 DNS 无泄漏的证明。
+- 需要恢复刚确认的模式或 IPv6 修改时，在原计划生成后 120 秒内用同一授权调用 prepare_restore，传入原 action_id。展示恢复前后的值，由用户在本机再次确认。重新检查 action_status 与 get_config。过期、配置改变、重载或冲突后先核对当前值，不要用旧值强行重试。

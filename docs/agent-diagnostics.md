@@ -1131,3 +1131,28 @@ mcp: true
 本地验证 `cargo test --offline --locked -p clash-lib --features mcp --lib -- mcp app::api::handlers::probes:: proxy::group::selector:: --test-threads=2` 通过 66 项，`cargo test --offline --locked -p clash-lib --features mcp,aws-lc-rs --test api_probe_tests -- --test-threads=2` 通过 13 项。`cargo check --offline --locked -p clash-lib --no-default-features`、`cargo fmt --all -- --check` 通过。用模拟 Controller 验证单次确认、跨授权隔离、字段过滤和复测失败回退。尚需真实客户端、订阅、重载及公网出口互操作验证。回退可撤销本批代码并重启，已执行的外部操作需单独核查。
 
 独立复核发现 Controller 日志级别的读回值无法证明已安装的日志过滤器生效。本批拒绝 log_level，包括与 ipv6 混传。后续如需开放，先验证运行中日志真实输出。`cargo test --offline --locked -p clash-lib --features mcp,aws-lc-rs --test api_tests -- client_capability_controller_endpoints_expose_validation_and_mode_override test_config_reload_via_empty_path_uses_stored_config_path test_config_reload_rejects_empty_or_directory_path_without_panicking --test-threads=1` 通过 3 项。`cargo clippy --offline --locked -p clash-lib --all-targets --all-features -- -D warnings` 通过。
+
+### DNS 隐私、运行时恢复与 Codex CLI 联调
+
+基线 `codex/ai-readonly@0b64c9d3`，本地与跟踪主线 `c03bb0a4`。固定引用 clash-rs `624b4265`、meow-rs `058db74f`、mihomo `95492550`。另核对本机 clash-rs `54577e31` 的 dns_egress 和 meow-rs `387a890e` 的 meow-cli 操作说明。继续复用本地 DNS 健康观察、Controller PATCH、模式覆盖和一次性审批。未更新子模块。
+
+- `inspect_dns_privacy` 和 `check_leaks.dnsPrivacy` 汇总运行中解析器的主、备用、引导、策略、直连和代理服务器 DNS 等角色。统计明文直连、其他明文、DoT/DoH、配置的 ECS 和未知项。明细最多 64 项，计数包含其余项。健康记录沿用现有过期规则。无地址、DNS 请求内容、错误原文或实际子网进入 MCP 响应。没有增加定时任务或每次查询的额外处理。
+- 规则调度、DHCP 和指定出站路径不保证最终出口。SharedOutboundHandler 的同步 proto() 只是占位，指定出站缺失可能回落到直连。和上游的出口推断不同，这些路径标为待查。ECS 表示配置可能附加客户端子网，无法判定入站请求自带的 ECS。无跟踪数据返回 unavailable。没有发起外部 DNS 回显或抓包，不能凭此证明泄漏或无泄漏。
+- `prepare_restore` 接收已验证的 set_mode 或 update_config 的 action_id。原回执自生成起 120 秒内、同一授权及控制器、同一版本上下文且当前值仍与操作结果一致时生成新的限时计划。恢复前必须再次在本机确认。模式覆盖可清除或恢复至之前的覆盖值。IPv6 仍受监听器和 TUN 约束。确认时再次检查原值，并在 Controller 写锁内比对，防止并发请求覆盖不同设置。按当前值比较，不追踪值改动后又改回的历史。重启后无回执，不支持任意文件写入或跨重启撤销。
+- 本机使用 Codex CLI 0.158.0 的 OAuth 登录和 app-server 实际调用 MCP。脚本在临时目录创建随机 Controller secret、回环实例与隔离 CODEX_HOME，只为该测试实例模拟用户确认。验证工具发现、隐私脱敏、模式与 IPv6 修改及恢复、重复提交和旧恢复计划拒绝。不使用个人账号或云端模型，不修改日常配置。该脚本依赖 POSIX 信号和支持上述协议的 Codex CLI。
+
+验证命令如下。
+
+```sh
+cargo build --offline --locked -p clash-rs --no-default-features --features mcp,aws-lc-rs-crypto
+python3 tools/mcp_codex_smoke.py "${CARGO_TARGET_DIR:-target}/debug/clash-rs"
+cargo test --offline --locked -p clash-lib --features mcp --lib -- mcp app::dns::health:: app::api::handlers::config:: --test-threads=2
+cargo test --offline --locked -p clash-lib --features mcp,aws-lc-rs --test api_tests -- client_capability_controller_endpoints_expose_validation_and_mode_override test_config_reload_via_empty_path_uses_stored_config_path test_config_reload_rejects_empty_or_directory_path_without_panicking --test-threads=1
+cargo check --offline --locked -p clash-lib --no-default-features
+cargo clippy --offline --locked -p clash-lib --all-targets --all-features -- -D warnings
+cargo fmt --all -- --check
+uv run --no-project --offline --with ruff ruff check tools/mcp_codex_smoke.py
+```
+
+Codex 实际发现 31 个工具并通过上述联调。未测试其他客户端、跨平台、特权 TUN、公网 DNS 或模型自行选择工具。后续可接入匿名化的实际 DNS 路径证据。撤回本批提交并重启可恢复之前的工具集。
+本轮另通过 47 项定向单测、3 项 Controller 集成测试、关闭默认功能的编译、全功能 Clippy、Rust 格式检查和 Python Ruff 检查。
