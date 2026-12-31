@@ -679,3 +679,13 @@ cargo check --offline --locked --workspace
 按上节同一组命令完整重跑，默认 268、精简 129、全功能 150、单独 Trojan 3、集成 30、Shadowsocks 2、AnyTLS / Trojan / VLESS 4 项均通过。格式、全功能 Clippy、工作区编译及 diff 检查通过。全功能测试二进制以 `app::dispatcher::dispatcher_impl::udp_concurrency_tests:: app::dispatcher::dispatcher_impl::udp_dispatch:: --test-threads=8` 连跑 25 轮，每轮 20 项通过。
 
 使用上节相同的旧版基线、夹具与 12 轮流程重新测量修正后的代码。批次均摊每包 P50 为 6.000 → 5.663 微秒，P95 为 10.289 → 9.503 微秒，慢流存在时另一源的首包等待中位数为 102.981 → 0.116 毫秒。修正的回退顺序在上节各步之前，未覆盖的平台、外部互操作和压力场景保持不变。
+
+#### v0.34.2 合入主线时的 VMess UDP 适配
+
+合入基线为 `12afe220`。主线的 VMess 编码器将每条 UDP 关联绑定到握手目标，发送到另一目标会被拒绝。迁移后在 `b94608ae` 补测发现处理器仍声明允许跨目标复用。按 `ref@624b4265` 的 VMess 实现返回 `single_udp_destination() = true`，使调度器将目标纳入关联键。同一来源访问不同目标可并发建联，共享隧道仍隔离单个客户端的失败。
+
+修复前新增的 `vmess_udp_associations_are_destination_bound` 断言失败。修复后执行以下命令，25 项通过，覆盖目标隔离、并发调度与共享隧道恢复。未运行外部 VMess 服务互操作测试。
+
+```sh
+cargo test --offline --locked -p clash-lib --lib --features vmess -- vmess_udp_associations_are_destination_bound proxy::vmess::vmess_impl::datagram:: udp_concurrency_tests:: tunnel_udp_survives --test-threads=3
+```

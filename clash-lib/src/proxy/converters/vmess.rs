@@ -84,6 +84,19 @@ mod tests {
     use crate::config::internal::proxy::{CommonConfigOptions, XhttpOpt};
 
     #[test]
+    fn vmess_udp_associations_are_destination_bound() -> Result<(), crate::Error> {
+        use crate::proxy::OutboundHandler;
+
+        let handler = Handler::try_from(&OutboundVmess {
+            uuid: uuid::Uuid::nil().to_string(),
+            udp: Some(true),
+            ..Default::default()
+        })?;
+        assert!(handler.single_udp_destination());
+        Ok(())
+    }
+
+    #[test]
     fn tcp_is_the_same_as_no_network() -> Result<(), crate::Error> {
         for network in [None, Some("tcp".to_owned())] {
             Handler::try_from(&OutboundVmess {

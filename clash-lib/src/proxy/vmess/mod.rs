@@ -143,6 +143,10 @@ impl OutboundHandler for Handler {
         self.opts.udp
     }
 
+    fn single_udp_destination(&self) -> bool {
+        true
+    }
+
     async fn support_connector(&self) -> ConnectorType {
         ConnectorType::All
     }
