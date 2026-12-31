@@ -26,12 +26,12 @@ use std::sync::{Arc, Mutex};
 
 /// Packet protection, as quinn's `PacketKey::encrypt`.
 pub trait SealPacket: Send + Sync {
-    fn seal(&self, pn: u64, buf: &mut [u8], header_len: usize);
+    fn seal(&self, packet_number: u64, buf: &mut [u8], header_len: usize);
 }
 
 /// Header protection, as quinn's `HeaderKey::encrypt`.
 pub trait SealHeader: Send + Sync {
-    fn seal(&self, pn_offset: usize, packet: &mut [u8]);
+    fn seal(&self, packet_number_offset: usize, packet: &mut [u8]);
 }
 
 /// Longest short header: flags, a 20-byte connection ID, a 4-byte number.
@@ -45,7 +45,7 @@ pub struct Job {
     /// Address of the packet when it was encrypted, used only to pair it
     /// with the header protection call that immediately follows.
     ptr: usize,
-    pn: u64,
+    packet_number: u64,
     header_len: usize,
     pub len: usize,
     /// The packet's unprotected header, which identifies it in a transmit.
@@ -62,8 +62,8 @@ impl Job {
     /// The destination connection ID: the header minus the flags byte and
     /// the packet number, whose length the (still unprotected) flags give.
     fn connection(&self) -> &[u8] {
-        let pn_len = usize::from(self.prefix[0] & 0x03) + 1;
-        &self.prefix()[1..self.header_len.saturating_sub(pn_len).max(1)]
+        let packet_number_len = usize::from(self.prefix[0] & 0x03) + 1;
+        &self.prefix()[1..self.header_len.saturating_sub(packet_number_len).max(1)]
     }
 
     /// Whether `datagram` ends with this job's packet.
@@ -74,9 +74,10 @@ impl Job {
 
     /// Apply packet then header protection, exactly as quinn would have.
     pub fn apply(&self, packet: &mut [u8]) {
-        self.packet_key.seal(self.pn, packet, self.header_len);
-        if let Some((pn_offset, header_key)) = &self.header {
-            header_key.seal(*pn_offset, packet);
+        self.packet_key
+            .seal(self.packet_number, packet, self.header_len);
+        if let Some((packet_number_offset, header_key)) = &self.header {
+            header_key.seal(*packet_number_offset, packet);
         }
     }
 }
@@ -95,7 +96,7 @@ impl Deferral {
     /// cannot be deferred, and the caller must protect it now.
     pub fn defer_packet(
         &self,
-        pn: u64,
+        packet_number: u64,
         buf: &[u8],
         header_len: usize,
         key: Arc<dyn SealPacket>,
@@ -115,7 +116,7 @@ impl Deferral {
         }
         jobs.push(Job {
             ptr: buf.as_ptr() as usize,
-            pn,
+            packet_number,
             header_len,
             len: buf.len(),
             prefix,
@@ -131,7 +132,7 @@ impl Deferral {
     /// header now.
     pub fn defer_header(
         &self,
-        pn_offset: usize,
+        packet_number_offset: usize,
         packet: &[u8],
         key: Arc<dyn SealHeader>,
     ) -> bool {
@@ -144,7 +145,7 @@ impl Deferral {
                 && job.len == packet.len()
         }) {
             Some(job) => {
-                job.header = Some((pn_offset, key));
+                job.header = Some((packet_number_offset, key));
                 true
             }
             None => false,
@@ -176,7 +177,7 @@ impl Deferral {
                 .iter()
                 .enumerate()
                 .filter(|(_, job)| job.ends(datagram))
-                .max_by_key(|(_, job)| job.pn)
+                .max_by_key(|(_, job)| job.packet_number)
                 .map(|(i, _)| i);
             match found {
                 Some(i) => {
@@ -184,7 +185,8 @@ impl Deferral {
                     // quinn sends a connection's packets in packet number
                     // order, so its older jobs will never be claimed.
                     jobs.retain(|old| {
-                        old.pn > job.pn || old.connection() != job.connection()
+                        old.packet_number > job.packet_number
+                            || old.connection() != job.connection()
                     });
                     claimed.push((start + datagram.len() - job.len, job));
                 }
@@ -193,7 +195,7 @@ impl Deferral {
             }
         }
         // Keep the remaining jobs in order for their own transmits.
-        jobs.sort_unstable_by_key(|job| job.pn);
+        jobs.sort_unstable_by_key(|job| job.packet_number);
         Some(claimed)
     }
 }
@@ -211,7 +213,7 @@ mod tests {
     struct FlipKey;
 
     impl SealPacket for FlipKey {
-        fn seal(&self, _pn: u64, buf: &mut [u8], header_len: usize) {
+        fn seal(&self, _packet_number: u64, buf: &mut [u8], header_len: usize) {
             buf[header_len..].iter_mut().for_each(|b| *b = !*b);
         }
     }
@@ -219,27 +221,32 @@ mod tests {
     struct FlagsKey;
 
     impl SealHeader for FlagsKey {
-        fn seal(&self, _pn_offset: usize, packet: &mut [u8]) {
+        fn seal(&self, _packet_number_offset: usize, packet: &mut [u8]) {
             packet[0] ^= 0x1f;
         }
     }
 
     /// A short-header packet: flags, 8-byte CID, 1-byte number, payload.
-    fn packet(pn: u8, len: usize) -> Vec<u8> {
-        let mut p = vec![0x40, 1, 2, 3, 4, 5, 6, 7, 8, pn];
-        p.resize(len, pn ^ 0x55);
+    fn packet(packet_number: u8, len: usize) -> Vec<u8> {
+        let mut p = vec![0x40, 1, 2, 3, 4, 5, 6, 7, 8, packet_number];
+        p.resize(len, packet_number ^ 0x55);
         p
     }
 
     /// Run quinn's two protection calls on `buf`, deferred.
-    fn protect(deferral: &Arc<Deferral>, pn: u8, buf: &mut [u8]) {
-        assert!(deferral.defer_packet(pn.into(), buf, 10, Arc::new(FlipKey)));
+    fn protect(deferral: &Arc<Deferral>, packet_number: u8, buf: &mut [u8]) {
+        assert!(deferral.defer_packet(
+            packet_number.into(),
+            buf,
+            10,
+            Arc::new(FlipKey)
+        ));
         assert!(deferral.defer_header(9, buf, Arc::new(FlagsKey)));
     }
 
-    fn expected(pn: u8, len: usize) -> Vec<u8> {
-        let mut p = packet(pn, len);
-        FlipKey.seal(pn.into(), &mut p, 10);
+    fn expected(packet_number: u8, len: usize) -> Vec<u8> {
+        let mut p = packet(packet_number, len);
+        FlipKey.seal(packet_number.into(), &mut p, 10);
         FlagsKey.seal(9, &mut p);
         p
     }
@@ -332,11 +339,11 @@ mod tests {
 
         let jobs = deferral.take(&buf, None).unwrap();
         assert_eq!(jobs.len(), 1);
-        assert_eq!(jobs[0].1.pn, 257);
+        assert_eq!(jobs[0].1.packet_number, 257);
         assert!(jobs[0].1.header.is_some());
         apply(&mut buf, jobs);
         assert_eq!(buf, expected(1, 30));
-        // The stale job is gone rather than waiting to mis-match later.
+        // The stale job is gone rather than waiting to mismatch later.
         assert!(deferral.jobs.lock().unwrap().is_empty());
     }
 

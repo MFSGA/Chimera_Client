@@ -31,16 +31,16 @@ macro_rules! deferred_crypto {
         struct PacketSeal(Box<dyn PacketKey>);
 
         impl SealPacket for PacketSeal {
-            fn seal(&self, pn: u64, buf: &mut [u8], header_len: usize) {
-                self.0.encrypt(pn, buf, header_len)
+            fn seal(&self, packet_number: u64, buf: &mut [u8], header_len: usize) {
+                self.0.encrypt(packet_number, buf, header_len)
             }
         }
 
         struct HeaderSeal(Box<dyn HeaderKey>);
 
         impl SealHeader for HeaderSeal {
-            fn seal(&self, pn_offset: usize, packet: &mut [u8]) {
-                self.0.encrypt(pn_offset, packet)
+            fn seal(&self, packet_number_offset: usize, packet: &mut [u8]) {
+                self.0.encrypt(packet_number_offset, packet)
             }
         }
 
@@ -89,18 +89,19 @@ macro_rules! deferred_crypto {
         }
 
         impl HeaderKey for DeferredHeaderKey {
-            fn decrypt(&self, pn_offset: usize, packet: &mut [u8]) {
-                self.inner.0.decrypt(pn_offset, packet)
+            fn decrypt(&self, packet_number_offset: usize, packet: &mut [u8]) {
+                self.inner.0.decrypt(packet_number_offset, packet)
             }
 
-            fn encrypt(&self, pn_offset: usize, packet: &mut [u8]) {
+            fn encrypt(&self, packet_number_offset: usize, packet: &mut [u8]) {
                 // quinn calls this right after the packet key's `encrypt`
                 // for the same packet; defer only if that one was deferred.
-                if !self
-                    .deferral
-                    .defer_header(pn_offset, packet, self.inner.clone())
-                {
-                    self.inner.seal(pn_offset, packet)
+                if !self.deferral.defer_header(
+                    packet_number_offset,
+                    packet,
+                    self.inner.clone(),
+                ) {
+                    self.inner.seal(packet_number_offset, packet)
                 }
             }
 
