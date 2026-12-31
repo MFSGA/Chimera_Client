@@ -50,19 +50,49 @@ pub(super) struct Receipt {
 #[derive(Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Action {
-    SetMode { mode: String },
-    CloseConnection { connection_id: String },
+    SetMode {
+        mode: String,
+    },
+    CloseConnection {
+        connection_id: String,
+    },
     CloseAllConnections,
-    SelectProxy { report_id: String, node_id: String },
-    RepairRoute { report_id: String, node_id: String },
-    DnsQuery { domain: String, record_type: String },
+    SelectProxy {
+        report_id: String,
+        node_id: String,
+    },
+    RepairRoute {
+        report_id: String,
+        node_id: String,
+    },
+    DnsQuery {
+        domain: String,
+        record_type: String,
+    },
     FlushDnsCache,
-    UpdateProxyProvider { provider_id: String },
-    UpdateRuleProvider { provider_id: String },
-    HealthcheckProxyProvider { provider_id: String },
-    UpdateConfig { ipv6: bool },
+    UpdateProxyProvider {
+        provider_id: String,
+    },
+    UpdateRuleProvider {
+        provider_id: String,
+    },
+    HealthcheckProxyProvider {
+        provider_id: String,
+    },
+    UpdateConfig {
+        ipv6: bool,
+    },
+    PersistConfig {
+        mode: Option<String>,
+        ipv6: Option<bool>,
+    },
+    RestoreVersion {
+        version_id: String,
+    },
     ReloadConfig,
-    CheckEgress { node_id: String },
+    CheckEgress {
+        node_id: String,
+    },
 }
 
 #[derive(Clone)]
@@ -314,6 +344,9 @@ impl Action {
             UpdateConfig { .. } => {
                 "Change IPv6 resolution in the running controller. The config file stays unchanged."
             }
+            PersistConfig { .. } | RestoreVersion { .. } => {
+                "Replace one setting in the current YAML and save a local undo record. Applies on reload or restart. Direct mode exposes your network address."
+            }
             ReloadConfig => {
                 "Reload the current on-disk configuration, replacing runtime overrides. The controller may disconnect."
             }
@@ -393,6 +426,10 @@ impl Action {
                 let current = mcp.read("/configs").await?;
                 let ipv6 = current["ipv6"].as_bool().ok_or_else(conflict)?;
                 Ok(json!({"ipv6":ipv6}))
+            }
+            PersistConfig { .. } | RestoreVersion { .. } => {
+                send(mcp, Method::POST, "/__mcp/versions", json!({"action":self}))
+                    .await
             }
             FlushDnsCache | CloseAllConnections | ReloadConfig => Ok(Value::Null),
         }
@@ -523,6 +560,15 @@ impl Action {
                     return Err(conflict());
                 }
                 Ok(json!({"status":"verified","settings":patch,"restore":before}))
+            }
+            PersistConfig { .. } | RestoreVersion { .. } => {
+                send(
+                    mcp,
+                    Method::POST,
+                    "/__mcp/versions",
+                    json!({"action":self,"expected":before}),
+                )
+                .await
             }
             ReloadConfig => {
                 send(mcp, Method::PUT, "/configs", json!({})).await?;

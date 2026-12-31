@@ -761,6 +761,25 @@ impl ChimeraMcp {
     }
 
     #[tool(
+        description = "List the last 32 local mode and IPv6 file edits. Requires chimera:operate. Use restore_version with a restorable version_id for an approved disk undo.",
+        annotations(read_only_hint = true)
+    )]
+    async fn list_config_versions(
+        &self,
+        ctx: RequestContext<RoleServer>,
+    ) -> ResultData {
+        Operator::require(&ctx)?;
+        let data = super::actions::send(
+            self,
+            http::Method::POST,
+            "/__mcp/versions",
+            json!({"action":{"kind":"list"}}),
+        )
+        .await?;
+        Ok(CallToolResult::structured(data))
+    }
+
+    #[tool(
         description = "Prepare a locally confirmed undo of a verified mode or IPv6 change using its action_id within 120 seconds. Requires unchanged settings and the original grant.",
         annotations(read_only_hint = false, destructive_hint = false)
     )]

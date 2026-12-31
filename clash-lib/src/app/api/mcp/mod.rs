@@ -11,6 +11,7 @@ pub(super) mod privacy;
 mod providers;
 mod store;
 mod tools;
+pub(super) mod versions;
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},

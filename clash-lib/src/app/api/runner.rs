@@ -596,6 +596,7 @@ impl Runner for ApiRunner {
                 .with_state(app_state.clone())
                 .merge(inventory)
                 .merge(operations)
+                .merge(super::mcp::versions::routes(global_state.clone()))
                 .merge(super::mcp::privacy::routes(
                     dns_resolver.clone(),
                     global_state.clone(),
