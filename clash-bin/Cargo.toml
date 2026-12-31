@@ -7,6 +7,7 @@ edition = { workspace = true }
 # authors = { workspace = true }
 
 [features]
+mcp = ["clash-lib/mcp"]
 default = ["standard", "aws-lc-rs", "dashboard"]
 
 standard = [

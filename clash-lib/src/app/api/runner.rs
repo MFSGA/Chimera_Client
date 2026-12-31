@@ -576,6 +576,8 @@ impl Runner for ApiRunner {
                 )
                 .nest("/rules", rule_routes.clone())
                 .nest("/rules/", rule_routes);
+            #[cfg(feature = "mcp")]
+            let mcp_api = router.clone().with_state(app_state.clone());
             let mut router = add_shared_http_layers(router, app_state.clone(), cors);
 
             if let Some(external_ui) = controller_cfg.external_ui.clone() {
@@ -583,7 +585,7 @@ impl Runner for ApiRunner {
                     .route("/ui", get(|| async { Redirect::to("/ui/") }))
                     .nest_service(
                         "/ui/",
-                        ServeDir::new(PathBuf::from(cwd).join(external_ui)),
+                        ServeDir::new(PathBuf::from(&cwd).join(external_ui)),
                     );
             } else {
                 #[cfg(feature = "dashboard")]
@@ -614,6 +616,25 @@ impl Runner for ApiRunner {
                 let router_clone = router.clone().route_layer(
                     middlewares::auth::AuthMiddlewareLayer::new(auth_secret),
                 );
+                #[cfg(feature = "mcp")]
+                let router_clone = if controller_cfg.mcp {
+                    match super::mcp::attach(
+                        router_clone,
+                        mcp_api,
+                        &cwd,
+                        controller_cfg.secret.clone(),
+                        cancellation_token.child_token(),
+                    ) {
+                        Ok(routes) => routes,
+                        Err(e) => {
+                            ready_signal
+                                .fail(format!("MCP initialization failed: {e}"));
+                            return Err(crate::Error::Io(e));
+                        }
+                    }
+                } else {
+                    router_clone
+                };
                 let router_clone = MapRequestLayer::new(
                     middlewares::websocket_uri_rewrite::rewrite_websocket_uri,
                 )

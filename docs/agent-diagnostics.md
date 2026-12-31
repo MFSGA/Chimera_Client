@@ -1016,3 +1016,24 @@ L2 独立审查通过 `176fd0ed`，并指出一个只读预览的兼容性问题
 - 对照 meow-rs `crates/meow-common/src/error.rs` 和 `meow-proxy/src/group/mod.rs`，沿用本地已移植的资源错误判定。操作系统的地址冲突单独处理，不能将其直接归为资源耗尽，也不能通过错误文本推断。clash-rs 本轮参考版本没有可直接替换本地多路径汇总和补查调度的实现。改动前运行 `cargo test --offline --locked -p clash-lib --lib -- app::remote_content_manager:: proxy::group::smart:: proxy::utils::proxy_connector:: app::dispatcher::attribution:: --test-threads=3` 通过 233 项。
 - 用 `cargo test --offline --locked -p clash-lib --lib -- local_dial_errors_preserve_health local_pressure_does_not_recover synthetic_address_policy_and_remote_refusal --test-threads=1` 复现。旧实现会让原先 14 ms 的成功结果消失，整组因本机内存不足而在第 10 秒多查一次。现在保留原始系统错误和本地标记，主动检查不覆盖既有健康、失败、历史或手动状态，也不据此提前重试。正常周期仍可恢复节点。DIRECT TCP、代理 TCP 和 UDP 的多次尝试保留本机异常标记，后一次拒连或超时不能让混合失败进入 Smart 学习窗口。显式 IPv6 禁用和真实拒连保留原行为。未携带原始错误或上述类型的封装无法据此识别。该处理不保证本机暂时无法建联时能完成业务请求。
 - 上述 3 项修复后通过。另测混合错误归类、学习窗口和单次真实失败计数。最终定向测试依次运行本节首条命令、`cargo test --offline --locked -p clash-lib --no-default-features --lib -- app::remote_content_manager::healthcheck:: proxy::group::smart:: proxy::utils::proxy_connector:: app::dispatcher::attribution:: --test-threads=3` 和 `cargo test --offline --locked -p clash-lib --all-features --lib -- app::remote_content_manager:: proxy::group::smart:: proxy::utils::proxy_connector:: app::dispatcher::attribution:: --test-threads=3`，分别通过 238、146 和 246 项。`cargo test --offline --locked -p clash-lib --test connection_chain_tests --test api_probe_tests --test api_delay_tests --test api_provider_tests -- --test-threads=1` 通过 33 项。`cargo clippy --offline --locked -p clash-lib --all-targets --all-features -- -D warnings`、`cargo fmt --all -- --check`、`git diff --check` 通过。仅在 macOS arm64 实测，未在 Windows 运行 Winsock 分支。
+
+## 本机只读 MCP（P0–P2）
+
+基线 Chimera_Client f2f144ba，参考本地 clash-rs 624b4265 的 rmcp、PKCE、刷新轮换和授权存储。该入口属于内核，独立于桌面端工具注册表。默认构建不启用。准备好 Dashboard 资源后运行 `cargo build --locked -p clash-rs -F mcp`，在已有 YAML 加入以下字段，并将示例 secret 换成自己的随机值。
+
+```yaml
+external-controller: 127.0.0.1:9090
+secret: "replace-before-use"
+mcp: true
+```
+
+将支持 Streamable HTTP、OAuth 动态注册和 S256 的客户端指向 `http://127.0.0.1:9090/mcp`。授权页只在本机处理，核对地址、回调和发起时间后输入控制器 secret。不要把 secret 交给 Agent。仅支持单个带端口的回环 HTTP 回调，注册信息在内存中保留十分钟供首次授权，重新发起授权时可能需要重新注册。没有远程客户端元数据获取。OAuth 令牌仅有 `chimera:read` 权限。
+
+- `get_status`、`diagnose_network`、`get_tun_status` 读取当前状态。TUN 就绪不代表实际流量经过 TUN。
+- `get_dns_health` 读取被动摘要，隐藏上游地址。无样本不代表故障。
+- `list_connection_failures` 最多返回 16 条未成功决策。用其中的 instanceId 和 flowId 作为 `explain_connection` 的 instance_id 和 flow_id。过期或换核时重新获取列表。
+- `get_flows` 返回前十组累计用量和结束类别，省略目标、来源、节点和规则文本。
+
+管理员使用 Controller Bearer 鉴权访问 `GET /mcp/clients`，通过 `DELETE /mcp/clients/{id}` 撤销。工作目录中的 chimera-mcp.yaml 含签名密钥，请置于私有目录，勿放在 external-ui 服务范围内。撤销返回 500 时修复文件写入并再次撤销，避免重启后恢复旧授权。关闭 mcp 并重载可停用入口，保留授权文件。尚未接入主动网络探测、配置修改和 Dashboard 授权管理界面。
+
+本地验证命令为 `cargo test --locked -p clash-lib --lib -F mcp mcp`（10 项通过，含进程内 OAuth 和工具调用），以及 `python3 ci/check-feature-forwarding.py`。真实 Agent、浏览器授权和跨平台互操作仍待验证。

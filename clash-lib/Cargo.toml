@@ -9,6 +9,8 @@ license = { workspace = true }
 
 
 [dependencies]
+rmcp = { version = "3.13", optional = true, default-features = false, features = ["macros", "server", "transport-streamable-http-server"] }
+schemars = { version = "1", optional = true }
 # Error handing & logging
 thiserror = "2"
 anyhow = "1"
@@ -201,6 +203,7 @@ wasmtime = { version = "52", optional = true, default-features = false, features
 wasmtime-wasi = { version = "52", optional = true, default-features = false, features = ["p2", "p3"] }
 
 [features]
+mcp = ["dep:rmcp", "dep:schemars", "dep:subtle"]
 vmess = ["dep:aes-gcm", "aws-lc-rs", "dep:aes", "dep:cfb-mode", "dep:const-fnv1a-hash", "dep:crc32fast"]
 tuic = ["aws-lc-rs", "dep:wind-tuic", "dep:wind-core", "dep:wind-quic", "dep:wind-quinn", "dep:wind-quinn-proto"]
 naive = ["dep:wind-naive", "dep:wind-core", "wind-naive/dynamic"]

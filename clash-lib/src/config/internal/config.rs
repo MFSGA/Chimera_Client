@@ -254,6 +254,30 @@ fn validate_macos_fake_ip_dns_egress(
 
 impl Config {
     pub fn validate(mut self) -> Result<Self, crate::Error> {
+        let controller = &self.general.controller;
+        if controller.mcp {
+            if !cfg!(feature = "mcp") {
+                return Err(crate::Error::InvalidConfig(
+                    "mcp requires the mcp feature".into(),
+                ));
+            }
+            if !controller
+                .external_controller
+                .as_deref()
+                .and_then(|a| a.parse::<std::net::SocketAddr>().ok())
+                .is_some_and(|a| a.ip().is_loopback())
+                || controller
+                    .secret
+                    .as_deref()
+                    .is_none_or(|s| s.trim().is_empty())
+            {
+                return Err(crate::Error::InvalidConfig(
+                    "mcp requires a loopback external-controller IP and secret"
+                        .into(),
+                ));
+            }
+        }
+
         #[cfg(feature = "plugin")]
         if let Some(name) = self
             .plugins
@@ -925,6 +949,7 @@ impl FromStr for BindAddress {
 
 #[derive(Serialize, Deserialize, Default, Clone, Debug)]
 pub struct Controller {
+    pub mcp: bool,
     pub external_controller: Option<String>,
     pub external_controller_ipc: Option<String>,
     pub external_ui: Option<String>,

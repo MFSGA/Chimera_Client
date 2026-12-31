@@ -391,6 +391,24 @@ mod tests {
 
     use super::convert;
 
+    #[test]
+    fn mcp_requires_feature_loopback_and_secret() {
+        assert!(!convert(parse_config("")).unwrap().general.controller.mcp);
+        for extra in [
+            "",
+            "external-controller: 127.0.0.1:9090",
+            "external-controller: 0.0.0.0:9090\nsecret: fixture",
+        ] {
+            assert!(
+                matches!(convert(parse_config(&format!("mcp: true\n{extra}"))),Err(Error::InvalidConfig(e)) if e.contains("mcp"))
+            );
+        }
+        let parsed = convert(parse_config(
+            "mcp: true\nexternal-controller: 127.0.0.1:9090\nsecret: fixture",
+        ));
+        assert_eq!(parsed.is_ok(), cfg!(feature = "mcp"));
+    }
+
     fn parse_config(extra_yaml: &str) -> def::Config {
         let yaml = format!(
             r#"

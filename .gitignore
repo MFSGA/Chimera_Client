@@ -31,3 +31,6 @@ Country.mmdb
 geosite.dat
 
 xray*
+
+# Local MCP grant store and signing key
+chimera-mcp.yaml

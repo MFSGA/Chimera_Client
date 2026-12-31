@@ -1,0 +1,299 @@
+// Adapted from clash-rs (624b4265), Apache-2.0.
+//! Opt-in read-only MCP. Only merged into the authenticated TCP controller.
+mod oauth;
+mod store;
+mod tools;
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::{Arc, LazyLock, Mutex, Weak},
+};
+use tools::ChimeraMcp;
+
+use axum::{
+    Json, Router,
+    extract::{Path as UrlPath, State},
+    http::StatusCode,
+    middleware,
+    response::IntoResponse,
+    routing::get,
+};
+use rmcp::transport::streamable_http_server::{
+    StreamableHttpServerConfig, StreamableHttpService,
+    session::local::LocalSessionManager,
+};
+use tokio_util::sync::CancellationToken;
+
+const STATE_FILE: &str = "chimera-mcp.yaml";
+
+pub struct McpShared {
+    store: Arc<store::Store>,
+    pending: oauth::Pending,
+    secret: Option<String>,
+}
+pub fn attach(
+    router: Router,
+    api: Router,
+    cwd: &str,
+    secret: Option<String>,
+    cancel: CancellationToken,
+) -> std::io::Result<Router> {
+    let secret = secret
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| std::io::Error::other("missing MCP controller secret"))?;
+    let shared = Arc::new(McpShared {
+        store: shared_store(&Path::new(cwd).join(STATE_FILE))?,
+        pending: Default::default(),
+        secret: Some(secret.clone()),
+    });
+    let admin = Router::new()
+        .route("/mcp/clients", get(list_clients))
+        .route("/mcp/clients/{id}", axum::routing::delete(revoke_client))
+        .with_state(shared.clone())
+        .route_layer(super::middlewares::auth::AuthMiddlewareLayer::new(secret));
+    let service = mcp_service(
+        ChimeraMcp { api },
+        StreamableHttpServerConfig::default().with_cancellation_token(cancel),
+    );
+    let agent = Router::new().route_service("/mcp", service).route_layer(
+        middleware::from_fn_with_state(shared.clone(), oauth::require_token),
+    );
+    let oauth = Router::new()
+        .route("/oauth/register", axum::routing::post(oauth::register))
+        .route(
+            "/.well-known/oauth-protected-resource",
+            get(oauth::protected_resource),
+        )
+        .route(
+            "/.well-known/oauth-protected-resource/mcp",
+            get(oauth::protected_resource),
+        )
+        .route(
+            "/.well-known/oauth-authorization-server",
+            get(oauth::authorization_server),
+        )
+        .route(
+            "/.well-known/openid-configuration",
+            get(oauth::authorization_server),
+        )
+        .route(
+            "/oauth/authorize",
+            get(oauth::authorize_get).post(oauth::authorize_post),
+        )
+        .route("/oauth/token", axum::routing::post(oauth::token))
+        .with_state(shared);
+    Ok(router.merge(
+        admin
+            .merge(agent)
+            .merge(oauth)
+            .layer(middleware::from_fn(oauth::require_loopback_host)),
+    ))
+}
+/// One store per state file, so a controller reload never has two copies of
+/// the grants racing each other.
+fn shared_store(path: &Path) -> std::io::Result<Arc<store::Store>> {
+    static STORES: LazyLock<Mutex<HashMap<PathBuf, Weak<store::Store>>>> =
+        LazyLock::new(Default::default);
+    let mut stores = STORES.lock().unwrap();
+    stores.retain(|_, w| w.strong_count() > 0);
+    if let Some(store) = stores.get(path).and_then(Weak::upgrade) {
+        return Ok(store);
+    }
+    let store = Arc::new(store::Store::load(path)?);
+    stores.insert(path.to_owned(), Arc::downgrade(&store));
+    Ok(store)
+}
+
+fn mcp_service(
+    tools: ChimeraMcp,
+    config: StreamableHttpServerConfig,
+) -> StreamableHttpService<ChimeraMcp, LocalSessionManager> {
+    StreamableHttpService::new(
+        move || Ok(tools.clone()),
+        LocalSessionManager::default().into(),
+        config
+            .with_legacy_session_mode(false)
+            .with_json_response(true),
+    )
+}
+
+async fn list_clients(State(shared): State<Arc<McpShared>>) -> impl IntoResponse {
+    let clients: Vec<_> = shared
+        .store
+        .grants()
+        .into_iter()
+        .map(|(id, g)| {
+            serde_json::json!({
+                "id": id,
+                "clientId": g.client_id,
+                "clientName": g.client_name,
+                "scope": g.scope,
+                "createdAt": g.created_at,
+                "lastUsed": g.last_used,
+            })
+        })
+        .collect();
+    Json(serde_json::json!({ "clients": clients }))
+}
+
+async fn revoke_client(
+    State(shared): State<Arc<McpShared>>,
+    UrlPath(id): UrlPath<String>,
+) -> impl IntoResponse {
+    match shared.store.revoke(&id) {
+        Ok(true) => StatusCode::NO_CONTENT,
+        Ok(false) => StatusCode::NOT_FOUND,
+        Err(e) => {
+            tracing::error!("revoked MCP client {id} in memory only: {e}");
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{
+        body::{Body, to_bytes},
+        extract::ConnectInfo,
+        http::Request,
+    };
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use serde_json::{Value, json};
+    use sha2::{Digest, Sha256};
+    use tower::ServiceExt;
+
+    async fn send(
+        app: &Router,
+        method: &str,
+        path: &str,
+        token: &str,
+        body: String,
+    ) -> (StatusCode, http::HeaderMap, String) {
+        let req = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", "127.0.0.1:9090")
+            .header("authorization", format!("Bearer {token}"))
+            .header(
+                "content-type",
+                if body.starts_with('{') {
+                    "application/json"
+                } else {
+                    "application/x-www-form-urlencoded"
+                },
+            )
+            .header("accept", "application/json, text/event-stream")
+            .extension(ConnectInfo(
+                "127.0.0.1:1234".parse::<std::net::SocketAddr>().unwrap(),
+            ))
+            .body(Body::from(body))
+            .unwrap();
+        let (parts, body) = app.clone().oneshot(req).await.unwrap().into_parts();
+        (
+            parts.status,
+            parts.headers,
+            String::from_utf8(to_bytes(body, 65536).await.unwrap().to_vec())
+                .unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn local_consent_tool_discovery_and_revocation() {
+        let dir = tempfile::tempdir().unwrap();
+        let api = Router::new().route(
+            "/diagnostics",
+            get(|| async {
+                Json(json!({"phase":"ready","secret":"private-fixture"}))
+            }),
+        );
+        let app = attach(
+            Router::new(),
+            api,
+            dir.path().to_str().unwrap(),
+            Some("fixture".into()),
+            CancellationToken::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            send(&app, "POST", "/mcp", "fixture", "{}".into()).await.0,
+            401
+        );
+        let callback = "http://127.0.0.1:12345/cb";
+        let (status, _, data) = send(
+            &app,
+            "POST",
+            "/oauth/register",
+            "",
+            json!({"redirect_uris":[callback]}).to_string(),
+        )
+        .await;
+        assert_eq!(status, 201);
+        let client = serde_json::from_str::<Value>(&data).unwrap()["client_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let verifier = "v".repeat(43);
+        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+        let path = format!(
+            "/oauth/authorize?response_type=code&client_id={client}&redirect_uri={callback}&code_challenge_method=S256&code_challenge={challenge}"
+        );
+        let (_, _, html) = send(&app, "GET", &path, "", String::new()).await;
+        let id = html
+            .split("name=\"request_id\" value=\"")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap();
+        let consent = format!("request_id={id}&action=approve&secret=fixture");
+        let (_, headers, _) =
+            send(&app, "POST", "/oauth/authorize", "", consent).await;
+        let url = url::Url::parse(headers["location"].to_str().unwrap()).unwrap();
+        let code = url.query_pairs().find(|(k, _)| k == "code").unwrap().1;
+        let form = format!(
+            "grant_type=authorization_code&code={code}&client_id={client}&redirect_uri={callback}&code_verifier={verifier}"
+        );
+        let (status, _, tokens) =
+            send(&app, "POST", "/oauth/token", "", form.clone()).await;
+        assert_eq!(status, 200);
+        assert_eq!(send(&app, "POST", "/oauth/token", "", form).await.0, 400);
+        let tokens: Value = serde_json::from_str(&tokens).unwrap();
+        let token = tokens["access_token"].as_str().unwrap();
+        let list = json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}})
+            .to_string();
+        let (status, _, data) =
+            send(&app, "POST", "/mcp", token, list.clone()).await;
+        assert_eq!(status, 200, "{data}");
+        assert!(data.contains("explain_connection"), "{data}");
+        let call = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_status","arguments":{}}});
+        let (_, _, data) = send(&app, "POST", "/mcp", token, call.to_string()).await;
+        assert!(
+            data.contains("ready") && !data.contains("private-fixture"),
+            "{data}"
+        );
+        assert_eq!(
+            send(&app, "GET", "/mcp/clients", token, String::new())
+                .await
+                .0,
+            401
+        );
+        let (_, _, clients) =
+            send(&app, "GET", "/mcp/clients", "fixture", String::new()).await;
+        let clients: Value = serde_json::from_str(&clients).unwrap();
+        let gid = clients["clients"][0]["id"].as_str().unwrap();
+        assert_eq!(
+            send(
+                &app,
+                "DELETE",
+                &format!("/mcp/clients/{gid}"),
+                "fixture",
+                String::new()
+            )
+            .await
+            .0,
+            204
+        );
+        assert_eq!(send(&app, "POST", "/mcp", token, list).await.0, 401);
+    }
+}

@@ -15,6 +15,7 @@ pub(super) fn convert(c: &def::Config) -> Result<General, crate::Error> {
     Ok(General {
         authentication: c.authentication.clone(),
         controller: Controller {
+            mcp: c.mcp,
             external_controller: c.external_controller.clone(),
             external_ui: c.external_ui.clone(),
             external_ui_download_url: c.external_ui_url.clone(),

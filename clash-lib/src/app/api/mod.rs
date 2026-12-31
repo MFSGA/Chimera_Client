@@ -6,6 +6,8 @@ use crate::app::{dispatcher::StatisticsManager, logging::LogEvent};
 
 mod handlers;
 mod ipc;
+#[cfg(feature = "mcp")]
+mod mcp;
 mod middlewares;
 mod runner;
 mod websocket;
