@@ -583,6 +583,8 @@ impl Runner for ApiRunner {
                 .nest("/rules", rule_routes.clone())
                 .nest("/rules/", rule_routes);
             #[cfg(feature = "mcp")]
+            let log_source = app_state.log_source_tx.clone();
+            #[cfg(feature = "mcp")]
             let mcp_api = router
                 .clone()
                 .with_state(app_state.clone())
@@ -629,7 +631,10 @@ impl Runner for ApiRunner {
                 let router_clone = if controller_cfg.mcp {
                     match super::mcp::attach(
                         router_clone,
-                        mcp_api,
+                        mcp_api.merge(super::mcp::logs::routes(
+                            &log_source,
+                            cancellation_token.child_token(),
+                        )),
                         &cwd,
                         controller_cfg.secret.clone(),
                         cancellation_token.child_token(),

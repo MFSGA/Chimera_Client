@@ -169,7 +169,7 @@ cargo test -p clash-lib --test lan_proxy_tests --all-features -- --nocapture
 - `aws-lc-rs`、`ring`：选择底层加密 provider。
 - `tproxy`、`redir`：透明代理相关能力。
 
-`clash-bin` 默认启用 `standard`、`aws-lc-rs`、`dashboard` 和 `mcp`。[本机只读 MCP 服务](docs/agent-diagnostics.md#local-mcp)默认关闭，需在配置中显式开启。其中 `standard` 会打开 `trojan`、`ws`、`tls`、`hysteria`、`reality`、`port`、`tun` 等核心能力。
+`clash-bin` 默认启用 `standard`、`aws-lc-rs`、`dashboard` 和 `mcp`。[本机 MCP 服务](docs/agent-diagnostics.md#local-mcp)默认关闭，需在配置中显式开启。其中 `standard` 会打开 `trojan`、`ws`、`tls`、`hysteria`、`reality`、`port`、`tun` 等核心能力。
 
 ## 开发命令
 

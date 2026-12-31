@@ -1,12 +1,14 @@
+use super::active::Access;
 use axum::{
     Router,
     body::{Body, to_bytes},
     http::Request,
 };
 use rmcp::{
-    ErrorData, ServerHandler,
+    ErrorData, RoleServer, ServerHandler,
     handler::server::wrapper::Parameters,
     model::{CallToolResult, Implementation, ServerCapabilities, ServerConfig},
+    service::RequestContext,
     tool, tool_handler, tool_router,
 };
 use serde_json::{Value, json};
@@ -140,6 +142,41 @@ impl Connection {
             parse(&self.instance_id)?
         ))
     }
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ProbeOptions {
+    group_id: Option<String>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ProbeInput {
+    /// Optional manual group ID. Its current path is included automatically.
+    group_id: Option<String>,
+    /// IDs from list_probe_options. At most three including the current node.
+    node_ids: Vec<String>,
+    /// www.gstatic.com (default) or www.cloudflare.com.
+    target: Option<String>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ReportInput {
+    report_id: Option<String>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SwitchInput {
+    report_id: String,
+    node_id: String,
+}
+
+fn key(value: &str) -> Result<uuid::Uuid, ErrorData> {
+    uuid::Uuid::parse_str(value)
+        .map_err(|_| ErrorData::invalid_params("Expected UUID", None))
 }
 
 #[tool_router]
@@ -499,6 +536,159 @@ impl ChimeraMcp {
         Ok(CallToolResult::structured(
             self.read(&format!("/__mcp/backup/{key}?{query}")).await?,
         ))
+    }
+
+    #[tool(
+        description = "List eligible diagnostic node and manual group IDs. Repeat with group_id for its members. Requires chimera:probe. No network check yet.",
+        annotations(read_only_hint = true)
+    )]
+    async fn list_probe_options(
+        &self,
+        Parameters(input): Parameters<ProbeOptions>,
+        ctx: RequestContext<RoleServer>,
+    ) -> ResultData {
+        let access = Access::require(&ctx)?;
+        Ok(CallToolResult::structured(
+            access
+                .list(self, input.group_id.as_deref().map(key).transpose()?)
+                .await?,
+        ))
+    }
+
+    #[tool(
+        description = "Run a DNS, direct and proxy TCP/TLS latency comparison against a fixed public service. Exposes the direct public IP. Requires chimera:probe. Not bandwidth or a switch.",
+        annotations(read_only_hint = false, destructive_hint = false)
+    )]
+    async fn check_node_health(
+        &self,
+        Parameters(input): Parameters<ProbeInput>,
+        ctx: RequestContext<RoleServer>,
+    ) -> ResultData {
+        let access = Access::require(&ctx)?;
+        if !(1..=3).contains(&input.node_ids.len()) {
+            return Err(ErrorData::invalid_params("Select 1 to 3 nodes", None));
+        }
+        let nodes = input
+            .node_ids
+            .iter()
+            .map(|s| key(s))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(CallToolResult::structured(
+            access
+                .run(
+                    self,
+                    input.group_id.as_deref().map(key).transpose()?,
+                    &nodes,
+                    input.target.as_deref().unwrap_or("www.gstatic.com"),
+                )
+                .await?,
+        ))
+    }
+
+    #[tool(
+        description = "Generate a redacted network report with passive DNS, TUN, failures and optional recent comparison from this grant. Does not send probes.",
+        annotations(read_only_hint = true)
+    )]
+    async fn get_diagnostic_report(
+        &self,
+        Parameters(input): Parameters<ReportInput>,
+        ctx: RequestContext<RoleServer>,
+    ) -> ResultData {
+        let state = self.read("/diagnostics").await?;
+        let mut report = summary(
+            &state,
+            &[
+                "instanceId",
+                "configVersion",
+                "policyVersion",
+                "networkVersion",
+                "capturedAtMs",
+                "phase",
+                "dnsStatus",
+                "tunStatus",
+                "attempts",
+                "closures",
+            ],
+        );
+        if let Some(report_id) = input.report_id {
+            let comparison = Access::require(&ctx)?.evidence(key(&report_id)?)?;
+            let context = [
+                "instanceId",
+                "configVersion",
+                "policyVersion",
+                "networkVersion",
+            ];
+            report["comparisonCurrent"] =
+                json!(summary(&comparison, &context) == summary(&state, &context));
+            report["comparison"] = comparison;
+        }
+        Ok(CallToolResult::structured(report))
+    }
+
+    #[tool(
+        description = "Precheck a verified manual-group candidate against the original comparison and live revisions. Return a manual switch and rollback plan. Never applies it.",
+        annotations(read_only_hint = true)
+    )]
+    async fn plan_node_switch(
+        &self,
+        Parameters(input): Parameters<SwitchInput>,
+        ctx: RequestContext<RoleServer>,
+    ) -> ResultData {
+        Ok(CallToolResult::structured(
+            Access::require(&ctx)?
+                .switch(self, key(&input.report_id)?, key(&input.node_id)?, false)
+                .await?,
+        ))
+    }
+
+    #[tool(
+        description = "After one manual switch, read back the group and repeat the same public DNS and direct/proxy TCP/TLS comparison. Requires chimera:probe. No selection changes.",
+        annotations(read_only_hint = false, destructive_hint = false)
+    )]
+    async fn verify_node_switch(
+        &self,
+        Parameters(input): Parameters<SwitchInput>,
+        ctx: RequestContext<RoleServer>,
+    ) -> ResultData {
+        Ok(CallToolResult::structured(
+            Access::require(&ctx)?
+                .switch(self, key(&input.report_id)?, key(&input.node_id)?, true)
+                .await?,
+        ))
+    }
+
+    #[tool(
+        description = "Get up to 128 recent warning/error categories and receipt times, without log text. Categories are heuristic.",
+        annotations(read_only_hint = true)
+    )]
+    async fn get_recent_logs(&self) -> ResultData {
+        Ok(CallToolResult::structured(self.read("/__mcp/logs").await?))
+    }
+
+    #[tool(
+        description = "Suggest whether to review a rule for a recorded flow. Uses correlated failures and recovery. Does not edit policy or infer domains.",
+        annotations(read_only_hint = true)
+    )]
+    async fn suggest_rules(
+        &self,
+        Parameters(input): Parameters<Connection>,
+    ) -> ResultData {
+        let flow = self.read(&input.path()?).await?;
+        Ok(CallToolResult::structured(super::insight::rule_advice(
+            &flow,
+        )))
+    }
+
+    #[tool(
+        description = "Passive DNS/TUN/IPv6 privacy review only. No public IP queries, cannot prove a leak or absence of leaks.",
+        annotations(read_only_hint = true)
+    )]
+    async fn check_leaks(&self) -> ResultData {
+        let state = self.read("/diagnostics").await?;
+        let config = self.read("/configs").await?;
+        Ok(CallToolResult::structured(super::insight::privacy_review(
+            &state, &config,
+        )))
     }
 }
 

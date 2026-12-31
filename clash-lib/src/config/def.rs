@@ -163,7 +163,7 @@ pub struct Config {
     ///
     /// Either `debug`, `info`, `warning`, `error` or `off`
     pub log_level: LogLevel,
-    /// Enable local, read-only MCP over the TCP controller.
+    /// Enable local MCP over the TCP controller. Active checks require separate consent.
     pub mcp: bool,
     /// external controller address
     pub external_controller: Option<String>,

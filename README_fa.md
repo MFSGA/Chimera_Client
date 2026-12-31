@@ -124,7 +124,7 @@ cargo run -p clash-rs -- --version
 - `aws-lc-rs`، `ring`: انتخاب crypto provider
 - `tproxy`، `redir`: قابلیت‌های مرتبط با پراکسی شفاف
 
-به‌صورت پیش‌فرض `clash-bin` ویژگی‌های `standard`، `aws-lc-rs`، `dashboard` و `mcp` را فعال می‌کند. سرویس محلی و فقط‌خواندنی MCP به‌طور پیش‌فرض خاموش است. `standard` نیز `trojan`، `ws`، `tls`، `hysteria`، `reality`، `port`، `tun` و دیگر قابلیت‌های اصلی را فعال می‌کند.
+به‌صورت پیش‌فرض `clash-bin` ویژگی‌های `standard`، `aws-lc-rs`، `dashboard` و `mcp` را فعال می‌کند. سرویس محلی MCP به‌طور پیش‌فرض خاموش است. `standard` نیز `trojan`، `ws`، `tls`، `hysteria`، `reality`، `port`، `tun` و دیگر قابلیت‌های اصلی را فعال می‌کند.
 
 ## دستورات توسعه
 

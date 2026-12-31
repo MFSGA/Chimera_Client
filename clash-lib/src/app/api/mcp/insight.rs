@@ -336,6 +336,56 @@ pub(super) fn routes(
         .route("/__mcp/backup/{id}", get(backup))
 }
 
+// Limit advice to the same destination/outbound/version evidence already
+// correlated by Attribution. Never expose a destination or generate broad rules.
+pub(super) fn rule_advice(flow: &Value) -> Value {
+    let evidence = &flow["attribution"];
+    let same = evidence["related"]["sameCause"].as_u64().unwrap_or(0);
+    let cause = evidence["cause"].as_str().unwrap_or("unknown");
+    let action =
+        if evidence["current"] != true || evidence["certainty"] == "conflict" {
+            "refresh_evidence"
+        } else if evidence["related"]["laterOpened"] == true {
+            "observe_recovery"
+        } else if matches!(cause, "rejected" | "proxyPolicy") {
+            "review_intentional_policy"
+        } else if cause == "outboundMissing" {
+            "repair_missing_rule_target"
+        } else if same >= 2
+            && matches!(
+                cause,
+                "directDial" | "proxyEndpoint" | "proxyServer" | "targetUnreachable"
+            )
+        {
+            "compare_exact_destination_before_changing_rule"
+        } else {
+            "keep_current_rules"
+        };
+    json!({"flowId":flow["flowId"],"cause":cause,"sameCause":same,"advice":action,"applied":false})
+}
+
+pub(super) fn privacy_review(state: &Value, config: &Value) -> Value {
+    let mut checks = Vec::new();
+    if config["mode"] == "direct" {
+        checks.push("direct_mode");
+    }
+    if config["tun"]["enable"] == true {
+        if state["tunStatus"] != "ready" {
+            checks.push("verify_tun_readiness");
+        }
+        if config["tun"]["auto-route"] == false {
+            checks.push("verify_manual_routes");
+        }
+    }
+    if state["dnsStatus"] == "disabled" {
+        checks.push("verify_system_resolver_path");
+    }
+    if config["ipv6"] == true {
+        checks.push("verify_ipv6_egress");
+    }
+    json!({"scope":"passive","publicIpChecked":false,"dnsEgressChecked":false,"leakConfirmed":null,"review":checks})
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -405,5 +455,36 @@ mod tests {
         let view = smart_backup(&report);
         assert_eq!(view["backup"]["id"], json!(id("private-backup")));
         assert!(!view.to_string().contains("private-"));
+    }
+}
+
+#[cfg(test)]
+mod advice_tests {
+    use super::*;
+    #[test]
+    fn advice_never_overrides_recovery_or_policy() {
+        let mut flow = json!({"attribution":{"current":true,"cause":"directDial","related":{"sameCause":2,"laterOpened":false}}});
+        assert_eq!(
+            rule_advice(&flow)["advice"],
+            "compare_exact_destination_before_changing_rule"
+        );
+        flow["attribution"]["related"]["laterOpened"] = json!(true);
+        assert_eq!(rule_advice(&flow)["advice"], "observe_recovery");
+        flow["attribution"]["current"] = json!(false);
+        assert_eq!(rule_advice(&flow)["advice"], "refresh_evidence");
+        assert_eq!(
+            rule_advice(&json!({"attribution":{"current":true,"cause":"rejected"}}))
+                ["advice"],
+            "review_intentional_policy"
+        );
+    }
+    #[test]
+    fn passive_review_cannot_claim_a_leak() {
+        let report = privacy_review(
+            &json!({"tunStatus":"inactive","dnsStatus":"disabled"}),
+            &json!({"mode":"direct","tun":{"enable":true,"auto-route":false}}),
+        );
+        assert!(report["leakConfirmed"].is_null());
+        assert_eq!(report["review"].as_array().unwrap().len(), 4);
     }
 }

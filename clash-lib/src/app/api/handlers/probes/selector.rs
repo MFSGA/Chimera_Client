@@ -120,11 +120,13 @@ impl Scope {
     pub(super) fn resolve(
         &self,
         names: &[String],
+        direct_baseline: bool,
     ) -> Result<Vec<AnyOutboundHandler>, StatusCode> {
         let current = &self.selector.current;
         // DIRECT has its own step. A proxy reference must be measured first.
         if names.is_empty()
-            || (current != "DIRECT" && (names.len() < 2 || &names[0] != current))
+            || (current != "DIRECT"
+                && ((!direct_baseline && names.len() < 2) || &names[0] != current))
         {
             return Err(StatusCode::UNPROCESSABLE_ENTITY);
         }
@@ -193,12 +195,24 @@ mod tests {
     }
 
     #[test]
+    fn only_internal_direct_readback_allows_the_current_proxy_alone() {
+        let scope = Scope::from_snapshot(
+            "group",
+            snapshot(1, 3, vec![leaf("a"), leaf("b")]),
+        )
+        .unwrap();
+        assert!(scope.resolve(&["b".into()], false).is_err());
+        assert!(scope.resolve(&["a".into()], true).is_err());
+        assert_eq!(scope.resolve(&["b".into()], true).unwrap()[0].name(), "b");
+    }
+
+    #[test]
     fn duplicate_names_and_provider_replacements_cannot_reuse_a_result() {
         let members = vec![leaf("a"), leaf("b"), leaf("b"), leaf("c")];
         let first =
             Scope::from_snapshot("g", snapshot(0, 1, members.clone())).unwrap();
         assert_eq!(first.names(), ["a", "c"]);
-        assert!(first.resolve(&["a".into(), "b".into()]).is_err());
+        assert!(first.resolve(&["a".into(), "b".into()], false).is_err());
         assert!(Scope::from_snapshot("g", snapshot(1, 1, members.clone())).is_err());
         let updated = Scope::from_snapshot("g", snapshot(0, 2, members)).unwrap();
         assert_eq!(updated.names(), first.names());
@@ -218,7 +232,7 @@ mod tests {
         assert!(scope.truncated);
         assert_eq!(scope.names().len(), MAX_CHOICES);
         let nodes = scope
-            .resolve(&[MAX_CHOICES.to_string(), "0".into()])
+            .resolve(&[MAX_CHOICES.to_string(), "0".into()], false)
             .unwrap();
         assert!(Arc::ptr_eq(&nodes[0], &members[MAX_CHOICES]));
         assert!(Arc::ptr_eq(&nodes[1], &members[0]));

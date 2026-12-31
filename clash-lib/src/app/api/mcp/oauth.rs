@@ -23,6 +23,8 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
+const PROBE: &str = "chimera:probe";
+const WITH_PROBE: &str = "chimera:read chimera:probe";
 const ACCESS_TTL: i64 = 3600;
 const REFRESH_TTL: i64 = 30 * 24 * 3600;
 const CODE_TTL: Duration = Duration::from_secs(60);
@@ -35,6 +37,7 @@ struct ClientMeta {
 }
 
 struct AuthRequest {
+    probe: bool,
     client: ClientMeta,
     redirect_uri: String,
     code_challenge: String,
@@ -124,7 +127,7 @@ pub async fn protected_resource(headers: HeaderMap) -> Response {
     Json(json!({
         "resource": resource_of(&base),
         "authorization_servers": [base],
-        "scopes_supported": [SCOPE_READ],
+        "scopes_supported": [SCOPE_READ,PROBE],
         "bearer_methods_supported": ["header"],
         "resource_name": "Chimera",
     }))
@@ -143,7 +146,7 @@ pub async fn authorization_server(headers: HeaderMap) -> Response {
         "grant_types_supported": ["authorization_code", "refresh_token"],
         "code_challenge_methods_supported": ["S256"],
         "token_endpoint_auth_methods_supported": ["none"],
-        "scopes_supported": [SCOPE_READ],
+        "scopes_supported": [SCOPE_READ,PROBE],
         "registration_endpoint": format!("{base}/oauth/register"),
         "authorization_response_iss_parameter_supported": true,
     }))
@@ -185,7 +188,7 @@ pub async fn require_loopback_host(req: Request, next: Next) -> Response {
 
 pub async fn require_token(
     State(shared): State<Arc<McpShared>>,
-    req: Request,
+    mut req: Request,
     next: Next,
 ) -> Response {
     let bearer = req
@@ -211,14 +214,20 @@ pub async fn require_token(
     let Some(claims) = shared.store.verify(&token, TokenKind::Access) else {
         return unauthorized(Some("invalid_token"));
     };
-    if claims.aud != resource_of(&base) || shared.store.grant(&claims.gid).is_none()
-    {
+    let Some(grant) = shared.store.grant(&claims.gid) else {
+        return unauthorized(Some("invalid_token"));
+    };
+    if claims.aud != resource_of(&base) || grant.scope != claims.scope {
         return unauthorized(Some("invalid_token"));
     }
     shared.store.touch(&claims.gid);
-
-    if claims.scope != SCOPE_READ {
-        return StatusCode::FORBIDDEN.into_response();
+    match claims.scope.as_str() {
+        SCOPE_READ => {}
+        WITH_PROBE => {
+            req.extensions_mut()
+                .insert(super::active::Access::new(shared, claims.gid));
+        }
+        _ => return StatusCode::FORBIDDEN.into_response(),
     }
     next.run(req).await
 }
@@ -278,11 +287,12 @@ pub async fn authorize_get(
         return error_page("unknown resource");
     }
     shared.pending.prune();
-    if q.scope
-        .as_deref()
-        .is_some_and(|scope| scope.split_whitespace().any(|s| s != SCOPE_READ))
-    {
-        return error_page("only chimera:read is supported");
+    if q.scope.as_deref().is_some_and(|scope| {
+        scope
+            .split_whitespace()
+            .any(|s| !matches!(s, SCOPE_READ | PROBE))
+    }) {
+        return error_page("unsupported MCP scope");
     }
     if !shared
         .pending
@@ -300,7 +310,12 @@ pub async fn authorize_get(
         host: "this computer".into(),
     };
     let rid = random_token(16);
-    let html = consent_page(&rid, &client, &redirect_uri, shared.secret.is_some());
+    let probe = q
+        .scope
+        .as_deref()
+        .is_some_and(|s| s.split_whitespace().any(|v| v == PROBE));
+    let html =
+        consent_page(&rid, &client, &redirect_uri, shared.secret.is_some(), probe);
     let mut requests = shared.pending.requests.lock().unwrap();
     if requests.len() >= MAX_PENDING {
         return error_page("too many pending authorization requests, try later");
@@ -308,6 +323,7 @@ pub async fn authorize_get(
     requests.insert(
         rid,
         AuthRequest {
+            probe,
             client,
             redirect_uri,
             code_challenge: challenge,
@@ -329,6 +345,7 @@ pub async fn authorize_get(
 
 #[derive(Deserialize)]
 pub struct ConsentForm {
+    probe: Option<String>,
     request_id: String,
     action: String,
     secret: Option<String>,
@@ -392,7 +409,12 @@ pub async fn authorize_post(
                 return error_page("Too many outstanding codes");
             }
             let code = random_token(32);
-            let scope = SCOPE_READ.to_owned();
+            let scope = if req.probe && f.probe.as_deref() == Some("yes") {
+                WITH_PROBE
+            } else {
+                SCOPE_READ
+            }
+            .to_owned();
             shared.pending.codes.lock().unwrap().insert(
                 code.clone(),
                 AuthCode {
@@ -630,6 +652,7 @@ fn consent_page(
     client: &ClientMeta,
     redirect_uri: &str,
     need_secret: bool,
+    probe: bool,
 ) -> String {
     let loopback = url::Url::parse(redirect_uri)
         .ok()
@@ -654,6 +677,9 @@ fn consent_page(
          network health and redacted connection summaries</label>",
         escape(rid)
     ));
+    if probe {
+        b.push_str(r#"<label><input type="checkbox" name="probe" value="yes"> Allow repeated active DNS, TCP and TLS checks to www.gstatic.com or www.cloudflare.com, including a direct connection that can reveal your public IP and up to three configured proxies. No node switching.</label>"#);
+    }
     if need_secret {
         b.push_str(
             "<label>Controller secret<input type=\"password\" name=\"secret\" \
@@ -741,6 +767,7 @@ mod tests {
             },
             "http://localhost:1/cb",
             true,
+            false,
         );
         assert!(!html.contains("<script>"));
         assert!(html.contains("class=\"warn\""));

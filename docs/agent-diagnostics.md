@@ -1019,7 +1019,7 @@ L2 独立审查通过 `176fd0ed`，并指出一个只读预览的兼容性问题
 
 <a id="local-mcp"></a>
 
-## 本机只读 MCP（P0–P2）
+## 本机 MCP 与 OAuth 授权
 
 基线 Chimera_Client f2f144ba，参考本地 clash-rs 624b4265 的 rmcp、PKCE、刷新轮换和授权存储。该入口属于内核，独立于桌面端工具注册表。从 v0.34.0 起，官方 CLI 默认发行构建包含 MCP，服务默认关闭。使用发行包无需重新编译。自行构建时，准备好 Dashboard 资源后运行 `cargo build --locked -p clash-rs`。使用 `--no-default-features` 时需要显式添加 `mcp` 才能使用该入口。启用时在已有 YAML 中设置以下字段，并将示例 secret 换成自己的随机值。
 
@@ -1029,14 +1029,14 @@ secret: "replace-before-use"
 mcp: true
 ```
 
-将支持 Streamable HTTP、OAuth 动态注册和 S256 的客户端指向 `http://127.0.0.1:9090/mcp`。授权页只在本机处理，核对地址、回调和发起时间后输入控制器 secret。不要把 secret 交给 Agent。仅支持单个带端口的回环 HTTP 回调，注册信息在内存中保留十分钟供首次授权，重新发起授权时可能需要重新注册。没有远程客户端元数据获取。OAuth 令牌仅有 `chimera:read` 权限。
+将支持 Streamable HTTP、OAuth 动态注册和 S256 的客户端指向 `http://127.0.0.1:9090/mcp`。授权页只在本机处理，核对地址、回调和发起时间后输入控制器 secret。不要把 secret 交给 Agent。仅支持单个带端口的回环 HTTP 回调，注册信息在内存中保留十分钟供首次授权，重新发起授权时可能需要重新注册。没有远程客户端元数据获取。默认仅授权 `chimera:read`。主动诊断另需申请并勾选 `chimera:probe`，详见第四批。
 
 - `get_status`、`diagnose_network`、`get_tun_status` 读取当前状态。TUN 就绪不代表实际流量经过 TUN。
 - `get_dns_health` 读取被动摘要，隐藏上游地址。无样本不代表故障。
 - `list_connection_failures` 最多返回 16 条未成功决策。用其中的 instanceId 和 flowId 作为 `explain_connection` 的 instance_id 和 flow_id。过期或换核时重新获取列表。
 - `get_flows` 返回前十组累计用量和结束类别，省略目标、来源、节点和规则文本。
 
-管理员使用 Controller Bearer 鉴权访问 `GET /mcp/clients`，通过 `DELETE /mcp/clients/{id}` 撤销。工作目录中的 chimera-mcp.yaml 含签名密钥，请置于私有目录，勿放在 external-ui 服务范围内。撤销返回 500 时修复文件写入并再次撤销，避免重启后恢复旧授权。关闭 mcp 并重载可停用入口，保留授权文件。尚未接入主动网络探测、配置修改和 Dashboard 授权管理界面。
+管理员使用 Controller Bearer 鉴权访问 `GET /mcp/clients`，通过 `DELETE /mcp/clients/{id}` 撤销。工作目录中的 chimera-mcp.yaml 含签名密钥，请置于私有目录，勿放在 external-ui 服务范围内。撤销返回 500 时修复文件写入并再次撤销，避免重启后恢复旧授权。关闭 mcp 并重载可停用入口，保留授权文件。主动检查按下文授权。尚未接入配置修改和 Dashboard 授权管理界面。
 
 本地验证命令为 `cargo test --locked -p clash-lib --lib -F mcp mcp`（10 项通过，含进程内 OAuth 和工具调用），以及 `python3 ci/check-feature-forwarding.py`。真实 Agent、浏览器授权和跨平台互操作仍待验证。
 
@@ -1081,3 +1081,22 @@ mcp: true
 - 用 `list_proxies` 或预览中的组 ID 调用 `recommend_backup`，传入 `group_id`。仅提供 TCP 建议。手动组使用当前网络缓存，排除当前节点，复核成员与选择修订。Smart 可附带 `target` 使用站点学习，排除预测首选和仍在故障惩罚期的成员，沿用 Smart 排序和最多 128 个候选的预览上限。两类都排除嵌套组、直连、拒绝、无可用测量的成员。证据不足时 `backup` 为空。名称关联的缓存可能受同名节点影响，建议不能证明目标可达，也不会触发切换。
 
 本机执行 `cargo test --offline --locked -p clash-lib --features mcp --lib -- mcp app::dispatcher::attribution:: proxy::group::smart:: app::router::execution:: --test-threads=2`，103 项通过。`cargo check --offline --locked -p clash-lib --no-default-features`、`cargo clippy --offline --locked -p clash-lib --all-targets --all-features -- -D warnings`、`cargo fmt --all -- --check` 通过。尚待实际客户端、真实订阅和跨平台流量验证。下步可用受控流量比对预览和真实建联记录。
+
+### 第四批 · 主动诊断、修复建议和上游差异
+
+基线 `c1f9929b`。参考本地 clash-rs `54577e31` 的 OAuth 请求上下文、延迟对比与日志队列，以及 meow-rs `387a890e` 的 meow-cli 操作流程。配套 [Chimera 诊断 Skill](../skills/chimera-diagnostics/SKILL.md) 供支持 MCP 的客户端按需使用。未修改桌面端、默认开关或发布配置。
+
+默认 `chimera:read` 可调用 `get_diagnostic_report` 汇总实例、网络状态、DNS、TUN、近期失败和结束记录。可选的主动检查需要客户端重新请求 `chimera:read chimera:probe`，并在本机授权页面勾选探测。之前的授权不会升级。该权限允许重复检查，包含直连对照，公共服务会看到对应的出口 IP。不希望直连时不要勾选。吊销授权可阻止后续请求。
+
+1. `list_probe_options` 取得合格节点和手动组 ID，指定 `group_id` 后读取该组成员。使用原有检查策略，部分 DNS 策略、缺少 TLS 后端、嵌套组、需要共享连接池的协议等可能无法检查。
+2. 调用 `check_node_health`，`node_ids` 为本轮节点 ID 数组，`group_id` 可选。组内比较自动计入当前节点，合计最多三个代理。目标仅限 www.gstatic.com 或 www.cloudflare.com，默认前者。沿用 Dashboard 的 DNS、TCP 建联和 TLS 验证，按已验证路径的总耗时排序。代理建联计时可能包含代理握手。单次结果不能说明带宽或其他站点可达性。
+3. `get_diagnostic_report` 可附带 `report_id` 合并主动报告，报告仅限同一授权，内存最多 32 条，起测后 120 秒失效。`comparisonCurrent` 只比较实例、配置、策略和网络版本。主动探测复用 Controller 并发与冷却限制，单轮最多 20 秒、两路并发、起测间隔至少 5 秒。
+4. 用手动组对比的 `report_id` 和已验证的候选 `node_id` 调用 `plan_node_switch` 复查版本、成员、当前选择和回退 ID。用户在本机手动切换一次后，用相同参数调用 `verify_node_switch`。仅当成员修订未变、选择修订恰好增加一次、当前成员正确且同一目标 TLS 验证通过时报告复测成功。失败不会自动切回。
+
+额外接入三项只读能力。`get_recent_logs` 在 MCP 启用时通过有界队列保留最近 128 条告警和错误的接收时间、级别及推测类别，不保存日志正文。`suggest_rules` 根据具体连接的归因和恢复证据给出规则复核建议，不生成宽泛的域名规则。`check_leaks` 只检查本地模式、IPv6、DNS 和 TUN 的风险信号，不向外部 IP 回显服务发请求，不宣称已验证公网出口。
+
+与上游仍有差异。节点和组测速合并为一个受限工具。未开放任意域名主动查询、主动出口回显、订阅强制刷新及全量健康检查、修改模式或节点、关闭连接、清缓存、写配置、重载或重启、更新地理数据库。meow-cli 的脚本、抓包及平台专有操作也未搬入 MCP。后续扩展控制操作需将用户确认和版本检查绑定到具体动作，独立于现有读和探测授权。
+
+本机执行 `cargo test --offline --locked -p clash-lib --features mcp --lib -- mcp app::api::handlers::probes:: app::dispatcher::attribution:: --test-threads=2`，42 项通过。OAuth 与 MCP 联调使用进程内模拟探测结果。另通过 `cargo check --offline --locked -p clash-lib --no-default-features`、`cargo clippy --offline --locked -p clash-lib --all-targets --all-features -- -D warnings`、`cargo fmt --all -- --check`。未运行真实公网诊断、外部 Agent 或跨平台验证。
+
+独立复核发现从 DIRECT 切到代理后的单成员复测被普通组比较拒绝。复测改为复用内置直连对照，仅在进程内校验原报告和切换修订后传递标志。外部 HTTP 和普通首次比较仍拒绝只测当前代理。新增两个回归，同一组定向测试共 44 项通过。另以 GitHub API 核对两个参考 SHA 与当时各自默认分支头一致，未移动子模块指针。

@@ -1,7 +1,9 @@
 // Adapted from clash-rs (624b4265), Apache-2.0.
-//! Opt-in read-only MCP. Only merged into the authenticated TCP controller.
+//! Opt-in MCP with separate consent for fixed-target probes. Only merged into the authenticated TCP controller.
+mod active;
 mod insight;
 pub(super) mod inventory;
+pub(super) mod logs;
 mod oauth;
 mod providers;
 mod store;
@@ -32,6 +34,7 @@ const STATE_FILE: &str = "chimera-mcp.yaml";
 pub struct McpShared {
     store: Arc<store::Store>,
     pending: oauth::Pending,
+    reports: active::Reports,
     secret: Option<String>,
 }
 pub fn attach(
@@ -47,6 +50,7 @@ pub fn attach(
     let shared = Arc::new(McpShared {
         store: shared_store(&Path::new(cwd).join(STATE_FILE))?,
         pending: Default::default(),
+        reports: Default::default(),
         secret: Some(secret.clone()),
     });
     let admin = Router::new()
@@ -166,7 +170,7 @@ mod tests {
     use sha2::{Digest, Sha256};
     use tower::ServiceExt;
 
-    async fn send(
+    pub(super) async fn send(
         app: &Router,
         method: &str,
         path: &str,
@@ -199,6 +203,73 @@ mod tests {
             String::from_utf8(to_bytes(body, 65536).await.unwrap().to_vec())
                 .unwrap(),
         )
+    }
+
+    pub(super) async fn connect(
+        app: &Router,
+        request_probe: bool,
+        allow_probe: bool,
+    ) -> String {
+        let callback = "http://127.0.0.1:12345/cb";
+        let (status, _, data) = send(
+            app,
+            "POST",
+            "/oauth/register",
+            "",
+            json!({"redirect_uris":[callback]}).to_string(),
+        )
+        .await;
+        assert_eq!(status, 201);
+        let client = serde_json::from_str::<Value>(&data).unwrap()["client_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let verifier = "v".repeat(43);
+        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+        let path = format!(
+            "/oauth/authorize?response_type=code&client_id={client}&redirect_uri={callback}&code_challenge_method=S256&code_challenge={challenge}"
+        );
+        let path = if request_probe {
+            format!("{path}&scope=chimera%3Aread%20chimera%3Aprobe")
+        } else {
+            path
+        };
+        let (_, _, html) = send(app, "GET", &path, "", String::new()).await;
+        assert_eq!(html.contains("name=\"probe\""), request_probe);
+        let id = html
+            .split("name=\"request_id\" value=\"")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap();
+        let consent = format!("request_id={id}&action=approve&secret=fixture");
+        let consent = if allow_probe {
+            format!("{consent}&probe=yes")
+        } else {
+            consent
+        };
+        let (_, headers, _) =
+            send(app, "POST", "/oauth/authorize", "", consent).await;
+        let url = url::Url::parse(headers["location"].to_str().unwrap()).unwrap();
+        let code = url.query_pairs().find(|(k, _)| k == "code").unwrap().1;
+        let form = format!(
+            "grant_type=authorization_code&code={code}&client_id={client}&redirect_uri={callback}&code_verifier={verifier}"
+        );
+        let (status, _, tokens) =
+            send(app, "POST", "/oauth/token", "", form.clone()).await;
+        assert_eq!(status, 200);
+        assert_eq!(send(app, "POST", "/oauth/token", "", form).await.0, 400);
+        let tokens: Value = serde_json::from_str(&tokens).unwrap();
+        assert_eq!(
+            tokens["scope"],
+            if request_probe && allow_probe {
+                "chimera:read chimera:probe"
+            } else {
+                "chimera:read"
+            }
+        );
+        tokens["access_token"].as_str().unwrap().to_owned()
     }
 
     #[tokio::test]
@@ -239,47 +310,7 @@ mod tests {
             send(&app, "POST", "/mcp", "fixture", "{}".into()).await.0,
             401
         );
-        let callback = "http://127.0.0.1:12345/cb";
-        let (status, _, data) = send(
-            &app,
-            "POST",
-            "/oauth/register",
-            "",
-            json!({"redirect_uris":[callback]}).to_string(),
-        )
-        .await;
-        assert_eq!(status, 201);
-        let client = serde_json::from_str::<Value>(&data).unwrap()["client_id"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        let verifier = "v".repeat(43);
-        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
-        let path = format!(
-            "/oauth/authorize?response_type=code&client_id={client}&redirect_uri={callback}&code_challenge_method=S256&code_challenge={challenge}"
-        );
-        let (_, _, html) = send(&app, "GET", &path, "", String::new()).await;
-        let id = html
-            .split("name=\"request_id\" value=\"")
-            .nth(1)
-            .unwrap()
-            .split('"')
-            .next()
-            .unwrap();
-        let consent = format!("request_id={id}&action=approve&secret=fixture");
-        let (_, headers, _) =
-            send(&app, "POST", "/oauth/authorize", "", consent).await;
-        let url = url::Url::parse(headers["location"].to_str().unwrap()).unwrap();
-        let code = url.query_pairs().find(|(k, _)| k == "code").unwrap().1;
-        let form = format!(
-            "grant_type=authorization_code&code={code}&client_id={client}&redirect_uri={callback}&code_verifier={verifier}"
-        );
-        let (status, _, tokens) =
-            send(&app, "POST", "/oauth/token", "", form.clone()).await;
-        assert_eq!(status, 200);
-        assert_eq!(send(&app, "POST", "/oauth/token", "", form).await.0, 400);
-        let tokens: Value = serde_json::from_str(&tokens).unwrap();
-        let token = tokens["access_token"].as_str().unwrap();
+        let token = &connect(&app, false, true).await;
         let list = json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}})
             .to_string();
         let (status, _, data) =
@@ -298,6 +329,14 @@ mod tests {
             "explain_route",
             "diagnose_failure",
             "recommend_backup",
+            "list_probe_options",
+            "check_node_health",
+            "get_diagnostic_report",
+            "plan_node_switch",
+            "verify_node_switch",
+            "get_recent_logs",
+            "check_leaks",
+            "suggest_rules",
         ] {
             assert!(data.contains(name), "{data}");
         }
@@ -344,6 +383,15 @@ mod tests {
                 "match_rule_provider",
                 json!({"provider_id":uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID,b"private-fixture"),"target":"example.test"}),
                 "matched",
+            ),
+            ("list_probe_options", json!({}), "chimera:probe"),
+            ("check_node_health", json!({"node_ids":[]}), "chimera:probe"),
+            ("get_diagnostic_report", json!({}), "ready"),
+            ("check_leaks", json!({}), "publicIpChecked"),
+            (
+                "suggest_rules",
+                json!({"instance_id":uuid::Uuid::nil(),"flow_id":uuid::Uuid::nil()}),
+                "keep_current_rules",
             ),
             ("get_config", json!({}), "auto-route"),
             ("audit_config", json!({}), "manual_tun_routing"),

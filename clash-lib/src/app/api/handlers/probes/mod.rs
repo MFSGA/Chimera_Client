@@ -393,7 +393,14 @@ struct Report {
     chain: Option<chain::Chain>,
 }
 
+// Only a validated in-process switch verification can use DIRECT as
+// the baseline for a single current member. Never accepted from the wire.
+#[cfg(feature = "mcp")]
+#[derive(Clone)]
+pub(in crate::app::api) struct DirectBaseline;
+
 async fn compare(
+    #[cfg(feature = "mcp")] baseline: Option<axum::Extension<DirectBaseline>>,
     State(state): State<Arc<Probes>>,
     body: Result<Json<Selection>, JsonRejection>,
 ) -> Result<Json<Report>, StatusCode> {
@@ -421,7 +428,12 @@ async fn compare(
                 tail = plan.tail;
                 nodes
             } else if let Some(selector) = &request.selector {
-                selector.validate(&state).await?.resolve(&request.proxies)?
+                let scope = selector.validate(&state).await?;
+                #[cfg(feature = "mcp")]
+                let direct = baseline.is_some() && service.is_none();
+                #[cfg(not(feature = "mcp"))]
+                let direct = false;
+                scope.resolve(&request.proxies, direct)?
             } else {
                 let mut nodes = Vec::with_capacity(request.proxies.len());
                 for name in &request.proxies {
