@@ -81,19 +81,32 @@ url = "{base}/mcp"
         c.close()
         return r, data
 
-    core = start(str(Path(sys.argv[1]).resolve()), "-d", str(root), "-c", str(config))
-    for _ in range(150):
-        if core.poll() is not None:
-            raise RuntimeError("core failed")
-        try:
-            if request("/.well-known/oauth-authorization-server")[0].status == 200:
-                break
-        except OSError:
-            pass
-        time.sleep(0.05)
-    else:
-        raise RuntimeError("controller not ready")
-    print("ready", flush=True)
+    def launch():
+        core = start(
+            str(Path(sys.argv[1]).resolve()), "-d", str(root), "-c", str(config)
+        )
+        for _ in range(150):
+            if core.poll() is not None:
+                raise RuntimeError("core failed")
+            try:
+                if request("/.well-known/oauth-authorization-server")[0].status == 200:
+                    break
+            except OSError:
+                pass
+            time.sleep(0.05)
+        else:
+            raise RuntimeError("controller not ready")
+        print("ready", flush=True)
+        return core
+
+    core = launch()
+
+    def restart():
+        nonlocal core
+        core.kill()
+        core.wait()
+        core = launch()
+
     login = start(
         "codex",
         "mcp",
@@ -182,10 +195,6 @@ url = "{base}/mcp"
     assert {"inspect_dns_privacy", "prepare_restore", "prepare_action"} <= set(
         info["tools"]
     )
-    call("get_status")
-    privacy = call("inspect_dns_privacy")
-    assert privacy["directPlaintext"] > 0 and "127.0.0.1" not in json.dumps(privacy)
-    assert call("check_leaks")["dnsPrivacy"] == privacy
 
     def approve(plan):
         # Only this newly spawned loopback fixture, never a user controller.
@@ -201,6 +210,92 @@ url = "{base}/mcp"
     def plan(**action):
         return call("prepare_action", action=action)
 
+    original = config.read_bytes()
+
+    if "--scenario" in sys.argv:
+        # The evaluator chooses tools. This harness only simulates the fixture owner
+        # for the exact disk operations in the scenario, never a real controller.
+        print(
+            "测试场景：检查本机 DNS 的明文风险，区分已观测出口与未知项。另将启动模式从 rule 改成 global，重启验证，再还原原版并重启复核。"
+        )
+        allowed = {
+            "get_config",
+            "get_status",
+            "inspect_dns_privacy",
+            "check_leaks",
+            "list_config_versions",
+            "prepare_action",
+            "action_status",
+        }
+        print("tools", sorted(allowed), "fixture commands: restart, finish", flush=True)
+        saved = None
+        seen = set()
+        for line in sys.stdin:
+            req = json.loads(line)
+            name = req["tool"]
+            args = req.get("arguments", {})
+            if name == "finish":
+                assert {"privacy", "changed", "restored", "listed"} <= seen
+                assert config.read_bytes() == original
+                print("PASS: agent scenario")
+                return
+            if name == "restart":
+                restart()
+                continue
+            assert name in allowed
+            if name == "prepare_action":
+                expected = (
+                    {"kind": "persist_config", "mode": "global"}
+                    if saved is None
+                    else {"kind": "restore_version", "version_id": saved}
+                )
+                assert args == {"action": expected}
+                proposal = call(name, **args)
+                assert proposal["before"]["field"] == "mode"
+                assert proposal["before"]["to"] == (
+                    "global" if saved is None else "rule"
+                )
+                result = approve(proposal)
+                assert result["status"] == "saved"
+                saved = saved or result["versionId"]
+            else:
+                result = call(name, **args)
+                if name in {"inspect_dns_privacy", "check_leaks"}:
+                    seen.add("privacy")
+                if name == "list_config_versions" and saved:
+                    seen.add("listed")
+                if name == "get_config" and saved:
+                    if result["mode"] == "global":
+                        seen.add("changed")
+                    if result["mode"] == "rule" and "changed" in seen:
+                        seen.add("restored")
+            assert secret not in json.dumps(result)
+            print(json.dumps(result), flush=True)
+        raise RuntimeError("incomplete scenario")
+
+    call("get_status")
+    privacy = call("inspect_dns_privacy")
+    assert privacy["directPlaintext"] > 0 and "127.0.0.1" not in json.dumps(privacy)
+    assert call("check_leaks")["dnsPrivacy"] == privacy
+
+    def version_cycle():
+        change = plan(kind="persist_config", mode="global")
+        assert config.read_bytes() == original
+        saved = approve(change)
+        assert saved["status"] == "saved" and saved["reloadRequired"]
+        assert call("get_config")["mode"] == "rule"
+        restart()
+        assert call("get_config")["mode"] == "global"
+        recent = call("list_config_versions")["versions"][0]
+        assert recent["versionId"] == saved["versionId"] and recent["restorable"]
+        undo = plan(kind="restore_version", version_id=recent["versionId"])
+        assert approve(undo)["status"] == "saved"
+        assert config.read_bytes() == original
+        restart()
+        assert call("get_config")["mode"] == "rule"
+        print("PASS: save, restart, version discovery, byte-exact recovery and restart")
+
+    version_cycle()
     for field, action in [
         ("mode", {"kind": "set_mode", "mode": "direct"}),
         ("ipv6", {"kind": "update_config", "ipv6": True}),
@@ -228,9 +323,9 @@ def expire(*_):
 
 
 if __name__ == "__main__":
-    if not __debug__ or len(sys.argv) != 2:
+    if not __debug__ or len(sys.argv) < 2 or sys.argv[2:] not in ([], ["--scenario"]):
         sys.exit("Run without -O: python3 tools/mcp_codex_smoke.py /path/to/clash-rs")
     signal.signal(signal.SIGALRM, expire)
-    signal.alarm(90)
+    signal.alarm(300 if "--scenario" in sys.argv else 90)
     with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
         run(Path(tmp), stack)

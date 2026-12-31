@@ -35,3 +35,9 @@ description: Diagnose routing, DNS, node health and failures on a running local 
 
 - 用 inspect_dns_privacy 区分明文直连、加密传输、规则或指定出站、配置的 ECS。先说明哪些角色存在风险。unavailable 表示没有可用证据。不要把健康、加密、配置角色或出口对照当成 DNS 无泄漏的证明。
 - 需要恢复刚确认的模式或 IPv6 修改时，在原计划生成后 120 秒内用同一授权调用 prepare_restore，传入原 action_id。展示恢复前后的值，由用户在本机再次确认。重新检查 action_status 与 get_config。过期、配置改变、重载或冲突后先核对当前值，不要用旧值强行重试。
+
+## 出口证据与磁盘版本
+
+- 先用 inspect_dns_privacy 核对各路径的 socket.status。observed 是本机最近响应的套接字证据，不能据此确定公网递归服务器或宣称无泄漏。明文配置与实际观测分开说明。
+- 只有用户明确要求跨重启保存时才用 prepare_action 的 persist_config，每次只传 mode 或 ipv6。让用户核对文件变更并自行确认。saved 只代表写盘成功，重载要单独获得确认，生效后用 get_config 核实。
+- 恢复磁盘配置时调用 list_config_versions，核对字段和前后值，只用 restorable 为真的 versionId 发起 restore_version，参数名为 version_id。命中手动修改冲突时停止，不强行重写。运行时的 prepare_restore 与磁盘版本分开使用。

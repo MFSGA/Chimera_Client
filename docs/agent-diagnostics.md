@@ -1156,3 +1156,28 @@ uv run --no-project --offline --with ruff ruff check tools/mcp_codex_smoke.py
 
 Codex 实际发现 31 个工具并通过上述联调。未测试其他客户端、跨平台、特权 TUN、公网 DNS 或模型自行选择工具。后续可接入匿名化的实际 DNS 路径证据。撤回本批提交并重启可恢复之前的工具集。
 本轮另通过 47 项定向单测、3 项 Controller 集成测试、关闭默认功能的编译、全功能 Clippy、Rust 格式检查和 Python Ruff 检查。
+
+### DNS 响应路径、磁盘版本与自然语言验收
+
+本地 `codex/ai-readonly@ad38d092`，主线及本地跟踪引用 `c03bb0a4`。固定引用 clash-rs `624b4265`、meow-rs `058db74f`、mihomo `95492550` 未改动。对照本机 clash-rs `54577e31` 的 dns_egress、update_config 和 meow-rs `387a890e` 的 meow-cli reload 语义。两者的直接控制入口不能直接替代本地逐次确认。复用已有 DNS 响应路径、配置解析器、OAuth 和 Codex 客户端测试，未新增依赖。
+
+#### 响应路径
+
+`inspect_dns_privacy` 与 `check_leaks` 从最近成功的真实上游响应中读取连接报告的套接字路径。仅当路径唯一且与当前网络代次、接口、地址族及源地址相符时标为 observed。UDP 截断后以最终 TCP 响应为准。没有可用证据、网络发生变化或健康样本过期时不推断出口。响应只给出接口类型、地址族和成功时间，不含接口名称、IP、查询域名或套接字 ID。observedSockets 统计有证据的上游项，dnsEgressChecked 表示至少一项有证据。此处验证的是本机物理路径，无法证明公网递归解析器身份或是否泄漏。没有添加探测流量。严格 DNS 的失败关闭策略保持独立。
+
+#### 配置版本
+
+使用 chimera:operate 调用 prepare_action，每次指定一个字段。例如 `{"action":{"kind":"persist_config","mode":"global"}}` 或 `{"action":{"kind":"persist_config","ipv6":false}}`。只接受当前启动文件中已存在、未加引号的顶层 mode 或 ipv6。拒绝自选路径、任意 YAML、重复字段、复杂引用、符号链接以及超过 4 MiB 的文件。Unix 还拒绝多硬链接、所有者不匹配和组或其他用户可写的文件。执行前比对原文摘要和预览，校验 YAML 结构与内核配置，保留注释和换行。直接替换文件可能改变文件系统扩展属性。文件锁与二次检查无法阻止不遵守锁的外部写入者在最终重命名窗口竞争。
+
+文件旁的 `.<文件名>.chimera-versions.json` 最多记录 32 份反向修改、版本 ID 和前后内容摘要，不保留订阅或配置副本。先写历史再原子替换配置，两文件不构成单一事务。异常中断可能留下多余记录。用 list_config_versions 重新读取历史，只在目标修改后的文件与当前内容完全一致时允许通过 `{"action":{"kind":"restore_version","version_id":"…"}}` 逐步撤销。恢复也生成记录，且要再次确认。保存或恢复的 saved 只表示磁盘读回成功，重载或重启后通过 get_config 验证运行时。发生冲突时保留手动编辑，重新核对。卸载本批代码不会撤销磁盘改动，应先恢复所需版本。
+
+#### 本地验收
+
+```sh
+cargo test --offline --locked -p clash-lib --features mcp --lib -- mcp app::dns::health:: app::api::handlers::config:: s04bo_udp_truncation s04bz_tcp --test-threads=2
+cargo build --offline --locked -p clash-rs --no-default-features --features mcp,aws-lc-rs-crypto
+python3 tools/mcp_codex_smoke.py "${CARGO_TARGET_DIR:-target}/debug/clash-rs"
+python3 tools/mcp_codex_smoke.py "${CARGO_TARGET_DIR:-target}/debug/clash-rs" --scenario
+```
+
+51 项定向测试通过。Codex CLI 实际发现 32 个工具。默认脚本验证临时实例的保存、重启、历史查询、逐字节恢复及再次重启。交互模式由本次对话中的 AI 根据中文任务选择工具，每行传入 JSON，例如 `{"tool":"inspect_dns_privacy"}`。restart 和 finish 仅为测试命令。授权模拟器只在临时实例中批准固定场景的写操作。实测两条明文直连配置、无近期成功样本，未宣称泄漏。经两次重启验证 rule → global → rule，原文一致。这里没有启动第二个云端模型，不衡量其他模型自主选工具的成功率。公网、真实订阅、特权网络切换及跨平台验证仍待进行。
