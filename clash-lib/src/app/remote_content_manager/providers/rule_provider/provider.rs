@@ -15,7 +15,7 @@ use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, trace};
 
-use super::cidr_trie::CidrTrie;
+use super::ip_set::IpRangeSet;
 use crate::{
     Error,
     app::{
@@ -63,7 +63,7 @@ impl Display for RuleSetFormat {
 pub enum RuleSetBehavior {
     /// Rule contents will be built into a DomainSet
     Domain,
-    /// Rule contents will be built into a IpCidr Trie
+    /// Rule contents will be built into a compact IP interval set
     Ipcidr,
     /// Classical line based rules
     Classical,
@@ -82,7 +82,7 @@ impl Display for RuleSetBehavior {
 pub enum RuleContent {
     // the left will converted into a right
     Domain(succinct_set::DomainSet),
-    Ipcidr(Box<CidrTrie>),
+    Ipcidr(Box<IpRangeSet>),
     Classical(Vec<Box<dyn RuleMatcher>>),
 }
 
@@ -94,7 +94,7 @@ impl RuleContent {
     ) -> Option<bool> {
         match self {
             Self::Domain(set) => Some(set.has(&sess.destination.host())),
-            Self::Ipcidr(trie) => {
+            Self::Ipcidr(ranges) => {
                 let ip = sess.resolved_ip.or(sess.destination.ip());
                 if allow_ip_resolution
                     && sess.destination.is_domain()
@@ -102,7 +102,7 @@ impl RuleContent {
                 {
                     None
                 } else {
-                    Some(ip.is_some_and(|ip| trie.contains(ip)))
+                    Some(ip.is_some_and(|ip| ranges.contains(ip)))
                 }
             }
             Self::Classical(rules) => {
@@ -264,9 +264,7 @@ impl RuleProviderImpl {
             RuleSetBehavior::Domain => {
                 RuleContent::Domain(succinct_set::DomainSet::default())
             }
-            RuleSetBehavior::Ipcidr => {
-                RuleContent::Ipcidr(Box::new(CidrTrie::new()))
-            }
+            RuleSetBehavior::Ipcidr => RuleContent::Ipcidr(Box::default()),
             RuleSetBehavior::Classical => RuleContent::Classical(vec![]),
         });
         let inner = Arc::new(tokio::sync::RwLock::new(Inner {
@@ -460,10 +458,10 @@ impl RuleProvider for RuleProviderImpl {
 
         match &**content {
             RuleContent::Domain(set) => set.has(&sess.destination.host()),
-            RuleContent::Ipcidr(trie) => sess
+            RuleContent::Ipcidr(ranges) => sess
                 .resolved_ip
                 .or(sess.destination.ip())
-                .is_some_and(|ip| trie.contains(ip)),
+                .is_some_and(|ip| ranges.contains(ip)),
             RuleContent::Classical(rules) => {
                 for rule in rules.iter() {
                     if rule.apply(sess) {
@@ -703,12 +701,44 @@ fn make_domain_rules(rules: Vec<String>) -> Result<trie::StringTrie<bool>, Error
     Ok(trie)
 }
 
-fn make_ip_cidr_rules(rules: Vec<String>) -> Result<CidrTrie, Error> {
-    let mut trie = CidrTrie::new();
-    for rule in rules {
-        trie.insert(&rule);
+fn make_ip_cidr_rules(rules: Vec<String>) -> Result<IpRangeSet, Error> {
+    Ok(IpRangeSet::from_nets(
+        rules.into_iter().filter_map(|rule| rule.parse().ok()),
+    ))
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "manual release benchmark"]
+fn bench_route036_provider() {
+    use std::{hint::black_box, time::Instant};
+    for stride in [1u32, 2] {
+        let rules = (0..16384)
+            .map(|i| {
+                format!(
+                    "{}/24",
+                    std::net::Ipv4Addr::from(0x0a000000 + i * 256 * stride)
+                )
+            })
+            .collect();
+        let start = Instant::now();
+        let set = make_ip_cidr_rules(rules).unwrap();
+        eprintln!(
+            "BENCH provider-build-{stride} {}",
+            start.elapsed().as_nanos()
+        );
+        let start = Instant::now();
+        for i in 0..200000u32 {
+            let ip = std::net::Ipv4Addr::from(
+                0x0a000000 + (i.wrapping_mul(7919) % 8388608),
+            );
+            black_box(set.contains(black_box(ip.into())));
+        }
+        eprintln!(
+            "BENCH provider-{stride} {}",
+            start.elapsed().as_nanos() / 200000
+        );
     }
-    Ok(trie)
 }
 
 fn make_classical_rules(

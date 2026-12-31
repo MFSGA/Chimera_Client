@@ -5,11 +5,11 @@ use std::{
     io::{BufReader, Cursor, Read},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
 };
-use tracing::{debug, error, warn};
+use tracing::debug;
 
 use crate::{
     app::remote_content_manager::providers::rule_provider::{
-        RuleSetBehavior, cidr_trie::CidrTrie, provider::RuleContent,
+        RuleSetBehavior, ip_set::IpRangeSetBuilder, provider::RuleContent,
     },
     common::succinct_set::DomainSet,
 };
@@ -152,7 +152,7 @@ fn parse_ipcidr_payload<R: Read>(reader: &mut R) -> Result<RuleContent> {
     let ranges_len = read_u64_length(reader, "Ranges")?;
     debug!("Expecting {} IP ranges", ranges_len);
 
-    let mut cidr_trie = CidrTrie::new();
+    let mut ip_set = IpRangeSetBuilder::new();
 
     for i in 0..ranges_len {
         let mut range_buf = [0u8; 32];
@@ -165,38 +165,14 @@ fn parse_ipcidr_payload<R: Read>(reader: &mut R) -> Result<RuleContent> {
         let from_ip = IpAddr::from(from_ip_bytes);
         let to_ip = IpAddr::from(to_ip_bytes);
 
-        // Convert the range to CIDRs
-        match range_to_cidrs(from_ip, to_ip) {
-            Ok(cidrs) => {
-                for cidr in cidrs {
-                    // CidrTrie::insert expects a &str
-                    if !cidr_trie.insert(&cidr.to_string()) {
-                        // Log potentially invalid CIDR strings if insert fails
-                        warn!(
-                            "Failed to insert CIDR {} derived from range {} - {} \
-                             into CidrTrie",
-                            cidr, from_ip, to_ip
-                        );
-                    }
-                }
-            }
-            Err(e) => {
-                error!(
-                    "Failed to convert range {} - {} to CIDRs for range #{}: {}",
-                    from_ip, to_ip, i, e
-                );
-                // Decide whether to continue or bail out
-                // continue; // Skip this range
-                return Err(e).context(format!("Error processing IP range #{i}")); // Bail out
-            }
+        for cidr in range_to_cidrs(from_ip, to_ip)
+            .with_context(|| format!("Error processing IP range #{i}"))?
+        {
+            ip_set.add(cidr);
         }
     }
 
-    debug!(
-        "Successfully parsed and inserted CIDRs from {} ranges.",
-        ranges_len
-    );
-    Ok(RuleContent::Ipcidr(Box::new(cidr_trie)))
+    Ok(RuleContent::Ipcidr(Box::new(ip_set.build())))
 }
 
 // --- Helper Functions for Reading Data ---

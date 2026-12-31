@@ -1,4 +1,4 @@
-mod cidr_trie;
+mod ip_set;
 mod mrs;
 mod provider;
 
