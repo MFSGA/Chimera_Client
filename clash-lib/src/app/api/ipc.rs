@@ -332,7 +332,11 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let socket_path = temp.path().join("api.sock");
         let (ready_tx, ready_rx) = oneshot::channel();
-        let ready = super::super::runner::ApiReadySignal::new(Some(ready_tx), 1);
+        let ready = super::super::runner::ApiReadySignal::new(
+            Some(ready_tx),
+            1,
+            tokio::sync::watch::channel(true).1,
+        );
         let router = Router::new().route("/ws/events", get(websocket_endpoint));
         let server = tokio::spawn(async move {
             let _ = serve_ipc(router, socket_path.to_str().unwrap(), ready).await;
