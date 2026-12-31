@@ -689,7 +689,7 @@ impl ChimeraMcp {
     }
 
     #[tool(
-        description = "Inspect DNS upstream roles, plaintext transport, configured ECS and route uncertainty without sending traffic or revealing addresses.",
+        description = "Inspect recent DNS socket evidence, transport and ECS without sending traffic. A local interface match does not identify the public resolver.",
         annotations(read_only_hint = true)
     )]
     async fn inspect_dns_privacy(&self) -> ResultData {
@@ -710,6 +710,8 @@ impl ChimeraMcp {
             .read("/__mcp/dns-privacy")
             .await
             .unwrap_or_else(|_| json!({"status":"unavailable"}));
+        review["dnsEgressChecked"] =
+            json!(review["dnsPrivacy"]["dnsEgressChecked"] == true);
         Ok(CallToolResult::structured(review))
     }
 

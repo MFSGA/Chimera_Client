@@ -395,10 +395,27 @@ mod tests {
         .unwrap()
         .unwrap();
         assert!(!reply.metadata.truncation);
-        assert_eq!(paths, vec![tcp]);
+        assert_eq!(paths, vec![tcp.clone()]);
         assert!(!paths.contains(&udp));
         assert_eq!(udp_calls.load(Ordering::SeqCst), 1);
         assert_eq!(tcp_calls.load(Ordering::SeqCst), 1);
+        #[cfg(feature = "mcp")]
+        {
+            use crate::app::dns::health::{DnsHealthTracker, observe_clients};
+            let tracker = Arc::new(DnsHealthTracker::default());
+            let observed = observe_clients(vec![Arc::new(client)], "main", &tracker);
+            tokio::time::timeout(
+                Duration::from_secs(3),
+                observed[0].exchange(&build_message(RecordType::A)),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                tracker.snapshot().groups[0].upstreams[0].socket.as_ref(),
+                Some(&tcp)
+            );
+        }
     }
 
     #[derive(Debug)]
@@ -1859,6 +1876,14 @@ impl Client for DnsClient {
             .exchange_with_observed_socket_paths(msg, false)
             .await?
             .0)
+    }
+
+    #[cfg(feature = "mcp")]
+    async fn exchange_observed(
+        &self,
+        msg: &Message,
+    ) -> anyhow::Result<(Message, Vec<crate::app::flow::NetworkPathId>)> {
+        self.exchange_with_observed_socket_paths(msg, false).await
     }
 
     async fn exchange_with_socket_paths(

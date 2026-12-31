@@ -42,6 +42,9 @@ pub enum DnsHealthStatus {
 pub struct DnsUpstreamHealth {
     #[cfg(feature = "mcp")]
     #[serde(skip)]
+    pub(crate) socket: Option<crate::app::flow::NetworkPathId>,
+    #[cfg(feature = "mcp")]
+    #[serde(skip)]
     pub privacy: PrivacyProfile,
     pub server: String,
     pub status: DnsHealthStatus,
@@ -128,6 +131,8 @@ impl DnsHealthTracker {
             DnsUpstreamHealth {
                 #[cfg(feature = "mcp")]
                 privacy: Default::default(),
+                #[cfg(feature = "mcp")]
+                socket: None,
                 server,
                 status: DnsHealthStatus::Unknown,
                 successes: 0,
@@ -142,10 +147,28 @@ impl DnsHealthTracker {
     }
 
     fn record(&self, index: usize, result: &Result<Message>) {
+        self.record_response(
+            index,
+            result,
+            #[cfg(feature = "mcp")]
+            None,
+        );
+    }
+
+    fn record_response(
+        &self,
+        index: usize,
+        result: &Result<Message>,
+        #[cfg(feature = "mcp")] socket: Option<crate::app::flow::NetworkPathId>,
+    ) {
         let mut state = self.lock();
         let Some((_, entry)) = state.clients.get_mut(index) else {
             return;
         };
+        #[cfg(feature = "mcp")]
+        {
+            entry.socket = socket;
+        }
         let timestamp = unix_timestamp();
         let failure = match result {
             Ok(message) => match message.metadata.response_code {
@@ -313,8 +336,23 @@ impl Client for ObservedClient {
     }
 
     async fn exchange(&self, request: &Message) -> Result<Message> {
+        #[cfg(feature = "mcp")]
+        let (result, socket) = match self.inner.exchange_observed(request).await {
+            Ok((reply, mut paths)) => {
+                let socket =
+                    paths.pop().filter(|p| paths.iter().all(|other| other == p));
+                (Ok(reply), socket)
+            }
+            Err(err) => (Err(err), None),
+        };
+        #[cfg(not(feature = "mcp"))]
         let result = self.inner.exchange(request).await;
-        self.tracker.record(self.index, &result);
+        self.tracker.record_response(
+            self.index,
+            &result,
+            #[cfg(feature = "mcp")]
+            socket,
+        );
         result
     }
 

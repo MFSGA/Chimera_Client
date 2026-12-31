@@ -596,7 +596,10 @@ impl Runner for ApiRunner {
                 .with_state(app_state.clone())
                 .merge(inventory)
                 .merge(operations)
-                .merge(super::mcp::privacy::routes(dns_resolver.clone()));
+                .merge(super::mcp::privacy::routes(
+                    dns_resolver.clone(),
+                    global_state.clone(),
+                ));
             let mut router = add_shared_http_layers(router, app_state.clone(), cors);
 
             if let Some(external_ui) = controller_cfg.external_ui.clone() {

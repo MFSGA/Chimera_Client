@@ -63,6 +63,15 @@ pub trait Client: Sync + Send + Debug {
     }
     async fn exchange(&self, msg: &op::Message) -> anyhow::Result<op::Message>;
 
+    /// Preserve normal resolution semantics while returning available physical path evidence.
+    #[cfg(feature = "mcp")]
+    async fn exchange_observed(
+        &self,
+        msg: &op::Message,
+    ) -> anyhow::Result<(op::Message, Vec<crate::app::flow::NetworkPathId>)> {
+        Ok((self.exchange(msg).await?, Vec::new()))
+    }
+
     /// S04b-n strict-only capability. Return the physical socket IDs reported
     /// by the connection that carried *this response*, not a planned path.
     /// Other clients fail closed; the regular exchange method is unchanged.
