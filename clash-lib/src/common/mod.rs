@@ -14,5 +14,10 @@ pub mod defer;
 
 #[cfg(feature = "vmess")]
 pub mod crypto;
-#[cfg(any(feature = "tuic", feature = "shadowquic", feature = "naive"))]
+#[cfg(any(
+    feature = "tuic",
+    feature = "shadowquic",
+    feature = "naive",
+    feature = "tsubasa"
+))]
 pub mod singleflight;

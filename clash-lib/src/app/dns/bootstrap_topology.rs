@@ -26,6 +26,8 @@ fn proxy_endpoints(proxy: &OutboundProxyProtocol) -> Option<(&str, Option<&str>)
         OutboundProxyProtocol::Vmess(p) => {
             Some((&p.common_opts.server, p.common_opts.connect_via.as_deref()))
         }
+        #[cfg(feature = "tsubasa")]
+        OutboundProxyProtocol::Tsubasa(p) => Some((&p.server, None)),
         #[cfg(feature = "tuic")]
         OutboundProxyProtocol::Tuic(p) => {
             Some((&p.common_opts.server, p.common_opts.connect_via.as_deref()))

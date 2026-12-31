@@ -270,6 +270,8 @@ fn proxy_server_hostname(node: &OutboundProxyProtocol) -> Option<&str> {
         OutboundProxyProtocol::Direct(_) | OutboundProxyProtocol::Reject(_) => None,
         #[cfg(feature = "vmess")]
         OutboundProxyProtocol::Vmess(p) => Some(&p.common_opts.server),
+        #[cfg(feature = "tsubasa")]
+        OutboundProxyProtocol::Tsubasa(p) => Some(&p.server),
         #[cfg(feature = "tuic")]
         OutboundProxyProtocol::Tuic(p) => Some(&p.common_opts.server),
         #[cfg(feature = "ssh")]

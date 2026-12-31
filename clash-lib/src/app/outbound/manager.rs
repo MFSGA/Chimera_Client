@@ -167,7 +167,8 @@ impl OutboundManager {
             cache_store,
             OutboundContext {
                 cwd,
-                ..Default::default()
+                #[cfg(feature = "plugin")]
+                plugins: Default::default(),
             },
             fw_mark,
             registry,
@@ -1088,6 +1089,10 @@ impl OutboundManager {
             #[cfg(feature = "vmess")]
             OutboundProxyProtocol::Vmess(config) => {
                 Ok(Arc::new(crate::proxy::vmess::Handler::try_from(config)?))
+            }
+            #[cfg(feature = "tsubasa")]
+            OutboundProxyProtocol::Tsubasa(config) => {
+                Ok(Arc::new(crate::proxy::tsubasa::Handler::new(config)?))
             }
             #[cfg(feature = "tuic")]
             OutboundProxyProtocol::Tuic(config) => {

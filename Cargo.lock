@@ -285,14 +285,26 @@ dependencies = [
 
 [[package]]
 name = "argon2"
+version = "0.5.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3c3610892ee6e0cbce8ae2700349fcf8f98adb0dbfbee85aec3c9179d29cc072"
+dependencies = [
+ "base64ct",
+ "blake2 0.10.6",
+ "cpufeatures 0.2.17",
+ "password-hash 0.5.0",
+]
+
+[[package]]
+name = "argon2"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "134c52ddac6d63c576bef8168db10c83c49c26444ecbc68060fef078925a901c"
 dependencies = [
  "base64ct",
- "blake2",
+ "blake2 0.11.0",
  "cpufeatures 0.3.1",
- "password-hash",
+ "password-hash 0.6.1",
 ]
 
 [[package]]
@@ -735,6 +747,15 @@ dependencies = [
 
 [[package]]
 name = "blake2"
+version = "0.10.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "46502ad458c9a52b69d4d4d32775c788b7a1b85e8bc9d482d92250fc0e3f8efe"
+dependencies = [
+ "digest 0.10.7",
+]
+
+[[package]]
+name = "blake2"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5b5d4d889834ee8ecfc0f8426ad30faf7cdcb10f741a8e6d7224d95325479f6f"
@@ -866,7 +887,7 @@ version = "0.4.0"
 dependencies = [
  "aead 0.6.1",
  "aws-lc-rs",
- "blake2",
+ "blake2 0.11.0",
  "chacha20poly1305",
  "constant_time_eq 0.6.1",
  "etherparse 0.21.0",
@@ -1328,7 +1349,7 @@ dependencies = [
  "aws-lc-rs",
  "axum",
  "base64 0.23.1",
- "blake2",
+ "blake2 0.11.0",
  "blake3",
  "bollard",
  "boring-noise",
@@ -1429,6 +1450,7 @@ dependencies = [
  "tracing-log",
  "tracing-subscriber",
  "tracing-test",
+ "tsubasa-wire-research",
  "tun-rs",
  "url",
  "uuid",
@@ -1446,6 +1468,7 @@ dependencies = [
  "windows 0.62.2",
  "x509-parser",
  "yaml_serde",
+ "zeroize",
  "zstd",
 ]
 
@@ -2654,7 +2677,7 @@ dependencies = [
  "digest 0.11.3",
  "ff 0.14.0",
  "group 0.14.0",
- "hkdf",
+ "hkdf 0.13.0",
  "hybrid-array",
  "pem-rfc7468 1.0.0",
  "pkcs8 0.11.0",
@@ -3683,6 +3706,15 @@ dependencies = [
 
 [[package]]
 name = "hkdf"
+version = "0.12.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7b5f8eb2ad728638ea2c7d47a21db23b7b58a72ed6a38256b8a1849f15fbbdf7"
+dependencies = [
+ "hmac 0.12.1",
+]
+
+[[package]]
+name = "hkdf"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4aaa26c720c68b866f2c96ef5c1264b3e6f473fe5d4ce61cd44bbe913e553018"
@@ -4482,6 +4514,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "kem"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "01737161ba802849cfd486b5bd209d38ba4943494c249a8126005170c7621edd"
+dependencies = [
+ "crypto-common 0.2.2",
+ "rand_core 0.10.1",
+]
+
+[[package]]
 name = "kqueue"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4842,6 +4884,22 @@ dependencies = [
  "pkcs8 0.11.0",
  "shake",
  "signature 3.0.0",
+ "zeroize",
+]
+
+[[package]]
+name = "ml-kem"
+version = "0.3.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "db23cb70644d33429056b818d723b97a1c4f830086d8240a6650c6e87331f7f1"
+dependencies = [
+ "hybrid-array",
+ "kem",
+ "module-lattice",
+ "pkcs8 0.11.0",
+ "rand_core 0.10.1",
+ "sha3",
+ "shake",
  "zeroize",
 ]
 
@@ -5310,6 +5368,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "num-complex"
+version = "0.4.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "73f88a1307638156682bada9d7604135552957b7818057dcef22705b4d509495"
+dependencies = [
+ "bytemuck",
+ "num-traits",
+]
+
+[[package]]
 name = "num-conv"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5692,6 +5760,17 @@ dependencies = [
  "redox_syscall 0.9.5",
  "smallvec",
  "windows-link 0.2.1",
+]
+
+[[package]]
+name = "password-hash"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "346f04948ba92c43e8469c1ee6736c7563d71012b17d40745260fe106aac2166"
+dependencies = [
+ "base64ct",
+ "rand_core 0.6.4",
+ "subtle",
 ]
 
 [[package]]
@@ -6339,6 +6418,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "pulp"
+version = "0.22.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "046aa45b989642ec2e4717c8e72d677b13edd831a4d3b6cf37d9a3e54912496a"
+dependencies = [
+ "bytemuck",
+ "cfg-if",
+ "libm",
+ "num-complex",
+ "paste",
+ "pulp-wasm-simd-flag",
+ "raw-cpuid",
+ "reborrow",
+ "version_check",
+]
+
+[[package]]
+name = "pulp-wasm-simd-flag"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1d8f70e07b9c3962945a74e59ca1c511bba65b6419468acc217c457d93f3c740"
+
+[[package]]
 name = "pwd-grp"
 version = "1.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6652,6 +6754,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "raw-cpuid"
+version = "11.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "498cd0dc59d73224351ee52a95fee0f1a617a2eae0e7d9d720cc622c73a54186"
+dependencies = [
+ "bitflags 2.13.2",
+]
+
+[[package]]
 name = "rayon"
 version = "1.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6695,6 +6806,12 @@ dependencies = [
  "libc",
  "rand_core 0.10.1",
 ]
+
+[[package]]
+name = "reborrow"
+version = "0.5.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "03251193000f4bd3b042892be858ee50e8b3719f2b08e5833ac4353724632430"
 
 [[package]]
 name = "redox_syscall"
@@ -7930,7 +8047,7 @@ dependencies = [
  "chacha20poly1305",
  "ctr 0.10.1",
  "ghash 0.6.0",
- "hkdf",
+ "hkdf 0.13.0",
  "md-5",
  "rand 0.10.3",
  "sha1 0.11.0",
@@ -8294,7 +8411,7 @@ version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4d3568b7d177c15e3bfe93292648d8178e02069367a4a59721a921e98b993260"
 dependencies = [
- "argon2",
+ "argon2 0.6.0",
  "bcrypt-pbkdf",
  "ctutils",
  "curve25519-dalek 5.1.1",
@@ -9830,7 +9947,7 @@ dependencies = [
  "enum_dispatch",
  "futures",
  "futures-util",
- "hkdf",
+ "hkdf 0.13.0",
  "hmac 0.13.0",
  "itertools 0.15.0",
  "metrics",
@@ -10515,9 +10632,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6dd4827d3a4c2d9f5c1c82ed67114d727df5e264ada1eb8d9574fcf16f735606"
 dependencies = [
  "aead 0.6.1",
- "blake2",
+ "blake2 0.11.0",
  "chacha20poly1305",
- "hkdf",
+ "hkdf 0.13.0",
  "itertools 0.15.0",
  "ts_keys",
  "x25519-dalek 3.0.0",
@@ -10671,7 +10788,7 @@ checksum = "79a6eb8014b0f844f8cbf701b1f6e2814830f3f13beb43204f2e01ac580705d9"
 dependencies = [
  "aead 0.6.1",
  "aws-lc-rs",
- "blake2",
+ "blake2 0.11.0",
  "chacha20poly1305",
  "itertools 0.15.0",
  "rand 0.10.3",
@@ -10693,6 +10810,26 @@ dependencies = [
  "heapless",
  "pin-project-lite",
  "tokio",
+]
+
+[[package]]
+name = "tsubasa-wire-research"
+version = "0.1.0-alpha.1"
+source = "git+https://github.com/MFSGA/tsubasa-rs.git?rev=e9c6c704e2037f5f1ff821721dc65c82c99ed2cb#e9c6c704e2037f5f1ff821721dc65c82c99ed2cb"
+dependencies = [
+ "aes-gcm 0.10.3",
+ "argon2 0.5.3",
+ "hkdf 0.12.4",
+ "libm",
+ "ml-kem",
+ "pulp",
+ "rand_core 0.6.4",
+ "rustix",
+ "serde",
+ "sha2 0.10.9",
+ "tokio",
+ "x25519-dalek 2.0.1",
+ "zeroize",
 ]
 
 [[package]]

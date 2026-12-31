@@ -33,6 +33,7 @@ standard = [
 
 plus = ["standard", "onion", "plugin"]
 vmess = ["clash-lib/vmess"]
+tsubasa = ["clash-lib/tsubasa"]
 tuic = ["clash-lib/tuic"]
 ssh = ["clash-lib/ssh"]
 shadowquic = ["clash-lib/shadowquic"]

@@ -29,9 +29,9 @@ pub use shared_handler::{
     OutboundHandlerRegistry, SharedOutboundHandler, direct_only_registry,
 };
 
-#[cfg(any(feature = "tuic", feature = "shadowquic"))]
+#[cfg(any(feature = "tuic", feature = "shadowquic", feature = "tsubasa"))]
 mod dial_cache;
-#[cfg(any(feature = "tuic", feature = "shadowquic"))]
+#[cfg(any(feature = "tuic", feature = "shadowquic", feature = "tsubasa"))]
 pub use dial_cache::DialCache;
 
 #[cfg(feature = "shadowquic")]

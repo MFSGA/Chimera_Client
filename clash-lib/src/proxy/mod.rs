@@ -37,6 +37,8 @@ pub mod ssh;
 pub mod tailscale;
 #[cfg(feature = "onion")]
 pub mod tor;
+#[cfg(feature = "tsubasa")]
+pub mod tsubasa;
 #[cfg(feature = "tuic")]
 pub mod tuic;
 #[cfg(feature = "vmess")]
@@ -283,6 +285,8 @@ pub enum OutboundType {
     WireGuard,
     Tor,
     Tuic,
+    #[cfg(feature = "tsubasa")]
+    Tsubasa,
     Socks5,
     Hysteria2,
     Ssh,
@@ -315,6 +319,8 @@ impl Display for OutboundType {
             OutboundType::WireGuard => write!(f, "WireGuard"),
             OutboundType::Tor => write!(f, "Tor"),
             OutboundType::Tuic => write!(f, "Tuic"),
+            #[cfg(feature = "tsubasa")]
+            OutboundType::Tsubasa => f.write_str("Tsubasa"),
             OutboundType::Hysteria2 => write!(f, "Hysteria2"),
             OutboundType::Ssh => write!(f, "ssh"),
             OutboundType::Tailscale => write!(f, "Tailscale"),
@@ -447,6 +453,7 @@ pub trait PlainProxyAPIResponse: OutboundHandler {
 #[cfg(any(
     feature = "vmess",
     feature = "tuic",
+    feature = "tsubasa",
     feature = "ssh",
     feature = "shadowquic",
     feature = "tailscale",
@@ -471,6 +478,7 @@ async fn chained_stream(
 #[cfg(any(
     feature = "vmess",
     feature = "tuic",
+    feature = "tsubasa",
     feature = "shadowquic",
     feature = "tailscale",
     feature = "naive",

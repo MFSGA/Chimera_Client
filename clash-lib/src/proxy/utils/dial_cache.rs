@@ -35,6 +35,12 @@ impl<T: Clone, E: Clone> DialCache<T, E> {
         self.conns.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Detach the cached connections before notifying them of a network reset.
+    #[cfg(feature = "tsubasa")]
+    pub(crate) fn drain(&self) -> impl Iterator<Item = T> {
+        std::mem::take(&mut *self.lock()).into_values()
+    }
+
     /// The last connection for this binding, which may be dead by now.
     pub fn get(
         &self,

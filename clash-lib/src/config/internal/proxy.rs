@@ -63,6 +63,11 @@ pub enum OutboundProxyProtocol {
     #[cfg(feature = "tuic")]
     #[serde(rename = "tuic")]
     Tuic(OutboundTuic),
+    #[cfg(feature = "tsubasa")]
+    #[serde(rename = "tsubasa")]
+    Tsubasa(
+        #[serde(deserialize_with = "parse_tsubasa")] tsubasa_wire::profiles::Proxy,
+    ),
     #[cfg(feature = "ssh")]
     #[serde(rename = "ssh")]
     Ssh(OutboundSsh),
@@ -81,6 +86,19 @@ pub enum OutboundProxyProtocol {
     #[cfg(feature = "plugin")]
     #[serde(skip)]
     Plugin(OutboundPlugin),
+}
+
+#[cfg(feature = "tsubasa")]
+fn parse_tsubasa<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<tsubasa_wire::profiles::Proxy, D::Error> {
+    use serde::de::Error as _;
+    // A deserializer may include a malformed credential in its error.
+    let profile = tsubasa_wire::profiles::Proxy::deserialize(de).map_err(|_| {
+        D::Error::custom("invalid Tsubasa fields, check the proxy schema")
+    })?;
+    profile.validate().map_err(D::Error::custom)?;
+    Ok(profile)
 }
 
 impl<'de> Deserialize<'de> for OutboundProxyProtocol {
@@ -129,6 +147,7 @@ pub(crate) const OPTIONAL_OUTBOUNDS: &[(&str, &str, bool)] = &[
     ("hysteria2", "hysteria", cfg!(feature = "hysteria")),
     ("vmess", "vmess", cfg!(feature = "vmess")),
     ("tuic", "tuic", cfg!(feature = "tuic")),
+    ("tsubasa", "tsubasa", cfg!(feature = "tsubasa")),
     ("ssh", "ssh", cfg!(feature = "ssh")),
     ("shadowquic", "shadowquic", cfg!(feature = "shadowquic")),
     ("tailscale", "tailscale", cfg!(feature = "tailscale")),
@@ -212,6 +231,8 @@ impl OutboundProxyProtocol {
             OutboundProxyProtocol::Vmess(p) => Some(&p.common_opts.server),
             #[cfg(feature = "tuic")]
             OutboundProxyProtocol::Tuic(p) => Some(&p.common_opts.server),
+            #[cfg(feature = "tsubasa")]
+            OutboundProxyProtocol::Tsubasa(p) => Some(&p.server),
             #[cfg(feature = "ssh")]
             OutboundProxyProtocol::Ssh(p) => Some(&p.common_opts.server),
             #[cfg(feature = "shadowquic")]
@@ -247,6 +268,8 @@ impl OutboundProxyProtocol {
             OutboundProxyProtocol::Vmess(_) => "vmess",
             #[cfg(feature = "tuic")]
             OutboundProxyProtocol::Tuic(_) => "tuic",
+            #[cfg(feature = "tsubasa")]
+            OutboundProxyProtocol::Tsubasa(_) => "tsubasa",
             #[cfg(feature = "ssh")]
             OutboundProxyProtocol::Ssh(_) => "ssh",
             #[cfg(feature = "shadowquic")]
@@ -284,6 +307,8 @@ impl OutboundProxyProtocol {
             OutboundProxyProtocol::Vmess(p) => &p.common_opts.name,
             #[cfg(feature = "tuic")]
             OutboundProxyProtocol::Tuic(p) => &p.common_opts.name,
+            #[cfg(feature = "tsubasa")]
+            OutboundProxyProtocol::Tsubasa(p) => &p.name,
             #[cfg(feature = "ssh")]
             OutboundProxyProtocol::Ssh(p) => &p.common_opts.name,
             #[cfg(feature = "shadowquic")]
@@ -332,6 +357,8 @@ impl OutboundProxyProtocol {
             OutboundProxyProtocol::Vmess(p) => p.common_opts.connect_via.as_deref(),
             #[cfg(feature = "tuic")]
             OutboundProxyProtocol::Tuic(p) => p.common_opts.connect_via.as_deref(),
+            #[cfg(feature = "tsubasa")]
+            OutboundProxyProtocol::Tsubasa(_) => None,
             #[cfg(feature = "ssh")]
             OutboundProxyProtocol::Ssh(p) => p.common_opts.connect_via.as_deref(),
             #[cfg(feature = "shadowquic")]
@@ -631,6 +658,8 @@ impl Display for OutboundProxyProtocol {
             OutboundProxyProtocol::Vmess(_) => f.write_str("Vmess"),
             #[cfg(feature = "tuic")]
             OutboundProxyProtocol::Tuic(_) => f.write_str("Tuic"),
+            #[cfg(feature = "tsubasa")]
+            OutboundProxyProtocol::Tsubasa(_) => f.write_str("Tsubasa"),
             #[cfg(feature = "ssh")]
             OutboundProxyProtocol::Ssh(_) => f.write_str("Ssh"),
             #[cfg(feature = "shadowquic")]
@@ -1403,6 +1432,37 @@ pub enum Hysteria2Obfs {
 mod tests {
     use super::{HealthCheck, HealthCheckProbe, OutboundProxyProtocol};
     use std::collections::HashMap;
+
+    #[test]
+    fn tsubasa_config_obeys_feature_and_validates_before_dial() {
+        let proxy = "{type: tsubasa, name: demo, server: 127.0.0.1, port: 443, password: sample}";
+        let parse =
+            |s: &str| crate::Config::Str(format!("proxies: [{s}]")).try_parse();
+        #[cfg(not(feature = "tsubasa"))]
+        {
+            let err = parse(proxy).err().expect("disabled outbound").to_string();
+            assert!(err.contains("requires the 'tsubasa' feature"), "{err}");
+            assert!(!err.contains("sample"));
+        }
+        #[cfg(feature = "tsubasa")]
+        {
+            parse(proxy).expect("minimal profile");
+            let bad = proxy.replace("sample", "[secret-marker]");
+            let err = parse(&bad).err().expect("invalid password type");
+            assert!(!err.to_string().contains("secret-marker"));
+            for field in [
+                "paths: 0",
+                "mtu: 2049",
+                "dialer-proxy: DIRECT",
+                "fec-gen: 3",
+            ] {
+                assert!(
+                    parse(&proxy.replace('}', &format!(", {field}}}"))).is_err(),
+                    "{field}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn yaml_compat_converts_dynamic_proxy_mapping() {

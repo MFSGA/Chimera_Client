@@ -9,6 +9,8 @@ license = { workspace = true }
 
 
 [dependencies]
+tsubasa-wire = { package = "tsubasa-wire-research", git = "https://github.com/MFSGA/tsubasa-rs.git", rev = "e9c6c704e2037f5f1ff821721dc65c82c99ed2cb", features = ["profiles"], optional = true }
+zeroize = { version = "1", optional = true }
 rmcp = { version = "3.13", optional = true, default-features = false, features = ["macros", "server", "transport-streamable-http-server"] }
 schemars = { version = "1", optional = true }
 # Error handing & logging
@@ -205,6 +207,7 @@ wasmtime-wasi = { version = "52", optional = true, default-features = false, fea
 [features]
 mcp = ["dep:rmcp", "dep:schemars", "dep:subtle"]
 vmess = ["dep:aes-gcm", "aws-lc-rs", "dep:aes", "dep:cfb-mode", "dep:const-fnv1a-hash", "dep:crc32fast"]
+tsubasa = ["dep:tsubasa-wire", "dep:zeroize"]
 tuic = ["aws-lc-rs", "dep:wind-tuic", "dep:wind-core", "dep:wind-quic", "dep:wind-quinn", "dep:wind-quinn-proto"]
 naive = ["dep:wind-naive", "dep:wind-core", "wind-naive/dynamic"]
 ssh = ["dep:russh", "dep:dirs", "dep:totp-rs", "dep:ssh-key"]
