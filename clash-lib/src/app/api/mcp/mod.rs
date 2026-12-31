@@ -1,10 +1,12 @@
 // Adapted from clash-rs (624b4265), Apache-2.0.
 //! Opt-in MCP with separate consent for fixed-target probes. Only merged into the authenticated TCP controller.
+mod actions;
 mod active;
 mod insight;
 pub(super) mod inventory;
 pub(super) mod logs;
 mod oauth;
+pub(super) mod operations;
 mod providers;
 mod store;
 mod tools;
@@ -35,6 +37,8 @@ pub struct McpShared {
     store: Arc<store::Store>,
     pending: oauth::Pending,
     reports: active::Reports,
+    actions: actions::Queue,
+    cancel: CancellationToken,
     secret: Option<String>,
 }
 pub fn attach(
@@ -51,6 +55,8 @@ pub fn attach(
         store: shared_store(&Path::new(cwd).join(STATE_FILE))?,
         pending: Default::default(),
         reports: Default::default(),
+        actions: Default::default(),
+        cancel: cancel.clone(),
         secret: Some(secret.clone()),
     });
     let admin = Router::new()
@@ -58,6 +64,7 @@ pub fn attach(
         .route("/mcp/clients/{id}", axum::routing::delete(revoke_client))
         .with_state(shared.clone())
         .route_layer(super::middlewares::auth::AuthMiddlewareLayer::new(secret));
+    let approvals = actions::routes(shared.clone(), api.clone());
     let service = mcp_service(
         ChimeraMcp { api },
         StreamableHttpServerConfig::default().with_cancellation_token(cancel),
@@ -91,6 +98,7 @@ pub fn attach(
         .with_state(shared);
     Ok(router.merge(
         admin
+            .merge(approvals)
             .merge(agent)
             .merge(oauth)
             .layer(middleware::from_fn(oauth::require_loopback_host)),
@@ -180,6 +188,7 @@ mod tests {
         let req = Request::builder()
             .method(method)
             .uri(path)
+            .header("origin", "http://127.0.0.1:9090")
             .header("host", "127.0.0.1:9090")
             .header("authorization", format!("Bearer {token}"))
             .header(
@@ -275,6 +284,14 @@ mod tests {
         request_probe: bool,
         allow_probe: bool,
     ) -> String {
+        connect_scoped(app, request_probe, allow_probe, false).await
+    }
+    pub(super) async fn connect_scoped(
+        app: &Router,
+        request_probe: bool,
+        allow_probe: bool,
+        operate: bool,
+    ) -> String {
         let callback = "http://127.0.0.1:12345/cb";
         let (status, _, data) = send(
             app,
@@ -294,7 +311,13 @@ mod tests {
         let path = format!(
             "/oauth/authorize?response_type=code&client_id={client}&redirect_uri={callback}&code_challenge_method=S256&code_challenge={challenge}"
         );
-        let path = if request_probe {
+        let path = if operate && request_probe {
+            format!(
+                "{path}&scope=chimera%3Aread%20chimera%3Aprobe%20chimera%3Aoperate"
+            )
+        } else if operate {
+            format!("{path}&scope=chimera%3Aread%20chimera%3Aoperate")
+        } else if request_probe {
             format!("{path}&scope=chimera%3Aread%20chimera%3Aprobe")
         } else {
             path
@@ -309,6 +332,7 @@ mod tests {
             .next()
             .unwrap();
         let consent = format!("request_id={id}&action=approve&secret=fixture");
+        let consent = format!("{consent}&operate=yes");
         let consent = if allow_probe {
             format!("{consent}&probe=yes")
         } else {
@@ -328,7 +352,11 @@ mod tests {
         let tokens: Value = serde_json::from_str(&tokens).unwrap();
         assert_eq!(
             tokens["scope"],
-            if request_probe && allow_probe {
+            if operate && request_probe && allow_probe {
+                "chimera:read chimera:probe chimera:operate"
+            } else if operate {
+                "chimera:read chimera:operate"
+            } else if request_probe && allow_probe {
                 "chimera:read chimera:probe"
             } else {
                 "chimera:read"
@@ -383,6 +411,9 @@ mod tests {
         assert_eq!(status, 200, "{data}");
         assert!(data.contains("explain_connection"), "{data}");
         for name in [
+            "validate_config",
+            "prepare_action",
+            "action_status",
             "get_config",
             "audit_config",
             "list_rules",
@@ -458,6 +489,11 @@ mod tests {
                 json!({"instance_id":uuid::Uuid::nil(),"flow_id":uuid::Uuid::nil()}),
                 "keep_current_rules",
             ),
+            (
+                "prepare_action",
+                json!({"action":{"kind":"close_all_connections"}}),
+                "chimera:operate",
+            ),
             ("get_config", json!({}), "auto-route"),
             ("audit_config", json!({}), "manual_tun_routing"),
             ("list_rules", json!({}), "total"),
@@ -501,5 +537,123 @@ mod tests {
             204
         );
         assert_eq!(send(&app, "POST", "/mcp", token, list).await.0, 401);
+    }
+
+    #[tokio::test]
+    async fn local_action_requires_confirmation_and_is_single_use() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let writes = Arc::new(AtomicUsize::new(0));
+        let read = writes.clone();
+        let write = writes.clone();
+        let diagnostics = || async {
+            Json(
+                json!({"instanceId":"test","configVersion":1,"networkVersion":1,"policyVersion":1}),
+            )
+        };
+        let get_mode = move || async move {
+            let mode = if read.load(Ordering::SeqCst) == 0 {
+                "rule"
+            } else {
+                "direct"
+            };
+            Json(json!({"configuredMode":"rule","effectiveMode":mode}))
+        };
+        let update = move || async move {
+            write.fetch_add(1, Ordering::SeqCst);
+            StatusCode::NO_CONTENT
+        };
+        let validate = || async {
+            Json(
+                json!({"valid":false,"errors":[{"code":"invalid_proxy","message":"hidden-value"}]}),
+            )
+        };
+        let dns = || async {
+            Json(
+                json!({"Status":0,"Answer":[{"type":1,"TTL":123,"data":"hidden-value"}]}),
+            )
+        };
+        let api = Router::new()
+            .route("/diagnostics", get(diagnostics))
+            .route("/configs/validate", axum::routing::post(validate))
+            .route("/dns/query", get(dns))
+            .route("/configs/mode", get(get_mode).put(update));
+        let app = attach(
+            Router::new(),
+            api,
+            dir.path().to_str().unwrap(),
+            Some("fixture".into()),
+            CancellationToken::new(),
+        )
+        .unwrap();
+        let token = connect_scoped(&app, false, false, true).await;
+        let call = |name: &str, args: serde_json::Value| {
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":name,"arguments":args}}).to_string()
+        };
+        let validate = call("validate_config", json!({"payload":"port: 7890"}));
+        let result = send(&app, "POST", "/mcp", &token, validate).await.2;
+        assert!(
+            result.contains("invalid_proxy") && !result.contains("hidden-value")
+        );
+        let dns = call(
+            "prepare_action",
+            json!({"action":{"kind":"dns_query","domain":"example.test","record_type":"A"}}),
+        );
+        let result = send(&app, "POST", "/mcp", &token, dns).await.2;
+        let data: serde_json::Value = serde_json::from_str(&result).unwrap();
+        let id = data["result"]["structuredContent"]["actionId"]
+            .as_str()
+            .unwrap();
+        let path = format!("/mcp/actions/{id}");
+        let result = send(&app, "POST", &path, "", "secret=fixture".into())
+            .await
+            .2;
+        assert!(result.contains("123") && !result.contains("hidden-value"));
+        let prepare = call(
+            "prepare_action",
+            json!({"action":{"kind":"set_mode","mode":"direct"}}),
+        );
+        let (_, _, data) = send(&app, "POST", "/mcp", &token, prepare).await;
+        let data: serde_json::Value = serde_json::from_str(&data).unwrap();
+        let id = &data["result"]["structuredContent"]["actionId"];
+        let path = format!("/mcp/actions/{}", id.as_str().unwrap());
+        assert!(
+            send(&app, "GET", &path, "", String::new())
+                .await
+                .2
+                .contains("direct")
+        );
+        assert_eq!(
+            send(&app, "POST", &path, "", "secret=wrong".into()).await.0,
+            401
+        );
+        assert_eq!(writes.load(Ordering::SeqCst), 0);
+        assert!(
+            send(&app, "POST", &path, "", "secret=fixture".into())
+                .await
+                .2
+                .contains("verified")
+        );
+        assert_eq!(
+            send(&app, "POST", &path, "", "secret=fixture".into())
+                .await
+                .0,
+            409
+        );
+        let status = call("action_status", json!({"action_id":id}));
+        assert!(
+            send(&app, "POST", "/mcp", &token, status.clone())
+                .await
+                .2
+                .contains("verified")
+        );
+        let other = connect_scoped(&app, true, true, true).await;
+        assert!(
+            !send(&app, "POST", "/mcp", &other, status)
+                .await
+                .2
+                .contains("verified")
+        );
+        assert_eq!(writes.load(Ordering::SeqCst), 1);
     }
 }

@@ -104,6 +104,15 @@ impl Access {
         query: &str,
         selection: Option<(Value, bool)>,
     ) -> Result<Value> {
+        self.call_inner(mcp, query, selection, None).await
+    }
+    async fn call_inner(
+        &self,
+        mcp: &ChimeraMcp,
+        query: &str,
+        selection: Option<(Value, bool)>,
+        exit: Option<crate::app::api::handlers::probes::ExitCheck>,
+    ) -> Result<Value> {
         if self.shared.store.grant(&self.grant).is_none() {
             return Err(stale());
         }
@@ -114,6 +123,11 @@ impl Access {
             Request::post(PATH)
         } else {
             Request::get(format!("{PATH}?{query}"))
+        };
+        let builder = if let Some(check) = exit {
+            builder.extension(check)
+        } else {
+            builder
         };
         let secret = self.shared.secret.as_ref().ok_or_else(unavailable)?;
         let mut auth = http::HeaderValue::from_str(&format!("Bearer {secret}"))
@@ -244,6 +258,86 @@ impl Access {
 
     pub(super) fn evidence(&self, key: Uuid) -> Result<Value> {
         Ok(self.shared.reports.find(&self.grant, key)?.report)
+    }
+
+    pub(super) async fn egress(
+        &self,
+        mcp: &ChimeraMcp,
+        node: Uuid,
+    ) -> Result<Value> {
+        let target = "www.cloudflare.com";
+        let options = self.options(mcp, None).await?;
+        let names = selection(&options, &[node], target, false)?;
+        let mut request = summary(&options, &CONTEXT);
+        let key = Uuid::new_v4();
+        request["proxies"] = json!(names);
+        request["target"] = json!(target);
+        request["requestId"] = json!(key);
+        let check = crate::app::api::handlers::probes::ExitCheck::default();
+        let raw = self
+            .call_inner(mcp, "", Some((request, false)), Some(check.clone()))
+            .await?;
+        if raw["requestId"] != key.to_string()
+            || raw["target"] != target
+            || summary(&raw, &CONTEXT) != summary(&options, &CONTEXT)
+        {
+            return Err(stale());
+        }
+        let same = check.comparison();
+        Ok(
+            json!({"status":if same.is_some(){"compared"}else{"inconclusive"},"sameExit":same,"scope":"fixed_site_only"}),
+        )
+    }
+
+    pub(super) async fn apply_selection(
+        &self,
+        mcp: &ChimeraMcp,
+        key: Uuid,
+        node: Uuid,
+        repair: bool,
+    ) -> Result<Value> {
+        use super::actions::send;
+        let before = self.shared.reports.find(&self.grant, key)?;
+        let plan = self.switch(mcp, key, node, false).await?;
+        let revision = before.selector["revision"].as_str().ok_or_else(stale)?;
+        let (rev, providers) = revision.split_once('.').ok_or_else(stale)?;
+        let next = rev
+            .parse::<u64>()
+            .ok()
+            .and_then(|n| n.checked_add(1))
+            .ok_or_else(stale)?;
+        if repair && before.at.elapsed() > Duration::from_secs(90) {
+            return Err(stale());
+        }
+        let change = |from: Value, to: Value, revision: &str| json!({"group":plan["groupId"],"from":from,"to":to,"revision":revision});
+        let path = "/__mcp/select";
+        send(
+            mcp,
+            http::Method::PUT,
+            path,
+            change(plan["fromId"].clone(), json!(node), revision),
+        )
+        .await?;
+        if !repair {
+            return Ok(
+                json!({"status":"selection_verified","rollbackId":plan["fromId"]}),
+            );
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        if let Ok(result) = self.switch(mcp, key, node, true).await
+            && result["status"] == "selection_and_tls_verified"
+        {
+            return Ok(
+                json!({"status":"selection_and_tls_verified","rollbackId":plan["fromId"]}),
+            );
+        }
+        let rollback = change(
+            json!(node),
+            plan["fromId"].clone(),
+            &format!("{next}.{providers}"),
+        );
+        let restored = send(mcp, http::Method::PUT, path, rollback).await.is_ok();
+        Ok(json!({"status":if restored{"rolled_back"}else{"rollback_unverified"}}))
     }
 
     pub(super) async fn switch(
@@ -634,5 +728,70 @@ mod tests {
                 .await
                 .contains("selection_and_tls_verified")
         );
+    }
+
+    #[tokio::test]
+    async fn approved_repair_reverts_only_its_own_revision_on_failed_tls() {
+        let dir = tempfile::tempdir().unwrap();
+        let changed = Arc::new(AtomicBool::new(false));
+        let read = changed.clone();
+        let write = changed.clone();
+        let api=Router::new()
+            .route("/diagnostics",get(||async{Json(options(false))}))
+            .route(PATH,get(move||async move{Json(options(read.load(Ordering::SeqCst)))})
+                .post(|Json(request):Json<Value>|async move{
+                    let failed=request["selector"]["revision"]=="8.3";
+                    let mut report=raw(request);
+                    if failed{report["proxies"][0]["status"]=json!("tlsFailed");}
+                    Json(report)
+                }))
+            .route("/__mcp/select",axum::routing::put(move|Json(v):Json<Value>|async move{
+                let switched=write.load(Ordering::SeqCst);
+                let (from,to,rev)=if switched{("private-b","private-a","8.3")}else{("private-a","private-b","7.3")};
+                assert_eq!(v,json!({"group":id("private-group"),"revision":rev,"from":id(from),"to":id(to)}));
+                write.store(!switched,Ordering::SeqCst);
+                Json(json!({"selected":id(to)}))
+            }));
+        let app = attach(
+            Router::new(),
+            api,
+            dir.path().to_str().unwrap(),
+            Some("fixture".into()),
+            Default::default(),
+        )
+        .unwrap();
+        let token =
+            super::super::tests::connect_scoped(&app, true, true, true).await;
+        let node = id("private-b");
+        let data = invoke(
+            &app,
+            &token,
+            "check_node_health",
+            json!({"group_id":id("private-group"),"node_ids":[node]}),
+        )
+        .await;
+        let report: Value = serde_json::from_str(&data).unwrap();
+        let key = &report["result"]["structuredContent"]["reportId"];
+        let data = invoke(
+            &app,
+            &token,
+            "prepare_action",
+            json!({"action":{"kind":"repair_route","node_id":node,"report_id":key}}),
+        )
+        .await;
+        let proposal: Value = serde_json::from_str(&data).unwrap();
+        let ticket = proposal["result"]["structuredContent"]["actionId"]
+            .as_str()
+            .unwrap();
+        let (_, _, result) = send(
+            &app,
+            "POST",
+            &format!("/mcp/actions/{ticket}"),
+            "",
+            "secret=fixture".into(),
+        )
+        .await;
+        assert!(result.contains("rolled_back"), "{result}");
+        assert!(!changed.load(Ordering::SeqCst));
     }
 }

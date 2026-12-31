@@ -1112,3 +1112,20 @@ mcp: true
 - `cargo fmt --all -- --check` 通过。
 - `CARGO_INCREMENTAL=0 CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_DEBUG=0 CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 cargo build -j 8 --offline --locked --release -p clash-rs --no-default-features --features mcp,aws-lc-rs-crypto` 通过。
 - macOS ARM64 本机 Codex app-server OAuth 串行调用，交替比较相同 26 工具的缓存前后版本。每轮预热 10 次、计时 80 次。小配置 6 轮 get_status 中位耗时从 168.9 降至 126.0 微秒，512 节点与 2049 条规则配置 4 轮从 167.1 降至 125.8 微秒。不含模型推理，未覆盖公网、多平台或正式发行构建。
+
+### 第五至八批 · 单次确认的操作
+
+本地基线 `codex/ai-readonly@a4f50e7c`，`master` 和 `origin/master` 为 `c03bb0a4`。仓库固定引用 clash-rs、meow-rs、mihomo 分别为 `624b4265`、`058db74f`、`95492550`。另对照本机 clash-rs `54577e31` 的 MCP tools 和 meow-rs `387a890e` 的 meow-cli Skill。复用本地 Controller、OAuth、订阅管理器与探测器。上游的直接写操作和脚本调用不适合现有授权模型，改用一次性本机确认。无新增依赖或常驻探测。
+
+重新请求 `chimera:read chimera:operate`，需要节点切换或出口对照时再加 `chimera:probe`。用户在 OAuth 页分别勾选。旧授权不升级。`prepare_action` 只生成计划，例 `{"action":{"kind":"set_mode","mode":"rule"}}`。用户自行打开返回的本机 approvalUrl，核对客户端、参数和影响，手动输入 Controller secret。禁止代理代填。操作绑定授权、实例、配置、策略与网络版本。计划和回执自生成起有效 120 秒，每个授权最多 4 份待确认计划，实例最多 32 条记录。通过 `action_status` 传 `action_id` 读取结果。重载后回执可能消失。遇到 unverified、超时、版本冲突或丢失回执时先重新读状态，避免重试副作用。
+
+| 批次 | 操作 | 限制 |
+| --- | --- | --- |
+| 5 | set_mode、close_connection、close_all_connections、select_proxy | configured 清除模式覆盖。断开操作只能确认 Controller 接受请求。切换要求同一授权的近期成功报告和相同组版本 |
+| 6 | dns_query、flush_dns_cache、update_proxy_provider、update_rule_provider、healthcheck_proxy_provider | 仅 A/AAAA，返回响应码、类型与 TTL。复用增强 DNS reset，保留 fake IP。订阅操作仅使用已有 provider_id，可能触发外联。检查完成不保证所有节点健康 |
+| 7 | validate_config 工具、update_config、reload_config | 离线校验脱敏 YAML，最多 64 KiB，仅返回范围、有效性和错误码。运行时仅改 log_level、ipv6，读回后附恢复值，恢复需重新确认。重载只用当前文件并沿用内核失败恢复逻辑。禁止任意路径和配置文件写入 |
+| 8 | check_egress、repair_route | 出口对照仅向 www.cloudflare.com 的 /cdn-cgi/trace 发起直连及单节点 HTTPS，最多读取 4 KiB，仅返回是否一致或未知。不能推断其他站点、IPv6 或 DNS 均无泄漏。修复在审批后切换并复测，失败时按预期版本尝试恢复，rollback_unverified 需人工核对 |
+
+`select_proxy` 和 `repair_route` 传 report_id、node_id。切换写入通过内部路由检查选择版本、成员与提供者版本，外部 Controller 不注册这些内部路由。并发订阅变更与缓存持久化不构成原子事务。重载、订阅更新、关闭连接和 DNS 重置不能用通用撤销恢复。尚未接入任意配置持久化、进程重启、地理库更新和平台脚本。
+
+本地验证 `cargo test --offline --locked -p clash-lib --features mcp --lib -- mcp app::api::handlers::probes:: proxy::group::selector:: --test-threads=2` 通过 65 项，`cargo test --offline --locked -p clash-lib --features mcp,aws-lc-rs --test api_probe_tests -- --test-threads=2` 通过 13 项。`cargo check --offline --locked -p clash-lib --no-default-features`、`cargo fmt --all -- --check` 通过。用模拟 Controller 验证单次确认、跨授权隔离、字段过滤和复测失败回退。尚需真实客户端、订阅、重载及公网出口互操作验证。回退可撤销本批代码并重启，已执行的外部操作需单独核查。

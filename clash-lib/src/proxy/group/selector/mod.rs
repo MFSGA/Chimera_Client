@@ -28,6 +28,12 @@ use crate::{
 #[async_trait]
 pub trait SelectorControl {
     async fn select(&self, name: &str) -> Result<(), Error>;
+    /// Apply an already validated selection only if nobody selected in between.
+    #[cfg(feature = "mcp")]
+    fn select_if_revision(&self, _revision: u64, _index: usize) -> bool {
+        false
+    }
+
     /// Read without touching a provider or changing the current selection.
     /// A controller without atomic provider snapshots cannot offer this view.
     async fn inspect(&self, _max_providers: usize) -> Option<SelectorSnapshot> {
@@ -349,6 +355,25 @@ impl SelectorControl for Handler {
         } else {
             Err(Error::Operation(format!("proxy {name} not found")))
         }
+    }
+
+    #[cfg(feature = "mcp")]
+    fn select_if_revision(&self, revision: u64, index: usize) -> bool {
+        let Ok(index) = u32::try_from(index) else {
+            return false;
+        };
+        let old = self.selection.load(Ordering::Acquire);
+        if old >> 32 != revision || revision >= u64::from(u32::MAX) - 1 {
+            return false;
+        }
+        self.selection
+            .compare_exchange(
+                old,
+                ((revision + 1) << 32) | u64::from(index),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
     }
 
     async fn inspect(&self, max_providers: usize) -> Option<SelectorSnapshot> {

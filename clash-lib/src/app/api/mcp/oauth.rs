@@ -23,6 +23,9 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
+const OPERATE: &str = "chimera:operate";
+const WITH_OPERATE: &str = "chimera:read chimera:operate";
+const BOTH: &str = "chimera:read chimera:probe chimera:operate";
 const PROBE: &str = "chimera:probe";
 const WITH_PROBE: &str = "chimera:read chimera:probe";
 const ACCESS_TTL: i64 = 3600;
@@ -37,6 +40,7 @@ struct ClientMeta {
 }
 
 struct AuthRequest {
+    operate: bool,
     probe: bool,
     client: ClientMeta,
     redirect_uri: String,
@@ -70,13 +74,13 @@ const MAX_PENDING: usize = 32;
 const BAD_SECRET_WINDOW: Duration = Duration::from_secs(60);
 
 impl Pending {
-    fn secret_locked(&self) -> bool {
+    pub(super) fn secret_locked(&self) -> bool {
         let mut bad = self.bad_secrets.lock().unwrap();
         bad.retain(|t| t.elapsed() < BAD_SECRET_WINDOW);
         bad.len() >= MAX_BAD_SECRETS
     }
 
-    fn record_bad_secret(&self) {
+    pub(super) fn record_bad_secret(&self) {
         self.bad_secrets.lock().unwrap().push(Instant::now());
     }
 }
@@ -94,7 +98,7 @@ impl Pending {
 }
 
 /// Base URL as the client sees it. Only loopback hosts are served for now.
-fn base_url(headers: &HeaderMap) -> Option<String> {
+pub(super) fn base_url(headers: &HeaderMap) -> Option<String> {
     let host = headers.get(header::HOST)?.to_str().ok()?;
     let name = match host.rsplit_once(':') {
         Some((h, p)) if !h.is_empty() && p.parse::<u16>().is_ok() => h,
@@ -127,7 +131,7 @@ pub async fn protected_resource(headers: HeaderMap) -> Response {
     Json(json!({
         "resource": resource_of(&base),
         "authorization_servers": [base],
-        "scopes_supported": [SCOPE_READ,PROBE],
+        "scopes_supported": [SCOPE_READ,PROBE,OPERATE],
         "bearer_methods_supported": ["header"],
         "resource_name": "Chimera",
     }))
@@ -146,7 +150,7 @@ pub async fn authorization_server(headers: HeaderMap) -> Response {
         "grant_types_supported": ["authorization_code", "refresh_token"],
         "code_challenge_methods_supported": ["S256"],
         "token_endpoint_auth_methods_supported": ["none"],
-        "scopes_supported": [SCOPE_READ,PROBE],
+        "scopes_supported": [SCOPE_READ,PROBE,OPERATE],
         "registration_endpoint": format!("{base}/oauth/register"),
         "authorization_response_iss_parameter_supported": true,
     }))
@@ -174,7 +178,8 @@ pub async fn require_loopback_host(req: Request, next: Next) -> Response {
     }
     // Only the consent page itself may read or submit consent.
     let origin = req.headers().get(header::ORIGIN);
-    if req.uri().path() == "/oauth/authorize"
+    if (req.uri().path() == "/oauth/authorize"
+        || req.uri().path().starts_with("/mcp/actions/"))
         && origin.is_some_and(|o| o.as_bytes() != base.as_bytes())
     {
         return StatusCode::FORBIDDEN.into_response();
@@ -221,13 +226,25 @@ pub async fn require_token(
         return unauthorized(Some("invalid_token"));
     }
     shared.store.touch(&claims.gid);
-    match claims.scope.as_str() {
-        SCOPE_READ => {}
-        WITH_PROBE => {
-            req.extensions_mut()
-                .insert(super::active::Access::new(shared, claims.gid));
-        }
-        _ => return StatusCode::FORBIDDEN.into_response(),
+    if !matches!(
+        claims.scope.as_str(),
+        SCOPE_READ | WITH_PROBE | WITH_OPERATE | BOTH
+    ) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if matches!(claims.scope.as_str(), WITH_PROBE | BOTH) {
+        req.extensions_mut().insert(super::active::Access::new(
+            shared.clone(),
+            claims.gid.clone(),
+        ));
+    }
+    if matches!(claims.scope.as_str(), WITH_OPERATE | BOTH) {
+        req.extensions_mut().insert(super::actions::Operator::new(
+            shared,
+            claims.gid,
+            base,
+            claims.scope == BOTH,
+        ));
     }
     next.run(req).await
 }
@@ -290,7 +307,7 @@ pub async fn authorize_get(
     if q.scope.as_deref().is_some_and(|scope| {
         scope
             .split_whitespace()
-            .any(|s| !matches!(s, SCOPE_READ | PROBE))
+            .any(|s| !matches!(s, SCOPE_READ | PROBE | OPERATE))
     }) {
         return error_page("unsupported MCP scope");
     }
@@ -314,8 +331,18 @@ pub async fn authorize_get(
         .scope
         .as_deref()
         .is_some_and(|s| s.split_whitespace().any(|v| v == PROBE));
-    let html =
-        consent_page(&rid, &client, &redirect_uri, shared.secret.is_some(), probe);
+    let operate = q
+        .scope
+        .as_deref()
+        .is_some_and(|s| s.split_whitespace().any(|v| v == OPERATE));
+    let html = consent_page(
+        &rid,
+        &client,
+        &redirect_uri,
+        shared.secret.is_some(),
+        probe,
+        operate,
+    );
     let mut requests = shared.pending.requests.lock().unwrap();
     if requests.len() >= MAX_PENDING {
         return error_page("too many pending authorization requests, try later");
@@ -323,6 +350,7 @@ pub async fn authorize_get(
     requests.insert(
         rid,
         AuthRequest {
+            operate,
             probe,
             client,
             redirect_uri,
@@ -345,6 +373,7 @@ pub async fn authorize_get(
 
 #[derive(Deserialize)]
 pub struct ConsentForm {
+    operate: Option<String>,
     probe: Option<String>,
     request_id: String,
     action: String,
@@ -409,10 +438,14 @@ pub async fn authorize_post(
                 return error_page("Too many outstanding codes");
             }
             let code = random_token(32);
-            let scope = if req.probe && f.probe.as_deref() == Some("yes") {
-                WITH_PROBE
-            } else {
-                SCOPE_READ
+            let scope = match (
+                req.probe && f.probe.as_deref() == Some("yes"),
+                req.operate && f.operate.as_deref() == Some("yes"),
+            ) {
+                (true, true) => BOTH,
+                (true, false) => WITH_PROBE,
+                (false, true) => WITH_OPERATE,
+                _ => SCOPE_READ,
             }
             .to_owned();
             shared.pending.codes.lock().unwrap().insert(
@@ -626,7 +659,7 @@ fn loopback_origin(headers: &HeaderMap) -> bool {
         .is_some_and(|u| u.host_str().is_some_and(is_loopback_host))
 }
 
-fn escape(s: &str) -> String {
+pub(super) fn escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
@@ -634,7 +667,7 @@ fn escape(s: &str) -> String {
         .replace('\'', "&#39;")
 }
 
-fn page(body: &str) -> String {
+pub(super) fn page(body: &str) -> String {
     format!(
         r#"<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Chimera</title><style>
 body{{font-family:system-ui,sans-serif;max-width:28rem;margin:4rem auto;padding:0 1rem;color:#222}}
@@ -653,6 +686,7 @@ fn consent_page(
     redirect_uri: &str,
     need_secret: bool,
     probe: bool,
+    operate: bool,
 ) -> String {
     let loopback = url::Url::parse(redirect_uri)
         .ok()
@@ -679,6 +713,9 @@ fn consent_page(
     ));
     if probe {
         b.push_str(r#"<label><input type="checkbox" name="probe" value="yes"> Allow repeated active DNS, TCP and TLS checks to www.gstatic.com or www.cloudflare.com, including a direct connection that can reveal your public IP and up to three configured proxies. No node switching.</label>"#);
+    }
+    if operate {
+        b.push_str(r#"<label><input type="checkbox" name="operate" value="yes"> Allow action proposals. Changes, DNS queries, and public exit comparisons require separate local confirmation for each operation.</label>"#);
     }
     if need_secret {
         b.push_str(
@@ -767,6 +804,7 @@ mod tests {
             },
             "http://localhost:1/cb",
             true,
+            false,
             false,
         );
         assert!(!html.contains("<script>"));

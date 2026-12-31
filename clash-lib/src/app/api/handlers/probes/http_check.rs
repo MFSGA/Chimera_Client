@@ -86,8 +86,75 @@ where
     (200..=599).contains(&code).then_some(code)
 }
 
+#[cfg(feature = "mcp")]
+pub(super) async fn exit_ip<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    stream: S,
+) -> Option<std::net::IpAddr> {
+    use http_body_util::{BodyExt, Limited};
+    let request = Request::builder()
+        .method(Method::GET)
+        .uri("/cdn-cgi/trace")
+        .header(header::HOST, "www.cloudflare.com")
+        .header(header::CONNECTION, "close")
+        .body(Empty::<Bytes>::new())
+        .ok()?;
+    let (mut sender, connection) = http1::Builder::new()
+        .max_headers(64)
+        .max_buf_size(16 * 1024)
+        .handshake(TokioIo::new(stream))
+        .await
+        .ok()?;
+    let exchange = async move {
+        let reply = sender.send_request(request).await.ok()?;
+        if reply.status() != 200 {
+            return None;
+        }
+        let bytes = Limited::new(reply.into_body(), 4096)
+            .collect()
+            .await
+            .ok()?
+            .to_bytes();
+        let mut ips = std::str::from_utf8(&bytes)
+            .ok()?
+            .lines()
+            .filter_map(|line| line.strip_prefix("ip="));
+        let ip = ips.next()?.parse().ok()?;
+        ips.next().is_none().then_some(ip)
+    };
+    tokio::pin!(exchange);
+    tokio::select! {result=&mut exchange=>result,_=connection=>exchange.await}
+}
+
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "mcp")]
+    #[tokio::test]
+    async fn exit_requires_one_bounded_address() {
+        for (body, ok) in [
+            ("ip=1.1.1.1".to_owned(), true),
+            ("ip=::1\nip=::2".to_owned(), false),
+            ("ip=1.1.1.1\n".to_owned() + &"x".repeat(4096), false),
+        ] {
+            let (client, mut server) = tokio::io::duplex(8192);
+            let task = tokio::spawn(async move {
+                let mut buf = [0; 1024];
+                let n = server.read(&mut buf).await.unwrap();
+                assert!(buf[..n].starts_with(b"GET /cdn-cgi/trace "));
+                server
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+            });
+            assert_eq!(exit_ip(client).await.is_some(), ok);
+            task.await.unwrap();
+        }
+    }
     use super::*;
     use crate::config::internal::diagnostics::DiagnosticTargets;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};

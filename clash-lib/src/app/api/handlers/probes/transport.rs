@@ -95,6 +95,8 @@ pub(super) struct Measurements {
 }
 
 pub(super) struct Round<'a> {
+    #[cfg(feature = "mcp")]
+    pub(super) exit: Option<super::ExitCheck>,
     state: &'a Probes,
     status: Arc<RwLock<NetworkStatus>>,
     versions: Versions,
@@ -102,7 +104,7 @@ pub(super) struct Round<'a> {
     target: &'a str,
     service: Option<&'a Service>,
     session: Session,
-    local_destination: bool,
+    pub(super) local_destination: bool,
     connector: DirectConnector,
     tls: TlsConnector,
 }
@@ -171,6 +173,8 @@ impl<'a> Round<'a> {
             versions,
             resolver,
             target,
+            #[cfg(feature = "mcp")]
+            exit: None,
             service,
             session,
             local_destination: policy.local_destination,
@@ -269,6 +273,12 @@ impl<'a> Round<'a> {
                 return Ok(Step::skipped("noPublicAddress"));
             }
         }
+        #[cfg(feature = "mcp")]
+        let via_proxy = proxy.is_some();
+        #[cfg(feature = "mcp")]
+        if self.exit.is_some() && ip.is_none() {
+            return Ok(Step::skipped("noPublicAddress"));
+        }
         let (handler, resolver) = match (proxy, ip) {
             (Some(node), _) => {
                 if (self.local_destination || self.service.is_some())
@@ -317,6 +327,18 @@ impl<'a> Round<'a> {
                 return Ok(());
             };
             step.status = Outcome::Verified;
+            #[cfg(feature = "mcp")]
+            if let Some(check) = &self.exit {
+                step.phase = "exit";
+                self.check().await?;
+                if let Some(ip) = http_check::exit_ip(tls)
+                    .await
+                    .filter(|ip| public_unicast(*ip))
+                {
+                    check.record(via_proxy, ip);
+                }
+                return Ok(());
+            }
             if let Some(service) = self.service {
                 step.phase = "http";
                 self.check().await?;

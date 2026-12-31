@@ -399,7 +399,25 @@ struct Report {
 #[derive(Clone)]
 pub(in crate::app::api) struct DirectBaseline;
 
+#[cfg(feature = "mcp")]
+#[derive(Clone, Default)]
+pub(in crate::app::api) struct ExitCheck(
+    std::sync::Arc<std::sync::Mutex<[Option<std::net::IpAddr>; 2]>>,
+);
+#[cfg(feature = "mcp")]
+impl ExitCheck {
+    fn record(&self, proxy: bool, ip: std::net::IpAddr) {
+        if let Ok(mut pair) = self.0.lock() {
+            pair[usize::from(proxy)] = Some(ip);
+        }
+    }
+    pub(in crate::app::api) fn comparison(&self) -> Option<bool> {
+        let [a, b] = *self.0.lock().ok()?;
+        Some(a? == b?)
+    }
+}
 async fn compare(
+    #[cfg(feature = "mcp")] exit: Option<axum::Extension<ExitCheck>>,
     #[cfg(feature = "mcp")] baseline: Option<axum::Extension<DirectBaseline>>,
     State(state): State<Arc<Probes>>,
     body: Result<Json<Selection>, JsonRejection>,
@@ -450,6 +468,23 @@ async fn compare(
             let round =
                 transport::Round::new(&state, status, versions, target, service)
                     .await?;
+            #[cfg(feature = "mcp")]
+            let round = {
+                let mut active = round;
+                if let Some(axum::Extension(check)) = exit {
+                    if target != "www.cloudflare.com"
+                        || service.is_some()
+                        || nodes.len() != 1
+                        || request.chain.is_some()
+                        || request.selector.is_some()
+                    {
+                        return Err(StatusCode::UNPROCESSABLE_ENTITY);
+                    }
+                    active.local_destination = true;
+                    active.exit = Some(check);
+                }
+                active
+            };
             let start = Instant::now();
             let started_at_ms = chrono::Utc::now().timestamp_millis();
             lease.started();

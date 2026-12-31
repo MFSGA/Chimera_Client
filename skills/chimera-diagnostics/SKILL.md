@@ -21,3 +21,12 @@ description: Diagnose routing, DNS, node health and failures on a running local 
 2. 调用 `check_node_health`，传 `group_id` 和 `node_ids`。工具自动加入当前代理，最多比较三条代理路径。默认目标为 www.gstatic.com，可选 www.cloudflare.com。区分 DNS、TCP 建联和 TLS 验证。最快成功样本只反映该次延迟。
 3. 用相同授权和 `report_id` 调用 `get_diagnostic_report`。若 `comparisonCurrent` 为假，停止使用旧证据。用 `plan_node_switch` 提交该报告 ID 和通过验证的候选 `node_id`。向用户展示当前节点、候选、证据和回退 ID。切换须由用户在本机控制器执行，工具不会自动切换。
 4. 用户确认已切换一次后，用原报告与节点 ID 调用 `verify_node_switch`。仅当读回一致且新路径 TLS 通过，才报告复测通过。若路径未验证，说明如何在本机恢复原选择。报告两分钟失效。冷却、版本变化或授权失效时停止，不自动重复探测。
+
+## 逐项确认操作
+
+只有用户要求执行时才申请 `chimera:operate`。用 `prepare_action` 提交单个 action，例如 `{"action":{"kind":"set_mode","mode":"configured"}}`。提示用户本人核对本机 Controller 地址、具体影响和参数，在两分钟内打开 approvalUrl 确认。不要代用户提交表单、索取 secret 或把批准链接交给第三方。用 `action_status` 和 action_id 查询结果。超时、断开或结果未知时先读取当前状态。
+
+- 切换或修复还需 probe 授权。用上述报告和节点 ID 申请 select_proxy 或 repair_route。后者会复测并在失败时尝试回退。rollback_unverified 时请用户核对实际节点。
+- check_egress 会让 Cloudflare 看到直连与代理出口。仅在用户同意后使用。结果仅代表该站点。
+- dns_query、订阅刷新及健康检查可能外联。关闭连接和重置 DNS 无法撤销。执行前说明影响范围。
+- validate_config 仅接受脱敏片段。update_config 仅影响运行时日志等级与 IPv6。reload_config 读取当前文件，重载后重新连接核验。

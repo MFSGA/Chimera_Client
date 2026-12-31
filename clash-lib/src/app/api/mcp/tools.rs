@@ -1,4 +1,7 @@
-use super::active::Access;
+use super::{
+    actions::{Operator, Proposal, Receipt},
+    active::Access,
+};
 use axum::{
     Router,
     body::{Body, to_bytes},
@@ -17,6 +20,12 @@ use tower::ServiceExt;
 #[derive(Clone)]
 pub struct ChimeraMcp {
     pub api: Router,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ConfigInput {
+    payload: String,
 }
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
@@ -689,6 +698,65 @@ impl ChimeraMcp {
         Ok(CallToolResult::structured(super::insight::privacy_review(
             &state, &config,
         )))
+    }
+
+    #[tool(
+        description = "Validate a sanitized YAML snippet offline. Never supply secrets or subscription links.",
+        annotations(read_only_hint = true)
+    )]
+    async fn validate_config(
+        &self,
+        Parameters(input): Parameters<ConfigInput>,
+    ) -> ResultData {
+        if input.payload.len() > 65536 {
+            return Err(super::actions::error("Configuration too large"));
+        }
+        let result = super::actions::send(
+            self,
+            http::Method::POST,
+            "/configs/validate",
+            json!({"payload":input.payload}),
+        )
+        .await?;
+        let mut safe = summary(&result, &["valid", "validationScope"]);
+        safe["codes"] = json!(
+            result["errors"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|e| e["code"].as_str())
+                .take(32)
+                .collect::<Vec<_>>()
+        );
+        Ok(CallToolResult::structured(safe))
+    }
+
+    #[tool(
+        description = "Prepare one action for explicit human approval in the local controller. Never submit the form or ask for the secret. Does not execute the action.",
+        annotations(read_only_hint = false, destructive_hint = false)
+    )]
+    async fn prepare_action(
+        &self,
+        Parameters(input): Parameters<Proposal>,
+        ctx: RequestContext<RoleServer>,
+    ) -> ResultData {
+        Ok(CallToolResult::structured(
+            Operator::require(&ctx)?.prepare(self, input).await?,
+        ))
+    }
+
+    #[tool(
+        description = "Read the outcome of one locally approved action using its action_id. Do not retry uncertain changes.",
+        annotations(read_only_hint = true)
+    )]
+    async fn action_status(
+        &self,
+        Parameters(input): Parameters<Receipt>,
+        ctx: RequestContext<RoleServer>,
+    ) -> ResultData {
+        Ok(CallToolResult::structured(
+            Operator::require(&ctx)?.status(input)?,
+        ))
     }
 }
 
