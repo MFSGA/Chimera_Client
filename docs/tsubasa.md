@@ -2,7 +2,7 @@
 
 Chimera Client can send TCP streams and UDP datagrams over one authenticated
 Tsubasa session. Applications connect to the usual local proxy port. The
-outbound uses the [native Rust transport](https://github.com/MFSGA/tsubasa-rs/tree/507f7ccf84c5b2e5f3dd046e4e534403f071532e)
+outbound uses the [native Rust transport](https://github.com/MFSGA/tsubasa-rs/tree/6037231bf60d500acd0edd702965bd8e25e5a9fc)
 and needs a **Streams** server. The stand-alone fixed-target UDP relay uses a
 different application mode.
 
@@ -61,8 +61,8 @@ They exercise the example, stream half-close, UDP target checks, session
 reuse and network reset. Remove the proxy and omit the feature to roll back.
 
 The feature is optional and included by `--all-features`. The transport is
-distributed under [PolyForm Noncommercial 1.0.0](https://github.com/MFSGA/tsubasa-rs/blob/507f7ccf84c5b2e5f3dd046e4e534403f071532e/LICENSE).
-Include its license and [notice](https://github.com/MFSGA/tsubasa-rs/blob/507f7ccf84c5b2e5f3dd046e4e534403f071532e/NOTICE)
+distributed under [PolyForm Noncommercial 1.0.0](https://github.com/MFSGA/tsubasa-rs/blob/6037231bf60d500acd0edd702965bd8e25e5a9fc/LICENSE).
+Include its license and [notice](https://github.com/MFSGA/tsubasa-rs/blob/6037231bf60d500acd0edd702965bd8e25e5a9fc/NOTICE)
 when distributing a build that includes the transport.
 
 The native client schema is copied from the same transport revision.

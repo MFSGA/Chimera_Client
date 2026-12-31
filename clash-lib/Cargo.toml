@@ -9,7 +9,7 @@ license = { workspace = true }
 
 
 [dependencies]
-tsubasa-wire = { package = "tsubasa-wire-research", git = "https://github.com/MFSGA/tsubasa-rs.git", rev = "507f7ccf84c5b2e5f3dd046e4e534403f071532e", features = ["profiles"], optional = true }
+tsubasa-wire = { package = "tsubasa-wire-research", git = "https://github.com/MFSGA/tsubasa-rs.git", rev = "6037231bf60d500acd0edd702965bd8e25e5a9fc", features = ["profiles"], optional = true }
 zeroize = { version = "1", optional = true }
 rmcp = { version = "3.13", optional = true, default-features = false, features = ["macros", "server", "transport-streamable-http-server"] }
 schemars = { version = "1", optional = true }
