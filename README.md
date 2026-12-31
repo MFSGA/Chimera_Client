@@ -85,6 +85,7 @@ Chimera Client 是一个使用 Rust 重新实现 Clash 网络代理栈的客户�
 - VLESS + Reality + TCP
 - Trojan + TLS + WebSocket
 - Hysteria2
+- **[Tsubasa Streams](docs/tsubasa.md)** · 可选出站，支持 TCP 和 UDP 复用。启用 `tsubasa`，依赖采用非商业许可证。
 - SOCKS5 入站 / 出站
 - HTTP / Mixed 监听端口
 - TUN 模式

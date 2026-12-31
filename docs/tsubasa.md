@@ -1,0 +1,65 @@
+# Tsubasa Streams outbound
+
+Chimera Client can send TCP streams and UDP datagrams over one authenticated
+Tsubasa session. Applications connect to the usual local proxy port. The
+outbound uses the [native Rust transport](https://github.com/MFSGA/tsubasa-rs/tree/e9c6c704e2037f5f1ff821721dc65c82c99ed2cb)
+and needs a **Streams** server. The stand-alone fixed-target UDP relay uses a
+different application mode.
+
+## Try the loopback example
+
+1. Start a Streams listener on `127.0.0.1:15300`. Set a fresh password on both
+   sides. The [example](../examples/tsubasa.yaml) contains a public placeholder.
+2. In a development shell, build and check the headless client.
+
+   ```sh
+   cargo build --release --locked -p clash-rs --no-default-features --features mixed_port,aws-lc-rs-crypto,tsubasa
+   target/release/clash-rs -t -c "$PWD/examples/tsubasa.yaml"
+   target/release/clash-rs -c "$PWD/examples/tsubasa.yaml"
+   ```
+
+3. Select SOCKS5 at `127.0.0.1:1080` in the application. The example routes every
+   request to the listener. The server must authorize the final destination.
+
+The optional `tsubasa` feature is available on `clash-lib` and `clash-rs`.
+A build without it rejects the proxy and reports the missing feature. Check
+the running binary's capabilities before loading a subscription.
+
+## Configuration
+
+Each `proxies` entry follows the [Mihomo Alpha proxy object](https://github.com/MetaCubeX/mihomo/blob/b461ca187cddd6420d7a36da48a974db03155c73/adapter/outbound/tsubasa.go).
+Validate one entry with the [JSON Schema](../schemas/tsubasa-client.schema.json).
+It marks unsupported Mihomo fields with `not: {}` and explains the differences.
+The runtime also checks address and duration syntax, packet windows and MTU.
+
+| Option | Behavior |
+| --- | --- |
+| `name`, `type`, `server`, `port`, `password` | Required. Use `type: tsubasa` and a single UDP endpoint. |
+| `udp` | Off by default. Set to `true` to open one flow per destination. |
+| `paths`, `keepalive` | 1–16 sockets to the same endpoint, one by default. Keepalive defaults to 15 seconds. |
+| `mtu`, `window`, `policy`, `calibrate` | Native sizing with automatic policy. MTU is 508–2048 bytes. |
+| `cc` | Request inline datagrams when enabled. Reliable streams always use pacing. |
+
+Chimera resolves the server, applies socket protection, interface and Linux
+routing mark, and shares one dial for a given binding. A network reset closes
+the pooled session. Future requests redial. Interrupted application requests
+are never replayed. Connection chaining, alternate servers, custom FEC
+controls, outer look modes and a Tsubasa TUN device are outside this profile.
+
+## Verification and licensing
+
+The Rust reference at `624b4265` has no Tsubasa outbound. This extension uses
+the [Go relay at e06cc89](https://github.com/AFK-in-RL/tsubasa/tree/e06cc89237427763668f77b8517386c28983a465)
+and the Mihomo revision above for comparison. The headless binary passed
+TCP and UDP loopback exchanges through the Go, Rust and Mihomo listeners.
+Run the focused checks with
+`cargo test --locked -p clash-lib --no-default-features --features tsubasa --lib tsubasa`.
+They exercise the example, stream half-close, UDP target checks, session
+reuse and network reset. Remove the proxy and omit the feature to roll back.
+
+The feature is optional and included by `--all-features`. The transport is
+distributed under [PolyForm Noncommercial 1.0.0](https://github.com/MFSGA/tsubasa-rs/blob/e9c6c704e2037f5f1ff821721dc65c82c99ed2cb/LICENSE).
+Include its license and [notice](https://github.com/MFSGA/tsubasa-rs/blob/e9c6c704e2037f5f1ff821721dc65c82c99ed2cb/NOTICE)
+when distributing a build that includes the transport.
+
+Required Notice: Copyright 2026 AFK-in-RL (https://github.com/AFK-in-RL)

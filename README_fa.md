@@ -71,6 +71,7 @@ Chimera Client یک پروژهٔ کلاینتی بر پایهٔ Rust است که
 - VLESS + Reality + TCP
 - Trojan + TLS + WebSocket
 - Hysteria2
+- **[Tsubasa Streams](docs/tsubasa.md)** · خروجی اختیاری برای TCP و UDP با قابلیت `tsubasa`. کتابخانهٔ انتقال مجوز غیرتجاری دارد.
 - SOCKS5 inbound / outbound
 - HTTP / Mixed listening ports
 - حالت TUN

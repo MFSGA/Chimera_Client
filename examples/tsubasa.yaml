@@ -1,0 +1,23 @@
+# Replace the example password on both peers before use.
+socks-port: 1080
+allow-lan: false
+bind-address: 127.0.0.1
+mode: rule
+dns:
+  enable: false
+proxies:
+  - name: tsubasa-local
+    type: tsubasa
+    server: 127.0.0.1
+    port: 15300
+    password: replace-this-local-example
+    udp: true
+    keepalive: 15s
+    paths: 1
+    mtu: 1452
+    window: auto
+    policy: auto
+    calibrate: true
+    cc: false
+rules:
+  - MATCH,tsubasa-local

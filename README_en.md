@@ -85,6 +85,7 @@ This is a snapshot of the current repository implementation. Platform, Cargo fea
 - VLESS + Reality + TCP
 - Trojan + TLS + WebSocket
 - Hysteria2
+- **[Tsubasa Streams](docs/tsubasa.md)** · Optional TCP and UDP outbound. Enable `tsubasa`. The transport dependency has a noncommercial license.
 - SOCKS5 inbound / outbound
 - HTTP / Mixed listening ports
 - TUN mode
