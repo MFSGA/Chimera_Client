@@ -225,7 +225,8 @@ impl PacketIo for Flow {
         _: &mut Context<'_>,
         buf: &mut Vec<u8>,
     ) -> Poll<io::Result<()>> {
-        Poll::Ready(self.flow.send(buf))
+        // UDP may lose an oversized packet. Keep the association usable.
+        Poll::Ready(self.flow.send_if_fits(buf).map(|_| ()))
     }
 
     fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<UdpPacket>> {

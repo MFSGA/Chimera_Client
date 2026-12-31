@@ -2,7 +2,7 @@
 
 Chimera Client can send TCP streams and UDP datagrams over one authenticated
 Tsubasa session. Applications connect to the usual local proxy port. The
-outbound uses the [native Rust transport](https://github.com/MFSGA/tsubasa-rs/tree/e9c6c704e2037f5f1ff821721dc65c82c99ed2cb)
+outbound uses the [native Rust transport](https://github.com/MFSGA/tsubasa-rs/tree/507f7ccf84c5b2e5f3dd046e4e534403f071532e)
 and needs a **Streams** server. The stand-alone fixed-target UDP relay uses a
 different application mode.
 
@@ -42,7 +42,10 @@ The runtime also checks address and duration syntax, packet windows and MTU.
 
 Chimera resolves the server, applies socket protection, interface and Linux
 routing mark, and shares one dial for a given binding. A network reset closes
-the pooled session. Future requests redial. Interrupted application requests
+the pooled session. Future requests redial. Up to two nodes at a time can
+derive a key. This bounds concurrent Argon2 memory to 128 MiB across
+group health checks. Oversized UDP messages can be lost while the
+association remains usable. Interrupted application requests
 are never replayed. Connection chaining, alternate servers, custom FEC
 controls, outer look modes and a Tsubasa TUN device are outside this profile.
 
@@ -58,8 +61,11 @@ They exercise the example, stream half-close, UDP target checks, session
 reuse and network reset. Remove the proxy and omit the feature to roll back.
 
 The feature is optional and included by `--all-features`. The transport is
-distributed under [PolyForm Noncommercial 1.0.0](https://github.com/MFSGA/tsubasa-rs/blob/e9c6c704e2037f5f1ff821721dc65c82c99ed2cb/LICENSE).
-Include its license and [notice](https://github.com/MFSGA/tsubasa-rs/blob/e9c6c704e2037f5f1ff821721dc65c82c99ed2cb/NOTICE)
+distributed under [PolyForm Noncommercial 1.0.0](https://github.com/MFSGA/tsubasa-rs/blob/507f7ccf84c5b2e5f3dd046e4e534403f071532e/LICENSE).
+Include its license and [notice](https://github.com/MFSGA/tsubasa-rs/blob/507f7ccf84c5b2e5f3dd046e4e534403f071532e/NOTICE)
 when distributing a build that includes the transport.
+
+The native client schema is copied from the same transport revision.
+See the [original license terms](https://polyformproject.org/licenses/noncommercial/1.0.0).
 
 Required Notice: Copyright 2026 AFK-in-RL (https://github.com/AFK-in-RL)

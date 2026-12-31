@@ -82,6 +82,14 @@ async fn tcp_and_udp_share_one_binding_and_redial_after_reset() {
         stream.shutdown().await.unwrap();
         packets
             .send(UdpPacket::new(
+                vec![0x40; 4096],
+                SocksAddr::Ip(udp.source),
+                udp.destination.clone(),
+            ))
+            .await
+            .unwrap();
+        packets
+            .send(UdpPacket::new(
                 b"query".to_vec(),
                 SocksAddr::Ip(udp.source),
                 udp.destination.clone(),
