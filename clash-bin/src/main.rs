@@ -72,6 +72,15 @@ struct Cli {
     compatibility: bool,
 }
 
+impl Cli {
+    // Resolve before compatibility mode changes cwd. Do not canonicalize
+    // the final component: persistence must still reject symbolic links.
+    fn startup_file(&self) -> std::io::Result<PathBuf> {
+        let dir = self.directory.as_deref().unwrap_or(Path::new("."));
+        std::path::absolute(dir.join(&self.config))
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args()
         .map(|arg| match arg.as_str() {
@@ -91,13 +100,13 @@ fn main() {
         exit(0)
     }
 
-    let file = cli
-        .directory
-        .as_ref()
-        .unwrap_or(&std::env::current_dir().unwrap())
-        .join(cli.config)
-        .to_string_lossy()
-        .to_string();
+    let file = match cli.startup_file() {
+        Ok(path) => path.to_string_lossy().into_owned(),
+        Err(error) => {
+            eprintln!("Cannot resolve the startup configuration path: {error}");
+            exit(1);
+        }
+    };
 
     if !Path::new(&file).exists() {
         let default_config = "port: 7890";
@@ -200,6 +209,26 @@ fn main() {
 mod tests {
     use super::Cli;
     use clap::Parser;
+
+    #[test]
+    fn relative_startup_file_survives_compatibility_directory_change() {
+        let cli = Cli::try_parse_from([
+            "clash-rs",
+            "--compatibility",
+            "-d",
+            "profiles",
+            "-c",
+            "same.yaml",
+        ])
+        .unwrap();
+        let file = cli.startup_file().unwrap();
+        let changed_cwd = std::env::current_dir().unwrap().join("profiles");
+        assert_eq!(changed_cwd.join(&file), changed_cwd.join("same.yaml"));
+        assert_ne!(
+            changed_cwd.join(&file),
+            changed_cwd.join("profiles/same.yaml")
+        );
+    }
 
     #[test]
     fn compatibility_is_opt_in_with_both_flag_forms() {

@@ -99,6 +99,8 @@ fn stage(path: &Path, bytes: &[u8]) -> Result<tempfile::NamedTempFile> {
 }
 
 fn process(path: &Path, request: &Value) -> Result<Value> {
+    let absolute = std::path::absolute(path)?;
+    let path = absolute.as_path();
     let parent = path.parent().context("parent")?;
     let name = path.file_name().and_then(|n| n.to_str()).context("name")?;
     let journal = parent.join(format!(".{name}.chimera-versions.json"));
@@ -157,6 +159,11 @@ fn process(path: &Path, request: &Value) -> Result<Value> {
     }
     ensure!(request["expected"] == preview);
     let handle = File::open(path)?;
+    // Windows mandatory exclusive locks would also block the final read
+    // through a second handle. Shared locks allow reads but prevent writes.
+    #[cfg(windows)]
+    handle.try_lock_shared()?;
+    #[cfg(not(windows))]
     handle.try_lock()?;
     let meta = handle.metadata()?;
     ensure!(!meta.permissions().readonly());
@@ -247,6 +254,28 @@ mod tests {
         process(&path, &undo).unwrap();
         assert_eq!(read(&path).unwrap(), ORIGINAL);
         assert!(process(&path, &undo).is_err());
+    }
+
+    #[test]
+    fn bare_name_has_a_syncable_parent_and_restores_original() {
+        let mut tmp = tempfile::Builder::new()
+            .prefix(".chimera-test-")
+            .tempfile_in(".")
+            .unwrap();
+        tmp.write_all(ORIGINAL.as_bytes()).unwrap();
+        let name = Path::new(tmp.path().file_name().unwrap());
+        let journal = std::path::PathBuf::from(format!(
+            ".{}.chimera-versions.json",
+            name.to_str().unwrap()
+        ));
+        let mut save = json!({"action":{"kind":"persist_config","ipv6":true}});
+        save["expected"] = process(name, &save).unwrap();
+        let result = process(name, &save).unwrap();
+        let mut restore = json!({"action":{"kind":"restore_version","version_id":result["versionId"]}});
+        restore["expected"] = process(name, &restore).unwrap();
+        process(name, &restore).unwrap();
+        assert_eq!(read(name).unwrap(), ORIGINAL);
+        fs::remove_file(journal).unwrap();
     }
 
     #[test]

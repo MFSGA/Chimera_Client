@@ -1180,4 +1180,20 @@ python3 tools/mcp_codex_smoke.py "${CARGO_TARGET_DIR:-target}/debug/clash-rs"
 python3 tools/mcp_codex_smoke.py "${CARGO_TARGET_DIR:-target}/debug/clash-rs" --scenario
 ```
 
-51 项定向测试通过。Codex CLI 实际发现 32 个工具。默认脚本验证临时实例的保存、重启、历史查询、逐字节恢复及再次重启。交互模式由本次对话中的 AI 根据中文任务选择工具，每行传入 JSON，例如 `{"tool":"inspect_dns_privacy"}`。restart 和 finish 仅为测试命令。授权模拟器只在临时实例中批准固定场景的写操作。实测两条明文直连配置、无近期成功样本，未宣称泄漏。经两次重启验证 rule → global → rule，原文一致。这里没有启动第二个云端模型，不衡量其他模型自主选工具的成功率。公网、真实订阅、特权网络切换及跨平台验证仍待进行。
+52 项定向测试通过。Codex CLI 实际发现 32 个工具。默认脚本验证临时实例的保存、重启、历史查询、逐字节恢复及再次重启。交互模式由本次对话中的 AI 根据中文任务选择工具，每行传入 JSON，例如 `{"tool":"inspect_dns_privacy"}`。restart 和 finish 仅为测试命令。授权模拟器只在临时实例中批准固定场景的写操作。实测两条明文直连配置、无近期成功样本，未宣称泄漏。经两次重启验证 rule → global → rule，原文一致。这里没有启动第二个云端模型，不衡量其他模型自主选工具的成功率。公网、真实订阅、特权网络切换及跨平台验证仍待进行。
+
+
+独立审查指出相对目录与兼容模式组合会让启动路径在切换目录后被二次拼接。CLI 在更改工作目录前固定绝对路径，保留文件名处的符号链接检查。库调用传入裸文件名时也先解析父目录。补充同名路径和裸文件名保存、恢复回归。Windows 文件锁使用允许二次读取的共享锁，未在 Windows 上验证。
+
+另在 macOS 运行以下检查。
+
+```sh
+cargo test --offline --locked -p clash-rs --no-default-features --features mcp,aws-lc-rs-crypto --bin clash-rs
+cargo check --offline --locked -p clash-lib --no-default-features
+cargo clippy --offline --locked -p clash-lib --all-targets --all-features -- -D warnings
+cargo build --offline --locked -p clash-rs
+cargo fmt --all -- --check
+uv run --no-project --offline --with ruff ruff check tools/mcp_codex_smoke.py
+```
+
+CLI 两项测试通过。默认构建存在 macOS 调试版链接器的展开表大小警告。另在路径修复前通过三项 Controller 集成回归，命令与上节一致。
