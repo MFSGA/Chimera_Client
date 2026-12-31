@@ -367,3 +367,78 @@ async fn reload_with_stream(stream: &str, interval: u64) -> serde_json::Value {
     .expect("old controller kept streaming obsolete snapshots");
     first_json_message(api_port, &format!("/ws/{stream}?token=replacement")).await
 }
+
+/// Chimera subscribes on the Unix controller without a /ws prefix.
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn unix_metrics_upgrade_on_standard_and_prefixed_paths() {
+    use http_body_util::{BodyExt, Empty};
+    use hyper_util::rt::TokioIo;
+    use tokio::net::UnixStream;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("api.sock");
+    let config = format!(
+        "external-controller-ipc: {}\nmmdb: null\nmode: direct\nrules: ['MATCH,DIRECT']\n",
+        serde_json::to_string(&path).unwrap()
+    );
+    let _instance = ClashInstance::start(
+        Options {
+            config: Config::Str(config),
+            cwd: Some(dir.path().to_string_lossy().into_owned()),
+            rt: None,
+            log_file: None,
+            config_path: None,
+        },
+        vec![],
+    )
+    .unwrap();
+
+    let stream = UnixStream::connect(&path).await.unwrap();
+    let (mut client, connection) =
+        hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .unwrap();
+    tokio::spawn(connection);
+    let request = http::Request::get("/memory")
+        .header(http::header::HOST, "localhost")
+        .body(Empty::<bytes::Bytes>::new())
+        .unwrap();
+    let response = client.send_request(request).await.unwrap();
+    assert_eq!(response.status(), http::StatusCode::OK);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let snapshot: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert!(snapshot["inuse"].is_u64());
+
+    let check = async |route: &str, fields: &[&str]| {
+        let stream = UnixStream::connect(&path).await.unwrap();
+        let (mut socket, response) = tokio_tungstenite::client_async(
+            format!("ws://localhost{route}"),
+            stream,
+        )
+        .await
+        .unwrap_or_else(|err| panic!("{route} upgrade failed: {err}"));
+        assert_eq!(response.status(), http::StatusCode::SWITCHING_PROTOCOLS);
+        for _ in 0..2 {
+            let message = socket.next().await.unwrap().unwrap();
+            let frame: serde_json::Value =
+                serde_json::from_str(message.to_text().unwrap()).unwrap();
+            for field in fields {
+                assert!(frame[*field].is_u64(), "{route} missing {field}");
+            }
+        }
+    };
+    let memory = &["inuse", "oslimit"];
+    let traffic = &["up", "down", "upTotal", "downTotal"];
+    tokio::time::timeout(Duration::from_secs(8), async {
+        tokio::join!(
+            check("/memory", memory),
+            check("/ws/memory", memory),
+            check("/traffic", traffic),
+            check("/ws/traffic", traffic),
+        );
+    })
+    .await
+    .expect("timed out waiting for two Unix metric frames");
+}
