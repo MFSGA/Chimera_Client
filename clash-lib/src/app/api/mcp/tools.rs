@@ -759,6 +759,20 @@ impl ChimeraMcp {
     }
 
     #[tool(
+        description = "Prepare a locally confirmed undo of a verified mode or IPv6 change using its action_id within 120 seconds. Requires unchanged settings and the original grant.",
+        annotations(read_only_hint = false, destructive_hint = false)
+    )]
+    async fn prepare_restore(
+        &self,
+        Parameters(input): Parameters<Receipt>,
+        ctx: RequestContext<RoleServer>,
+    ) -> ResultData {
+        Ok(CallToolResult::structured(
+            Operator::require(&ctx)?.restore(self, input).await?,
+        ))
+    }
+
+    #[tool(
         description = "Read the outcome of one locally approved action using its action_id. Do not retry uncertain changes.",
         annotations(read_only_hint = true)
     )]

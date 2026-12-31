@@ -558,7 +558,9 @@ mod tests {
             } else {
                 "direct"
             };
-            Json(json!({"configuredMode":"rule","effectiveMode":mode}))
+            Json(
+                json!({"configuredMode":"rule","effectiveMode":mode,"overrideMode":if mode=="rule"{None}else{Some(mode)}}),
+            )
         };
         let update = move || async move {
             write.fetch_add(1, Ordering::SeqCst);

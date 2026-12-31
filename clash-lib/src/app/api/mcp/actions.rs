@@ -142,10 +142,60 @@ impl Operator {
         mcp: &ChimeraMcp,
         input: Proposal,
     ) -> Result<Value> {
-        let action = input.action;
+        self.plan(mcp, input.action, None).await
+    }
+
+    pub(super) async fn restore(
+        &self,
+        mcp: &ChimeraMcp,
+        receipt: Receipt,
+    ) -> Result<Value> {
+        let source = self
+            .shared
+            .actions
+            .lookup(parse(&receipt.action_id)?)
+            .filter(|t| {
+                t.grant == self.grant
+                    && t.base == self.base
+                    && t.result["status"] == "verified"
+            })
+            .ok_or_else(conflict)?;
+        let (action, expected) = match &source.action {
+            Action::SetMode { .. } => {
+                let mode = source.result["restore"]
+                    .as_str()
+                    .ok_or_else(conflict)?
+                    .to_owned();
+                (Action::SetMode { mode }, source.result["mode"].clone())
+            }
+            Action::UpdateConfig { .. } => {
+                let ipv6 = source.before["ipv6"].as_bool().ok_or_else(conflict)?;
+                (
+                    Action::UpdateConfig { ipv6 },
+                    source.result["settings"].clone(),
+                )
+            }
+            _ => return Err(conflict()),
+        };
+        self.plan(mcp, action, Some((source, expected))).await
+    }
+
+    async fn plan(
+        &self,
+        mcp: &ChimeraMcp,
+        action: Action,
+        restore: Option<(Ticket, Value)>,
+    ) -> Result<Value> {
         let snapshot = context(mcp).await?;
         let access = Access::new(self.shared.clone(), self.grant.clone());
         let before = action.inspect(mcp, &access, self.probe).await?;
+        if let Some((source, expected)) = restore
+            && (source.context != snapshot
+                || before != expected
+                || source.at.elapsed() >= TTL)
+        {
+            return Err(conflict());
+        }
         let key = Uuid::new_v4();
         let description = action.description();
         let result = json!({"actionId":key,"approvalUrl":format!("{}/mcp/actions/{key}",self.base),"status":"pending","expiresInSeconds":120,"effect":description,"before":before});
@@ -190,7 +240,23 @@ pub(super) async fn send(
     path: &str,
     payload: Value,
 ) -> Result<Value> {
-    let request = Request::builder()
+    send_checked(mcp, method, path, payload, None).await
+}
+
+async fn send_checked(
+    mcp: &ChimeraMcp,
+    method: Method,
+    path: &str,
+    payload: Value,
+    before: Option<&Value>,
+) -> Result<Value> {
+    let mut builder = Request::builder();
+    if let Some(value) = before {
+        builder = builder.extension(
+            crate::app::api::handlers::config::ExpectedSettings(value.clone()),
+        );
+    }
+    let request = builder
         .method(method)
         .uri(path)
         .header(header::CONTENT_TYPE, "application/json")
@@ -347,14 +413,28 @@ impl Action {
                 } else {
                     Method::PUT
                 };
-                send(mcp, method, "/configs/mode", json!({"mode":mode})).await?;
+                send_checked(
+                    mcp,
+                    method,
+                    "/configs/mode",
+                    json!({"mode":mode}),
+                    Some(before),
+                )
+                .await?;
                 let after = mcp.read("/configs/mode").await?;
                 let expected = if mode == "configured" {
                     before["configuredMode"].clone()
                 } else {
                     json!(mode)
                 };
-                if after["effectiveMode"] != expected {
+                let expected_override = if mode == "configured" {
+                    Value::Null
+                } else {
+                    json!(mode)
+                };
+                if after["effectiveMode"] != expected
+                    || after["overrideMode"] != expected_override
+                {
                     return Err(conflict());
                 }
                 Ok(
@@ -430,7 +510,14 @@ impl Action {
             }
             UpdateConfig { ipv6 } => {
                 let patch = json!({"ipv6":ipv6});
-                send(mcp, Method::PATCH, "/configs", patch.clone()).await?;
+                send_checked(
+                    mcp,
+                    Method::PATCH,
+                    "/configs",
+                    patch.clone(),
+                    Some(before),
+                )
+                .await?;
                 let after = mcp.read("/configs").await?;
                 if after["ipv6"] != *ipv6 {
                     return Err(conflict());

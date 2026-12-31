@@ -205,17 +205,59 @@ async fn get_mode(State(state): State<ConfigState>) -> Json<ModeView> {
     })
 }
 
+/// Internal precondition for a human-reviewed runtime change. Never read from HTTP headers.
+#[cfg(feature = "mcp")]
+#[derive(Clone)]
+pub(in crate::app::api) struct ExpectedSettings(
+    pub(in crate::app::api) serde_json::Value,
+);
+
 async fn put_mode(
     State(state): State<ConfigState>,
+    #[cfg(feature = "mcp")] expected: Option<axum::Extension<ExpectedSettings>>,
     Json(request): Json<ModeRequest>,
-) -> Json<ModeView> {
-    state.dispatcher.set_mode(request.mode).await;
-    get_mode(State(state)).await
+) -> Result<Json<ModeView>, StatusCode> {
+    change_mode(
+        state,
+        Some(request.mode),
+        #[cfg(feature = "mcp")]
+        expected,
+    )
+    .await
 }
 
-async fn clear_mode_override(State(state): State<ConfigState>) -> Json<ModeView> {
-    state.dispatcher.clear_mode_override().await;
-    get_mode(State(state)).await
+async fn clear_mode_override(
+    State(state): State<ConfigState>,
+    #[cfg(feature = "mcp")] expected: Option<axum::Extension<ExpectedSettings>>,
+) -> Result<Json<ModeView>, StatusCode> {
+    change_mode(
+        state,
+        None,
+        #[cfg(feature = "mcp")]
+        expected,
+    )
+    .await
+}
+
+async fn change_mode(
+    state: ConfigState,
+    mode: Option<def::RunMode>,
+    #[cfg(feature = "mcp")] expected: Option<axum::Extension<ExpectedSettings>>,
+) -> Result<Json<ModeView>, StatusCode> {
+    let _guard = state.patch_lock.lock().await;
+    #[cfg(feature = "mcp")]
+    if let Some(axum::Extension(ExpectedSettings(before))) = expected {
+        let current = get_mode(State(state.clone())).await.0;
+        if serde_json::to_value(current).ok().as_ref() != Some(&before) {
+            return Err(StatusCode::CONFLICT);
+        }
+    }
+    if let Some(value) = mode {
+        state.dispatcher.set_mode(value).await;
+    } else {
+        state.dispatcher.clear_mode_override().await;
+    }
+    Ok(get_mode(State(state.clone())).await)
 }
 
 #[derive(Deserialize)]
@@ -802,12 +844,19 @@ fn validate_ipv6_update(
 
 async fn patch_configs(
     State(state): State<ConfigState>,
+    #[cfg(feature = "mcp")] expected: Option<axum::Extension<ExpectedSettings>>,
     Json(payload): Json<PatchConfigRequest>,
 ) -> impl IntoResponse {
     // Serialize PATCH requests with each other and with TCP listener setup;
     // otherwise a startup PATCH can disable IPv6 after the bind policy was
     // read but before the IPv6 listener address is recorded.
     let _patch_guard = state.patch_lock.lock().await;
+    #[cfg(feature = "mcp")]
+    if let Some(axum::Extension(ExpectedSettings(before))) = expected
+        && before["ipv6"].as_bool() != Some(state.dns_resolver.ipv6())
+    {
+        return StatusCode::CONFLICT.into_response();
+    }
     let requested_bind_address = match payload.bind_address.as_deref() {
         Some(bind_address) => match bind_address.parse::<BindAddress>() {
             Ok(bind_address) => Some(bind_address),
