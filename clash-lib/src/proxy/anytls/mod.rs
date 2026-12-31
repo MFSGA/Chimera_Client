@@ -289,6 +289,12 @@ impl Handler {
                             cancel_a.cancel();
                             break;
                         }
+                        // The next application write may depend on the peer's reply.
+                        if let Err(err) = remote_write.flush().await {
+                            debug!("anytls {} flush PSH failed: {}", name_a, err);
+                            cancel_a.cancel();
+                            break;
+                        }
                     }
                 }
             }
@@ -841,6 +847,7 @@ mod tests {
         };
         let (client, mut server) = duplex(65536);
 
+        let client = tokio::io::BufWriter::new(client);
         let mut app = h.open_anytls_stream(Box::new(client), &sess).await.unwrap();
 
         // Drain the initial handshake bytes from server side.
@@ -850,6 +857,18 @@ mod tests {
         read_frame_raw(&mut server).await; // SETTINGS
         read_frame_raw(&mut server).await; // SYN
         read_frame_raw(&mut server).await; // PSH (dest)
+
+        // A peer waiting for the full request cannot reply until the last
+        // buffered PSH reaches it, while the application keeps its write half open.
+        app.write_all(b"request").await.unwrap();
+        let (cmd, id, data) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            read_frame_raw(&mut server),
+        )
+        .await
+        .expect("buffered request stalled before the response");
+        assert_eq!((cmd, id), (CMD_PSH, STREAM_ID));
+        assert_eq!(data, b"request");
 
         // Send a PSH frame from server → client; verify app stream receives it.
         let payload = b"response data";
