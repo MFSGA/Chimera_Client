@@ -205,6 +205,71 @@ mod tests {
         )
     }
 
+    #[tokio::test]
+    async fn shared_tools_keep_instances_and_probe_grants_separate() {
+        async fn exercise(phase: &'static str, probe: bool) -> Vec<String> {
+            let dir = tempfile::tempdir().unwrap();
+            // Missing instanceId deliberately stops authorized probes before any I/O.
+            let api = Router::new().route(
+                "/diagnostics",
+                get(move || async move { Json(json!({"phase":phase})) }),
+            );
+            let app = attach(
+                Router::new(),
+                api,
+                dir.path().to_str().unwrap(),
+                Some("fixture".into()),
+                CancellationToken::new(),
+            )
+            .unwrap();
+            let token = connect(&app, probe, probe).await;
+            let rpc = async |method: &str, params: Value| {
+                let body =
+                    json!({"jsonrpc":"2.0","id":1,"method":method,"params":params});
+                let (status, _, data) =
+                    send(&app, "POST", "/mcp", &token, body.to_string()).await;
+                assert_eq!(status, 200);
+                data
+            };
+            let list = rpc("tools/list", json!({})).await;
+            let data = list
+                .lines()
+                .find_map(|line| line.strip_prefix("data:"))
+                .unwrap_or(&list);
+            let value: Value = serde_json::from_str(data).unwrap();
+            let mut names = value["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["name"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>();
+            names.sort();
+            assert!(names.iter().any(|n| n == "list_probe_options"));
+            for _ in 0..2 {
+                let status =
+                    rpc("tools/call", json!({"name":"get_status","arguments":{}}))
+                        .await;
+                assert!(status.contains(phase));
+                let result = rpc(
+                    "tools/call",
+                    json!({"name":"list_probe_options","arguments":{}}),
+                )
+                .await;
+                assert!(result.contains(if probe {
+                    "Diagnostic unavailable"
+                } else {
+                    "chimera:probe"
+                }));
+            }
+            names
+        }
+        let (read, probe) = tokio::join!(
+            exercise("read-instance", false),
+            exercise("probe-instance", true)
+        );
+        assert_eq!(read, probe);
+    }
+
     pub(super) async fn connect(
         app: &Router,
         request_probe: bool,

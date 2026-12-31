@@ -692,7 +692,12 @@ impl ChimeraMcp {
     }
 }
 
-#[tool_handler]
+// Share only tool definitions. The service and OAuth grant come from each request.
+static SHARED_TOOLS: std::sync::LazyLock<
+    rmcp::handler::server::router::tool::ToolRouter<ChimeraMcp>,
+> = std::sync::LazyLock::new(ChimeraMcp::tool_router);
+
+#[tool_handler(router = SHARED_TOOLS)]
 impl ServerHandler for ChimeraMcp {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
