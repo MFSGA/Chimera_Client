@@ -8,6 +8,12 @@ pins pnpm for CI and Nix, while `pnpm-lock.yaml` pins the complete dependency gr
 Use a version manager that reads `.node-version`, or enter the repository's
 `nix develop` shell for the matching local Node.js and pnpm versions.
 
+The Dashboard uses TypeScript 7 for the editor, `pnpm typecheck` and
+`pnpm build`. Oxlint checks the repository with the React Hooks plugin
+registered as `hooks`. ESLint remains a peer dependency of that plugin.
+The lint and build commands do not require the TypeScript 6 API.
+Run `pnpm test` for the Node test suite.
+
 ## Stack
 
 - **Vite** + **React 19** + **TypeScript**

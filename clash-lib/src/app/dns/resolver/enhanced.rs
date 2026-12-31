@@ -7191,12 +7191,18 @@ mod tests {
                 public_response.add_answer(rr::Record::from_rdata(
                     name.clone(),
                     300,
-                    rr::RData::TXT(rr::rdata::TXT::new(vec!["public".into()])),
+                    rr::RData::TXT(
+                        rr::rdata::TXT::try_new(std::iter::once(&b"public"[..]))
+                            .unwrap(),
+                    ),
                 ));
                 node_response.add_answer(rr::Record::from_rdata(
                     name,
                     300,
-                    rr::RData::TXT(rr::rdata::TXT::new(vec!["dedicated".into()])),
+                    rr::RData::TXT(
+                        rr::rdata::TXT::try_new(std::iter::once(&b"dedicated"[..]))
+                            .unwrap(),
+                    ),
                 ));
             }
             let mut resolver = EnhancedResolver::from_clients(
