@@ -175,12 +175,12 @@ cfb-mode = { version = "0.9", optional = true }
 const-fnv1a-hash = { version = "1", optional = true }
 crc32fast = { version = "1", optional = true }
 wind-tuic = { version = "=0.2.2", optional = true, default-features = false, features = ["client", "quinn"] }
-wind-core = { version = "=0.2.2", optional = true, default-features = false }
+wind-core = { version = "=0.5.0", optional = true, default-features = false }
 wind-quic = { version = "=0.2.2", optional = true, default-features = false, features = ["quinn"] }
 wind-quinn = { package = "wind-quinn", version = "=0.1.0-0ebaf7e.1", optional = true, default-features = false, features = ["runtime-tokio"] }
 wind-quinn-proto = { package = "wind-quinn-proto", version = "=0.1.0-0ebaf7e.1", optional = true, default-features = false }
 aes-gcm = { version = "0.11", optional = true }
-wind-naive = { version = "=0.2.2", optional = true, default-features = false }
+wind-naive = { version = "=0.5.0", optional = true, default-features = false }
 russh = { version = "0.67.1", default-features = false, features = [
     "aws-lc-rs",
     "cipher-aes-ctr",
@@ -195,7 +195,7 @@ russh = { version = "0.67.1", default-features = false, features = [
 dirs = { version = "7.0", optional = true }
 totp-rs = { version = "6", features = ["serde"], optional = true }
 ssh-key = { optional = true, version = "0.7", features = ["std"] }
-shadowquic = { version = "0.4.13", optional = true, default-features = false, features = ["aws-lc-rs"] }
+shadowquic = { version = "0.5.0", optional = true, default-features = false, features = ["aws-lc-rs"] }
 rustls-jls = { version = "1.3", optional = true, default-features = false }
 tailscale = { version = "0.8.1", optional = true }
 arti-client = { version = "0.49", optional = true, default-features = false, features = ["tokio", "rustls", "static-sqlite"] }
@@ -315,7 +315,7 @@ vless-encryption = [
 
 dashboard = ["dep:rust-embed"]
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62", features = [
+windows = { version = "0.101", features = [
     "Win32_Networking_WinSock",
     "Win32_Foundation",
     "Win32_NetworkManagement_Rras",
@@ -340,7 +340,7 @@ rand_chacha = "0.10"
 tracing-test = "0.2"
 eyre = "0.6"
 wind-tuic = { version = "=0.2.2", default-features = false, features = ["server", "client", "quinn"] }
-wind-base = "=0.2.2"
+wind-base = "=0.5.0"
 bollard = "0.22"
 rcgen = "0.14"
 mockall = "0.15.0"
