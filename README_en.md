@@ -140,7 +140,7 @@ The project uses Cargo features to control optional functionality. Common featur
 - `aws-lc-rs`, `ring`: choose the underlying crypto provider.
 - `tproxy`, `redir`: transparent proxy related features.
 
-`clash-bin` enables `standard` and `aws-lc-rs` by default. The `standard` feature pulls in `trojan`, `ws`, `tls`, `hysteria`, `reality`, `port`, `tun`, and other core capabilities.
+`clash-bin` enables `standard`, `aws-lc-rs`, `dashboard` and `mcp` by default. The local read-only MCP endpoint stays off until configured. The `standard` feature pulls in `trojan`, `ws`, `tls`, `hysteria`, `reality`, `port`, `tun`, and other core capabilities.
 
 ## Development Commands
 

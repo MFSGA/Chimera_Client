@@ -32,6 +32,8 @@ def main() -> int:
     # clash-lib feature. Feature aliases (standard, plus, perf) are deliberately
     # aggregations and are checked for valid feature references below.
     errors = []
+    if "mcp" not in cli["default"] or "clash-lib/mcp" not in cli.get("mcp", []):
+        errors.append("Default release builds must include CLI mcp and forward clash-lib/mcp")
     for feature, deps in sorted(cli.items()):
         if feature != "default" and feature in lib and f"clash-lib/{feature}" not in deps:
             errors.append(f"CLI feature {feature!r} does not forward clash-lib/{feature}")

@@ -24,7 +24,7 @@ run "CLI Hysteria performance" \
 run "CLI REALITY performance" \
   cargo check -p clash-rs --no-default-features \
     --features reality-perf --locked
-run "CLI default with embedded Dashboard" \
+run "CLI default with embedded Dashboard and MCP" \
   cargo check -p clash-rs --locked
 run "CLI plus with dynamic Naive without Dashboard" \
   cargo check -p clash-rs --no-default-features \

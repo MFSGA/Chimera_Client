@@ -124,7 +124,7 @@ cargo run -p clash-rs -- --version
 - `aws-lc-rs`, `ring`: выбирают криптографический provider.
 - `tproxy`, `redir`: возможности, связанные с прозрачным проксированием.
 
-По умолчанию `clash-bin` включает `standard` и `aws-lc-rs`. Feature `standard` включает `trojan`, `ws`, `tls`, `hysteria`, `reality`, `port`, `tun` и другие ключевые возможности.
+По умолчанию `clash-bin` включает `standard`, `aws-lc-rs`, `dashboard` и `mcp`. Локальный сервис MCP доступен только для чтения и по умолчанию выключен. Feature `standard` включает `trojan`, `ws`, `tls`, `hysteria`, `reality`, `port`, `tun` и другие ключевые возможности.
 
 ## Команды разработки
 

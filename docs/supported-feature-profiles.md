@@ -9,7 +9,7 @@ configuration.
 
 | Profile | Command | Behavior and boundary |
 | --- | --- | --- |
-| CLI default | `cargo build -p clash-rs --locked` | Enables `standard`, `aws-lc-rs`, and `dashboard`; embeds the separately built `clash-dashboard/dist/` assets. |
+| CLI default | `cargo build -p clash-rs --locked` | Includes `standard`, `aws-lc-rs`, `dashboard` and `mcp`. The MCP endpoint stays off until configured. Dashboard assets must be built first. |
 | CLI standard, headless | `cargo build -p clash-rs --no-default-features --features standard,aws-lc-rs --locked` | Enables the standard protocol and listener bundle with AWS-LC, without embedding the Dashboard or requiring Node.js. |
 | CLI plus | `cargo build -p clash-rs --features plus --locked` | Adds Tor (`onion`) and WebAssembly proxy plugins (`plugin`) to `standard`. |
 | CLI Naive | `cargo build -p clash-rs --features naive --locked` | Adds Naive with a dynamically loaded Cronet library. Configure `cronet-lib-path` on the local node when needed. |
@@ -115,7 +115,7 @@ completed TLS handshake selected ML-KEM.
 2. `clash-lib` defaults to verify the library's declared default feature set.
 3. `clash-rs --no-default-features --features standard,aws-lc-rs` to verify the
    headless client profile.
-4. `clash-rs` defaults to verify the Dashboard-enabled client and embedded
+4. `clash-rs` defaults to verify the MCP and Dashboard features and embedded
    asset path.
 5. `clash-rs --no-default-features --features hysteria-perf` to verify the
    minimal Hysteria client profile without DNS DoH3.
