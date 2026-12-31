@@ -264,6 +264,33 @@ impl OutboundManager {
     }
 
     #[cfg(feature = "mcp")]
+    pub(crate) async fn diagnostic_group(
+        &self,
+        key: Uuid,
+    ) -> Option<AnyOutboundHandler> {
+        self.registry
+            .read()
+            .await
+            .iter()
+            .find(|(name, handler)| {
+                handler.try_as_group_handler().is_some()
+                    && Uuid::new_v5(&Uuid::NAMESPACE_OID, name.as_bytes()) == key
+            })
+            .map(|(_, handler)| handler.clone())
+    }
+
+    #[cfg(feature = "mcp")]
+    pub(crate) async fn diagnostic_scores<'a>(
+        &self,
+        members: &'a [AnyOutboundHandler],
+    ) -> Vec<crate::proxy::group::smart::policy::Candidate<'a>> {
+        self.proxy_manager
+            .smart_candidates(members, &None)
+            .await
+            .members
+    }
+
+    #[cfg(feature = "mcp")]
     pub(crate) async fn cached_health(
         &self,
         name: &str,

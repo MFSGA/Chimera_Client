@@ -1070,3 +1070,14 @@ mcp: true
 - `cargo test --offline --locked -p clash-lib --features mcp --lib -- app::remote_content_manager::providers::rule_provider::provider::tests --test-threads=2`，12 项。
 - `cargo check --offline --locked -p clash-lib --no-default-features` 和 `cargo check --offline --locked -p clash-lib --features mcp`。
 - `cargo clippy --offline --locked -p clash-lib --all-targets --all-features -- -D warnings` 和 `cargo fmt --all -- --check`。
+
+### MCP 只读诊断第三批
+
+基线为 `4b561406`。沿用 clash-rs `54577e31` 的模式分派和会话预览思路，参考 meow-rs `387a890e` 的组成员及真实连接路径展示。第三批三个工具都要求本机 OAuth 只读权限。不主动测速、切换、更新订阅或解析域名。
+
+- 用 `explain_route` 预览给定 `target` 的选路。可选 `network` 为 tcp 或 udp，默认 tcp。域名可附带已知的 `resolved_ip`。沿用编译规则索引和匹配顺序，报告零基索引、规则类型、是否约束接口以及出站链。缺少必要的 IP 或进程证据时在首条不确定的规则停止。未命中规则时按内核的隐式 MATCH 目标查找，找不到出站会明确报告。
+- 路径中的手动选择、Fallback 和 URLTest 读取当前预览。Smart 返回预测成员 ID、评分依据和容差信息。Relay 最多展示 16 个配置成员。遇到依赖真实请求的动态组会停下，避免推进轮询。模拟源为未指定地址、端口 0，未还原入站覆盖、来源、进程或 fake-IP 映射。预览不能证明接口可用、UDP 可用或实际连接成功。结果只代表查询时的配置和状态。
+- 从 `list_connection_failures` 取得 `instanceId` 与 `flowId`，传给 `diagnose_failure` 的 `instance_id`、`flow_id`。复用内核对该连接的类型化归因、证据可信度及有限历史中的相似尝试。跨版本、证据冲突和后来成功会改变下一步建议。过期或跨实例请重新读取列表，不从其他连接的 DNS 状态推断原因。
+- 用 `list_proxies` 或预览中的组 ID 调用 `recommend_backup`，传入 `group_id`。仅提供 TCP 建议。手动组使用当前网络缓存，排除当前节点，复核成员与选择修订。Smart 可附带 `target` 使用站点学习，排除预测首选和仍在故障惩罚期的成员，沿用 Smart 排序和最多 128 个候选的预览上限。两类都排除嵌套组、直连、拒绝、无可用测量的成员。证据不足时 `backup` 为空。名称关联的缓存可能受同名节点影响，建议不能证明目标可达，也不会触发切换。
+
+本机执行 `cargo test --offline --locked -p clash-lib --features mcp --lib -- mcp app::dispatcher::attribution:: proxy::group::smart:: app::router::execution:: --test-threads=2`，103 项通过。`cargo check --offline --locked -p clash-lib --no-default-features`、`cargo clippy --offline --locked -p clash-lib --all-targets --all-features -- -D warnings`、`cargo fmt --all -- --check` 通过。尚待实际客户端、真实订阅和跨平台流量验证。下步可用受控流量比对预览和真实建联记录。

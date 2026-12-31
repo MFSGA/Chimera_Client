@@ -1,5 +1,6 @@
 // Adapted from clash-rs (624b4265), Apache-2.0.
 //! Opt-in read-only MCP. Only merged into the authenticated TCP controller.
+mod insight;
 pub(super) mod inventory;
 mod oauth;
 mod providers;
@@ -213,8 +214,15 @@ mod tests {
         let rules = || async { Json(json!({"rules":[],"total":0})) };
         let diagnostics =
             || async { Json(json!({"phase":"ready","secret":"private-fixture"})) };
+        let flow = || async {
+            Json(json!({
+                "attribution":{"cause":"dnsTimeout","certainty":"observed","current":true},
+                "lifecycle":{"host":"private-fixture"}
+            }))
+        };
         let api = super::providers::fixture(dir.path())
             .await
+            .route("/flows/{id}", get(flow))
             .route("/configs", get(config))
             .route("/__mcp/fallback", get(fallback))
             .route("/__mcp/rules", get(rules))
@@ -287,10 +295,48 @@ mod tests {
             "list_proxy_providers",
             "list_rule_providers",
             "match_rule_provider",
+            "explain_route",
+            "diagnose_failure",
+            "recommend_backup",
         ] {
             assert!(data.contains(name), "{data}");
         }
         for (name, args, expected) in [
+            (
+                "explain_route",
+                json!({"target":"example.test"}),
+                "DomainSuffix",
+            ),
+            (
+                "explain_route",
+                json!({"target":"other.test","network":"tcp"}),
+                "ip_required",
+            ),
+            (
+                "explain_route",
+                json!({"target":"example.test","network":"bad"}),
+                "Expected tcp",
+            ),
+            (
+                "diagnose_failure",
+                json!({"instance_id":uuid::Uuid::nil(),"flow_id":uuid::Uuid::nil()}),
+                "inspect_dns_health",
+            ),
+            (
+                "recommend_backup",
+                json!({"group_id":super::providers::id("GLOBAL")}),
+                "insufficient_evidence",
+            ),
+            (
+                "explain_route",
+                json!({"target":"other.test","resolved_ip":"192.0.2.8"}),
+                "IPCIDR",
+            ),
+            (
+                "explain_route",
+                json!({"target":"192.0.2.1","resolved_ip":"192.0.2.8"}),
+                "requires a domain",
+            ),
             ("list_proxies", json!({"limit":1}), "lastDelay"),
             ("list_proxy_providers", json!({}), "vehicleType"),
             ("list_rule_providers", json!({}), "behavior"),

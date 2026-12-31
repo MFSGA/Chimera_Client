@@ -164,6 +164,13 @@ pub struct RuleSnapshot {
     pub interface: Option<String>,
 }
 
+#[cfg(feature = "mcp")]
+pub(crate) enum RoutePreview<'a> {
+    Matched(usize, &'a dyn RuleMatcher),
+    Incomplete(usize, &'static str),
+    Implicit,
+}
+
 impl Router {
     pub async fn new(
         rules: Vec<RuleType>,
@@ -414,6 +421,11 @@ impl Router {
 
     pub(crate) fn rule_plan_summary(&self) -> RulePlanSummary {
         self.execution.compiled.summary
+    }
+
+    #[cfg(feature = "mcp")]
+    pub(crate) fn preview_route(&self, session: &mut Session) -> RoutePreview<'_> {
+        self.execution.preview(session)
     }
 
     #[cfg(feature = "mcp")]

@@ -66,6 +66,38 @@ impl RuleExecution {
             .collect()
     }
 
+    // Use the dispatcher's compiled ordering but stop at missing evidence.
+    // Do not run the live DNS, process lookup or route logging paths.
+    #[cfg(feature = "mcp")]
+    pub(super) fn preview(&self, sess: &mut Session) -> super::RoutePreview<'_> {
+        use super::RoutePreview;
+        self.populate_geo(sess);
+        let hit = self.compiled.domain_hit(sess);
+        let stop = hit.unwrap_or(self.rules.len());
+        for slot in &self.compiled.slots {
+            let i = slot.rule_index;
+            if i >= stop {
+                break;
+            }
+            let mut process = false;
+            let matched =
+                slot.evaluate(&self.rules, sess, true, &mut |_| process = true);
+            if process {
+                return RoutePreview::Incomplete(i, "process_required");
+            }
+            match matched {
+                None => return RoutePreview::Incomplete(i, "ip_required"),
+                Some(true) => {
+                    return RoutePreview::Matched(i, self.rules[i].as_ref());
+                }
+                Some(false) => {}
+            }
+        }
+        hit.map_or(RoutePreview::Implicit, |i| {
+            RoutePreview::Matched(i, self.rules[i].as_ref())
+        })
+    }
+
     pub(super) async fn match_route(
         &self,
         sess: &mut Session,

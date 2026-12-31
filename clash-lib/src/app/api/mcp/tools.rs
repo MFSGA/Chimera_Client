@@ -100,6 +100,48 @@ struct MatchInput {
     target: String,
 }
 
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct RouteInput {
+    /// ASCII host or IP, with optional port. Defaults to 443.
+    target: String,
+    /// tcp (default) or udp.
+    network: Option<String>,
+    /// Optional known IP for a domain. Never resolved by this tool.
+    resolved_ip: Option<String>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct BackupInput {
+    /// Group UUID from list_proxies or explain_route.
+    group_id: String,
+    /// Optional TCP destination for Smart site learning.
+    target: Option<String>,
+}
+
+fn target_query(target: &str) -> Result<String, ErrorData> {
+    let addr = super::providers::destination(target)
+        .ok_or_else(|| ErrorData::invalid_params("Invalid host or port", None))?;
+    Ok(url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("target", &addr.to_string())
+        .finish())
+}
+
+impl Connection {
+    fn path(&self) -> Result<String, ErrorData> {
+        let parse = |s: &str| {
+            uuid::Uuid::parse_str(s)
+                .map_err(|_| ErrorData::invalid_params("Expected UUID", None))
+        };
+        Ok(format!(
+            "/flows/{}?instanceId={}",
+            parse(&self.flow_id)?,
+            parse(&self.instance_id)?
+        ))
+    }
+}
+
 #[tool_router]
 impl ChimeraMcp {
     pub(super) async fn read(&self, path: &str) -> Result<Value, ErrorData> {
@@ -224,15 +266,7 @@ impl ChimeraMcp {
         &self,
         Parameters(input): Parameters<Connection>,
     ) -> ResultData {
-        let parse = |s: &str| {
-            uuid::Uuid::parse_str(s)
-                .map_err(|_| ErrorData::invalid_params("Expected UUID", None))
-        };
-        let path = format!(
-            "/flows/{}?instanceId={}",
-            parse(&input.flow_id)?,
-            parse(&input.instance_id)?
-        );
+        let path = input.path()?;
         let v = self.read(&path).await?;
         Ok(CallToolResult::structured(summary(
             &v,
@@ -387,15 +421,83 @@ impl ChimeraMcp {
         Parameters(input): Parameters<MatchInput>,
     ) -> ResultData {
         let id = provider_key(&input.provider_id)?;
-        let target =
-            super::providers::destination(&input.target).ok_or_else(|| {
-                ErrorData::invalid_params("Invalid host or port", None)
-            })?;
-        let query = url::form_urlencoded::Serializer::new(String::new())
-            .append_pair("target", &target.to_string())
-            .finish();
+        let query = target_query(&input.target)?;
         Ok(CallToolResult::structured(
             self.read(&format!("/__mcp/match/{id}?{query}")).await?,
+        ))
+    }
+
+    #[tool(
+        description = "Preview routing offline for a synthetic destination, without DNS, process lookup or real traffic. Source, inbound overrides and fake IP mappings are not reconstructed.",
+        annotations(read_only_hint = true)
+    )]
+    async fn explain_route(
+        &self,
+        Parameters(input): Parameters<RouteInput>,
+    ) -> ResultData {
+        let network = input.network.as_deref().unwrap_or("tcp");
+        if !matches!(network, "tcp" | "udp") {
+            return Err(ErrorData::invalid_params("Expected tcp or udp", None));
+        }
+        let mut query = target_query(&input.target)?;
+        if let Some(value) = input.resolved_ip {
+            let ip = value.parse::<std::net::IpAddr>().map_err(|_| {
+                ErrorData::invalid_params("Invalid resolved IP", None)
+            })?;
+            if !super::providers::destination(&input.target)
+                .is_some_and(|addr| addr.is_domain())
+            {
+                return Err(ErrorData::invalid_params(
+                    "resolved_ip requires a domain",
+                    None,
+                ));
+            }
+            query.push_str(&format!("&resolved_ip={ip}"));
+        }
+        let config = self.read("/configs").await?;
+        let mode = config["mode"]
+            .as_str()
+            .filter(|s| matches!(*s, "direct" | "global" | "rule"))
+            .ok_or_else(|| {
+                ErrorData::internal_error("Routing mode unavailable", None)
+            })?;
+        Ok(CallToolResult::structured(
+            self.read(&format!(
+                "/__mcp/route?{query}&mode={mode}&network={network}"
+            ))
+            .await?,
+        ))
+    }
+
+    #[tool(
+        description = "Explain a recorded failure with its typed evidence, confidence, later recovery and next diagnostic step. Use IDs from list_connection_failures.",
+        annotations(read_only_hint = true)
+    )]
+    async fn diagnose_failure(
+        &self,
+        Parameters(input): Parameters<Connection>,
+    ) -> ResultData {
+        let flow = self.read(&input.path()?).await?;
+        Ok(CallToolResult::structured(super::insight::diagnosis(&flow)))
+    }
+
+    #[tool(
+        description = "Suggest a measured TCP alternative in a Smart or manual group. Never switches nodes. Smart excludes the predicted winner, manual excludes current selection. Group-wide evidence does not prove target reachability.",
+        annotations(read_only_hint = true)
+    )]
+    async fn recommend_backup(
+        &self,
+        Parameters(input): Parameters<BackupInput>,
+    ) -> ResultData {
+        let key = provider_key(&input.group_id)?;
+        let query = input
+            .target
+            .as_deref()
+            .map(target_query)
+            .transpose()?
+            .unwrap_or_default();
+        Ok(CallToolResult::structured(
+            self.read(&format!("/__mcp/backup/{key}?{query}")).await?,
         ))
     }
 }

@@ -35,7 +35,7 @@ struct Target {
     target: String,
 }
 
-fn id(name: &str) -> Uuid {
+pub(super) fn id(name: &str) -> Uuid {
     Uuid::new_v5(&Uuid::NAMESPACE_OID, name.as_bytes())
 }
 
@@ -108,6 +108,7 @@ pub(super) fn routes(
     outbound: ThreadSafeOutboundManager,
     router: ThreadSafeRouter,
 ) -> Router {
+    let insight = super::insight::routes(outbound.clone(), router.clone());
     let nodes = outbound.clone();
     let proxies = move |Query(page): Query<Window>| async move {
         let (total, entries) = if let Some(key) = page.provider_id {
@@ -170,7 +171,7 @@ pub(super) fn routes(
             .ok_or(StatusCode::NOT_FOUND)?;
         Ok::<_, StatusCode>(Json(explain(provider, target)))
     };
-    Router::new()
+    insight
         .route("/__mcp/proxies", get(proxies))
         .route("/__mcp/proxy-providers", get(proxy_providers))
         .route("/__mcp/rule-providers", get(rule_providers))
@@ -212,8 +213,20 @@ pub(super) async fn fixture(dir: &std::path::Path) -> Router {
             inline_rules: vec!["+.example.test".to_owned()],
         }),
     )]);
+    let rules = [
+        "DOMAIN-SUFFIX,example.test,GLOBAL",
+        "NETWORK,UDP,DIRECT",
+        "IP-CIDR,192.0.2.0/24,DIRECT",
+        "PROCESS-NAME,browser,DIRECT",
+        "MATCH,REJECT",
+    ]
+    .into_iter()
+    .map(|line| {
+        crate::config::internal::rule::RuleType::try_from(line.to_owned()).unwrap()
+    })
+    .collect();
     let router = router::Router::new_with_dns_rule_sets(
-        vec![],
+        rules,
         map,
         dns,
         None,
