@@ -1100,3 +1100,15 @@ mcp: true
 本机执行 `cargo test --offline --locked -p clash-lib --features mcp --lib -- mcp app::api::handlers::probes:: app::dispatcher::attribution:: --test-threads=2`，42 项通过。OAuth 与 MCP 联调使用进程内模拟探测结果。另通过 `cargo check --offline --locked -p clash-lib --no-default-features`、`cargo clippy --offline --locked -p clash-lib --all-targets --all-features -- -D warnings`、`cargo fmt --all -- --check`。未运行真实公网诊断、外部 Agent 或跨平台验证。
 
 独立复核发现从 DIRECT 切到代理后的单成员复测被普通组比较拒绝。复测改为复用内置直连对照，仅在进程内校验原报告和切换修订后传递标志。外部 HTTP 和普通首次比较仍拒绝只测当前代理。新增两个回归，同一组定向测试共 44 项通过。另以 GitHub API 核对两个参考 SHA 与当时各自默认分支头一致，未移动子模块指针。
+
+### v0.35.0 候选验证
+
+以 origin/master e24be08a 为基线重放至 a4f50e7c 对应的两批功能，保留 26 个工具。
+参考锁定版本 clash-rs 624b4265、meow-rs 058db74f。clash-rs 使用默认
+`#[tool_handler]`，此处改用 LazyLock 复用工具定义，服务实例、授权和响应仍按请求处理。
+未引入后续操作审批、写盘及版本恢复。回退缓存时可独立撤销 perf(mcp) 提交。
+
+- `cargo test --offline --locked -p clash-lib --features mcp --lib -- mcp app::api::handlers::probes:: app::dispatcher::attribution:: --test-threads=2` 通过 45 项，含双实例权限隔离。
+- `cargo fmt --all -- --check` 通过。
+- `CARGO_INCREMENTAL=0 CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_DEBUG=0 CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 cargo build -j 8 --offline --locked --release -p clash-rs --no-default-features --features mcp,aws-lc-rs-crypto` 通过。
+- macOS ARM64 本机 Codex app-server OAuth 串行调用，交替比较相同 26 工具的缓存前后版本。每轮预热 10 次、计时 80 次。小配置 6 轮 get_status 中位耗时从 168.9 降至 126.0 微秒，512 节点与 2049 条规则配置 4 轮从 167.1 降至 125.8 微秒。不含模型推理，未覆盖公网、多平台或正式发行构建。
