@@ -336,16 +336,19 @@ async fn match_rule_provider(
         }
     };
 
-    let sess = Session {
+    let sess = match_session(destination);
+    axum::response::Json(MatchResponse {
+        matched: provider.search(&sess),
+    })
+    .into_response()
+}
+
+pub(in crate::app::api) fn match_session(destination: SocksAddr) -> Session {
+    Session {
         network: Network::Tcp,
         typ: Type::Http,
         source: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
         destination,
         ..Default::default()
-    };
-
-    axum::response::Json(MatchResponse {
-        matched: provider.search(&sess),
-    })
-    .into_response()
+    }
 }

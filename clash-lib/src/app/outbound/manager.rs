@@ -263,6 +263,32 @@ impl OutboundManager {
         self.registry.read().await.get(name).cloned()
     }
 
+    #[cfg(feature = "mcp")]
+    pub(crate) async fn cached_health(
+        &self,
+        name: &str,
+    ) -> (bool, Option<Duration>) {
+        self.proxy_manager.alive_and_last_delay(name).await
+    }
+
+    #[cfg(feature = "mcp")]
+    pub(crate) async fn proxy_page(
+        &self,
+        offset: usize,
+        limit: usize,
+    ) -> (usize, Vec<(String, AnyOutboundHandler)>) {
+        let registry = self.registry.read().await;
+        let mut entries: Vec<_> = registry.iter().collect();
+        entries.sort_unstable_by_key(|(name, _)| *name);
+        let page = entries
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .map(|(name, handler)| (name.clone(), handler.clone()))
+            .collect();
+        (registry.len(), page)
+    }
+
     /// Read only the names matching a diagnostic filter. Do not serialize
     /// /proxies, touch a lazy provider or read a group's selected member.
     pub(crate) async fn probe_names(

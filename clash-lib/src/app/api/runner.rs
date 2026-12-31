@@ -492,6 +492,7 @@ impl Runner for ApiRunner {
             let instance_id = uuid::Uuid::new_v4();
             #[cfg(feature = "mcp")]
             let inventory = super::mcp::inventory::routes(
+                outbound_manager.clone(),
                 router.clone(),
                 statistics_manager.clone(),
             );

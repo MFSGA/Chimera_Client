@@ -26,7 +26,7 @@ struct Connection {
 
 type ResultData = Result<CallToolResult, ErrorData>;
 
-fn summary(v: &Value, keys: &[&str]) -> Value {
+pub(super) fn summary(v: &Value, keys: &[&str]) -> Value {
     Value::Object(
         keys.iter()
             .filter_map(|k| v.get(k).map(|val| (k.to_string(), val.clone())))
@@ -75,9 +75,34 @@ fn config_summary(config: &Value) -> Value {
     result
 }
 
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ProxyPage {
+    #[serde(default)]
+    offset: u32,
+    /// Defaults to 25. Must be between 1 and 100.
+    limit: Option<u32>,
+    /// Use an ID from list_proxy_providers to inspect subscription members.
+    provider_id: Option<String>,
+}
+
+fn provider_key(raw: &str) -> Result<uuid::Uuid, ErrorData> {
+    uuid::Uuid::parse_str(raw)
+        .map_err(|_| ErrorData::invalid_params("Invalid provider ID", None))
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct MatchInput {
+    /// ID returned by list_rule_providers.
+    provider_id: String,
+    /// ASCII hostname or IP, optionally with port. Default 443.
+    target: String,
+}
+
 #[tool_router]
 impl ChimeraMcp {
-    async fn read(&self, path: &str) -> Result<Value, ErrorData> {
+    pub(super) async fn read(&self, path: &str) -> Result<Value, ErrorData> {
         let failed = || {
             ErrorData::internal_error(
                 "Diagnostic unavailable or response too large",
@@ -305,6 +330,72 @@ impl ChimeraMcp {
     ) -> ResultData {
         Ok(CallToolResult::structured(
             self.read(&page.path("connections")?).await?,
+        ))
+    }
+
+    #[tool(
+        description = "List registered proxies and groups by ID with cached delay in ms. No probing. Missing samples are unknown.",
+        annotations(read_only_hint = true)
+    )]
+    async fn list_proxies(
+        &self,
+        Parameters(input): Parameters<ProxyPage>,
+    ) -> ResultData {
+        let mut path = Page {
+            offset: input.offset,
+            limit: input.limit,
+        }
+        .path("proxies")?;
+        if let Some(key) = input.provider_id {
+            path.push_str(&format!("&provider_id={}", provider_key(&key)?));
+        }
+        Ok(CallToolResult::structured(self.read(&path).await?))
+    }
+
+    #[tool(
+        description = "List proxy provider IDs, source types, last updates and loaded node counts. Empty is not proof of failure.",
+        annotations(read_only_hint = true)
+    )]
+    async fn list_proxy_providers(
+        &self,
+        Parameters(page): Parameters<Page>,
+    ) -> ResultData {
+        Ok(CallToolResult::structured(
+            self.read(&page.path("proxy-providers")?).await?,
+        ))
+    }
+
+    #[tool(
+        description = "List rule provider IDs, behaviors, formats and update times for offline matching.",
+        annotations(read_only_hint = true)
+    )]
+    async fn list_rule_providers(
+        &self,
+        Parameters(page): Parameters<Page>,
+    ) -> ResultData {
+        Ok(CallToolResult::structured(
+            self.read(&page.path("rule-providers")?).await?,
+        ))
+    }
+
+    #[tool(
+        description = "Explain one rule provider's match for a synthetic TCP/HTTP destination. No DNS. Null means IP needed. Does not predict final routing or real process/source matches.",
+        annotations(read_only_hint = true)
+    )]
+    async fn match_rule_provider(
+        &self,
+        Parameters(input): Parameters<MatchInput>,
+    ) -> ResultData {
+        let id = provider_key(&input.provider_id)?;
+        let target =
+            super::providers::destination(&input.target).ok_or_else(|| {
+                ErrorData::invalid_params("Invalid host or port", None)
+            })?;
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("target", &target.to_string())
+            .finish();
+        Ok(CallToolResult::structured(
+            self.read(&format!("/__mcp/match/{id}?{query}")).await?,
         ))
     }
 }

@@ -19,9 +19,11 @@ fn fallback<'a>(mut types: impl ExactSizeIterator<Item = &'a str>) -> Value {
 }
 
 pub(in crate::app::api) fn routes(
+    outbound: crate::app::outbound::manager::ThreadSafeOutboundManager,
     router: ThreadSafeRouter,
     stats: Arc<StatisticsManager>,
 ) -> Router {
+    let providers = super::providers::routes(outbound, router.clone());
     let audit = router.clone();
     let rules = move |Query(page): Query<Window>| async move {
         Json(rule_page(router.rule_types(), page))
@@ -49,7 +51,7 @@ pub(in crate::app::api) fn routes(
             .collect();
         Json(json!({"total":total,"connections":connections}))
     };
-    Router::new()
+    providers
         .route(
             "/__mcp/fallback",
             get(move || async move { Json(fallback(audit.rule_types())) }),

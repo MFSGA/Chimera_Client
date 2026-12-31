@@ -1052,3 +1052,21 @@ mcp: true
 两个列表均接受从 0 开始的 `offset` 和 1 到 100 的 `limit`，默认每页 25 条。内部查询路由只在进程内 MCP 使用，未加入公开 Controller。后续优先补充节点和订阅提供者摘要。
 
 本机执行 `cargo test --offline --locked -p clash-lib --features mcp --lib -- mcp --test-threads=2`，12 项通过。`cargo check --offline --locked -p clash-lib --no-default-features` 通过。`cargo clippy --offline --locked -p clash-lib --lib --features mcp -- -D warnings` 在未开启 plugin 时触发现有 outbound/manager.rs 的 needless_update。未验证真实 Agent 和大规模并发连接。
+
+### MCP 只读诊断第二批
+
+基线为 `13e47c8e`。参考 clash-rs `54577e31` 的四个只读工具、提供者摘要和默认端口规则，结合 meow-rs `387a890e` 的 meow-cli 成员查询方式。继续使用本地 OAuth 和第一批的分页参数。所有查询按需执行，不触发探测、订阅刷新或 DNS 请求。
+
+1. `list_proxy_providers` 返回来源类型、可用的更新时间、已加载节点数和空列表标记。内置提供者也可能出现在列表中。空列表、缺少时间都不能单独证明订阅失效。当前提供者未提供可核实的剩余流量或到期时间。
+2. `list_proxies` 默认按注册名排序列出节点和组。传入上一步返回的 `provider_id` 可按提供者原顺序查看订阅成员。返回类型、组标志和缓存的 `alive`、`lastDelay`（毫秒）。无延迟样本时两个字段都为 null。缓存按名称关联，跨提供者同名节点可能共用记录，不能视作独立实测。
+3. `list_rule_providers` 返回规则集的 ID、行为、格式、来源类型和可用的更新时间。
+4. 调用 `match_rule_provider`，参数为上一步的 `provider_id` 和 `target`。支持 ASCII 域名、IPv4、IPv6，默认端口 443，IPv6 带端口时使用方括号。用现有 Controller 的模拟 TCP/HTTP 会话和规则求值器离线判断。命中返回 `matched`，未命中返回 `not_matched`，需要 IP 时返回 `ip_required` 和 `match: null`。后者可使用已知 IP 再查。结果只针对单个规则集，无法还原真实来源、进程或最终路由。实际连接请结合 `explain_connection`。
+
+节点和提供者沿用 Controller 的名称派生 UUID 方式，便于关联。ID 可被猜测，不能用作保密或授权凭据。结果省略名称、订阅地址、规则内容和查询目标。刷新可能改变分页位置，ID 失效后重新读取列表。
+
+本机验证均通过，尚未使用真实订阅、外部 Agent 或大规模节点压测。
+
+- `cargo test --offline --locked -p clash-lib --features mcp --lib -- mcp --test-threads=2`，15 项。
+- `cargo test --offline --locked -p clash-lib --features mcp --lib -- app::remote_content_manager::providers::rule_provider::provider::tests --test-threads=2`，12 项。
+- `cargo check --offline --locked -p clash-lib --no-default-features` 和 `cargo check --offline --locked -p clash-lib --features mcp`。
+- `cargo clippy --offline --locked -p clash-lib --all-targets --all-features -- -D warnings` 和 `cargo fmt --all -- --check`。

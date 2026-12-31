@@ -2,6 +2,7 @@
 //! Opt-in read-only MCP. Only merged into the authenticated TCP controller.
 pub(super) mod inventory;
 mod oauth;
+mod providers;
 mod store;
 mod tools;
 use std::{
@@ -212,7 +213,8 @@ mod tests {
         let rules = || async { Json(json!({"rules":[],"total":0})) };
         let diagnostics =
             || async { Json(json!({"phase":"ready","secret":"private-fixture"})) };
-        let api = Router::new()
+        let api = super::providers::fixture(dir.path())
+            .await
             .route("/configs", get(config))
             .route("/__mcp/fallback", get(fallback))
             .route("/__mcp/rules", get(rules))
@@ -281,10 +283,22 @@ mod tests {
             "audit_config",
             "list_rules",
             "list_connections",
+            "list_proxies",
+            "list_proxy_providers",
+            "list_rule_providers",
+            "match_rule_provider",
         ] {
             assert!(data.contains(name), "{data}");
         }
         for (name, args, expected) in [
+            ("list_proxies", json!({"limit":1}), "lastDelay"),
+            ("list_proxy_providers", json!({}), "vehicleType"),
+            ("list_rule_providers", json!({}), "behavior"),
+            (
+                "match_rule_provider",
+                json!({"provider_id":uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID,b"private-fixture"),"target":"example.test"}),
+                "matched",
+            ),
             ("get_config", json!({}), "auto-route"),
             ("audit_config", json!({}), "manual_tun_routing"),
             ("list_rules", json!({}), "total"),
