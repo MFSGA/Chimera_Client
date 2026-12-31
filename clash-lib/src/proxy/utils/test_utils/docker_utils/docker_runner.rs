@@ -551,7 +551,13 @@ fn connect_docker() -> anyhow::Result<Docker> {
 }
 
 async fn ensure_image_available(docker: &Docker, image: &str) -> anyhow::Result<()> {
-    match docker.inspect_image(image).await {
+    match docker
+        .inspect_image(
+            image,
+            None::<bollard::query_parameters::InspectImageOptions>,
+        )
+        .await
+    {
         Ok(_) => Ok(()),
         Err(error) if is_image_not_found(&error) => {
             docker

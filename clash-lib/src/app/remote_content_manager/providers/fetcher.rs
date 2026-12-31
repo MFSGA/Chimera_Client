@@ -480,7 +480,12 @@ where
         if hash == this.hash && !this.force_republish {
             this.updated_at = now;
             if vehicle.typ() != ProviderVehicleType::File {
-                filetime::set_file_times(vehicle.path(), now.into(), now.into())?;
+                std::fs::set_times(
+                    vehicle.path(),
+                    std::fs::FileTimes::new()
+                        .set_accessed(now)
+                        .set_modified(now),
+                )?;
             }
             return Ok(true);
         }
@@ -1350,8 +1355,12 @@ mod tests {
         let dir = tempfile::tempdir().expect("temporary provider directory");
         let path = dir.path().join("cached-provider.yaml");
         std::fs::write(&path, b"invalid cached content").expect("seed bad cache");
-        filetime::set_file_mtime(&path, filetime::FileTime::from_unix_time(10, 0))
-            .expect("set stale cache timestamp");
+        std::fs::set_times(
+            &path,
+            std::fs::FileTimes::new()
+                .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(10)),
+        )
+        .expect("set stale cache timestamp");
 
         let mut vehicle = MockProviderVehicle::new();
         vehicle
@@ -1462,7 +1471,11 @@ mod tests {
             if let Some(seconds) = age {
                 std::fs::write(&path, b"nodes").unwrap();
                 let modified = SystemTime::now() - Duration::from_secs(seconds);
-                filetime::set_file_mtime(&path, modified.into()).unwrap();
+                std::fs::set_times(
+                    &path,
+                    std::fs::FileTimes::new().set_modified(modified),
+                )
+                .unwrap();
             }
             let reads = Arc::new(AtomicUsize::new(0));
             let hits = reads.clone();
