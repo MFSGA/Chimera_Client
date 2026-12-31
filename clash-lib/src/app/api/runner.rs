@@ -490,6 +490,11 @@ impl Runner for ApiRunner {
             info!("Starting API server");
             // One identity per controller lifetime, shared by its HTTP and IPC routes.
             let instance_id = uuid::Uuid::new_v4();
+            #[cfg(feature = "mcp")]
+            let inventory = super::mcp::inventory::routes(
+                router.clone(),
+                statistics_manager.clone(),
+            );
             let rule_routes = handlers::rule::routes(router.clone());
             let router = Router::new()
                 .route("/", get(handlers::hello::handle))
@@ -577,7 +582,10 @@ impl Runner for ApiRunner {
                 .nest("/rules", rule_routes.clone())
                 .nest("/rules/", rule_routes);
             #[cfg(feature = "mcp")]
-            let mcp_api = router.clone().with_state(app_state.clone());
+            let mcp_api = router
+                .clone()
+                .with_state(app_state.clone())
+                .merge(inventory);
             let mut router = add_shared_http_layers(router, app_state.clone(), cors);
 
             if let Some(external_ui) = controller_cfg.external_ui.clone() {

@@ -1039,3 +1039,16 @@ mcp: true
 管理员使用 Controller Bearer 鉴权访问 `GET /mcp/clients`，通过 `DELETE /mcp/clients/{id}` 撤销。工作目录中的 chimera-mcp.yaml 含签名密钥，请置于私有目录，勿放在 external-ui 服务范围内。撤销返回 500 时修复文件写入并再次撤销，避免重启后恢复旧授权。关闭 mcp 并重载可停用入口，保留授权文件。尚未接入主动网络探测、配置修改和 Dashboard 授权管理界面。
 
 本地验证命令为 `cargo test --locked -p clash-lib --lib -F mcp mcp`（10 项通过，含进程内 OAuth 和工具调用），以及 `python3 ci/check-feature-forwarding.py`。真实 Agent、浏览器授权和跨平台互操作仍待验证。
+
+### MCP 只读诊断第一批
+
+基线为 Chimera_Client `c03bb0a4`。参考 clash-rs `54577e31` 的工具命名和分页方式，沿用本地 `chimera:read` 授权。meow-rs `387a890e` 的 CLI Skill 作为交互参考。无需启用主动测速或采集日志。
+
+- `get_config` 读取运行模式、端口、日志等级、IPv6、局域网和 TUN 开关，省略具体地址、监听器和设备名称。
+- `audit_config` 提示局域网访问、debug 日志和手动 TUN 路由。返回首个 MATCH 的零基索引和后续规则数，缺少 MATCH 时两者为 null。这些信息用于复核配置，不能证明规则可达性或网络正常。
+- `list_rules` 按原顺序列出索引和类型，保留重复项，省略匹配内容和目标。直接遍历规则类型，不生成完整规则快照。
+- `list_connections` 按 UUID 排序，仅返回活跃连接 ID、传输协议和上下行字节数。每次查询会复制活跃连接引用并排序。翻页期间连接增减可能造成重复或遗漏。
+
+两个列表均接受从 0 开始的 `offset` 和 1 到 100 的 `limit`，默认每页 25 条。内部查询路由只在进程内 MCP 使用，未加入公开 Controller。后续优先补充节点和订阅提供者摘要。
+
+本机执行 `cargo test --offline --locked -p clash-lib --features mcp --lib -- mcp --test-threads=2`，12 项通过。`cargo check --offline --locked -p clash-lib --no-default-features` 通过。`cargo clippy --offline --locked -p clash-lib --lib --features mcp -- -D warnings` 在未开启 plugin 时触发现有 outbound/manager.rs 的 needless_update。未验证真实 Agent 和大规模并发连接。

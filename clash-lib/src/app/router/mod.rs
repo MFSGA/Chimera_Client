@@ -416,6 +416,11 @@ impl Router {
         self.execution.compiled.summary
     }
 
+    #[cfg(feature = "mcp")]
+    pub(crate) fn rule_types(&self) -> impl ExactSizeIterator<Item = &str> {
+        self.execution.rule_types()
+    }
+
     pub fn get_all_rules(&self) -> Vec<RuleSnapshot> {
         self.execution.snapshots()
     }

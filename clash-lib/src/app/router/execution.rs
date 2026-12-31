@@ -49,6 +49,11 @@ impl RuleExecution {
         }
     }
 
+    #[cfg(feature = "mcp")]
+    pub(super) fn rule_types(&self) -> impl ExactSizeIterator<Item = &str> {
+        self.rules.iter().map(|rule| rule.type_name())
+    }
+
     pub(super) fn snapshots(&self) -> Vec<RuleSnapshot> {
         self.rules
             .iter()

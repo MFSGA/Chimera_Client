@@ -1,5 +1,6 @@
 // Adapted from clash-rs (624b4265), Apache-2.0.
 //! Opt-in read-only MCP. Only merged into the authenticated TCP controller.
+pub(super) mod inventory;
 mod oauth;
 mod store;
 mod tools;
@@ -201,12 +202,21 @@ mod tests {
     #[tokio::test]
     async fn local_consent_tool_discovery_and_revocation() {
         let dir = tempfile::tempdir().unwrap();
-        let api = Router::new().route(
-            "/diagnostics",
-            get(|| async {
-                Json(json!({"phase":"ready","secret":"private-fixture"}))
-            }),
-        );
+        let config = || async {
+            Json(json!({
+                "mode":"rule","allow-lan":true,"bind-address":"private-fixture",
+                "tun":{"enable":true,"auto-route":false,"device":"private-fixture"}
+            }))
+        };
+        let fallback = || async { Json(json!({"total":2,"firstMatchIndex":1})) };
+        let rules = || async { Json(json!({"rules":[],"total":0})) };
+        let diagnostics =
+            || async { Json(json!({"phase":"ready","secret":"private-fixture"})) };
+        let api = Router::new()
+            .route("/configs", get(config))
+            .route("/__mcp/fallback", get(fallback))
+            .route("/__mcp/rules", get(rules))
+            .route("/diagnostics", get(diagnostics));
         let app = attach(
             Router::new(),
             api,
@@ -266,6 +276,29 @@ mod tests {
             send(&app, "POST", "/mcp", token, list.clone()).await;
         assert_eq!(status, 200, "{data}");
         assert!(data.contains("explain_connection"), "{data}");
+        for name in [
+            "get_config",
+            "audit_config",
+            "list_rules",
+            "list_connections",
+        ] {
+            assert!(data.contains(name), "{data}");
+        }
+        for (name, args, expected) in [
+            ("get_config", json!({}), "auto-route"),
+            ("audit_config", json!({}), "manual_tun_routing"),
+            ("list_rules", json!({}), "total"),
+            ("list_rules", json!({"limit":0}), "limit must"),
+            ("list_connections", json!({"limit":101}), "limit must"),
+        ] {
+            let request = json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":name,"arguments":args}});
+            let (_, _, result) =
+                send(&app, "POST", "/mcp", token, request.to_string()).await;
+            assert!(
+                result.contains(expected) && !result.contains("private-fixture"),
+                "{result}"
+            );
+        }
         let call = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_status","arguments":{}}});
         let (_, _, data) = send(&app, "POST", "/mcp", token, call.to_string()).await;
         assert!(

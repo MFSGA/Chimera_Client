@@ -34,6 +34,47 @@ fn summary(v: &Value, keys: &[&str]) -> Value {
     )
 }
 
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Page {
+    #[serde(default)]
+    offset: u32,
+    /// Defaults to 25. Must be between 1 and 100.
+    limit: Option<u32>,
+}
+
+impl Page {
+    fn path(&self, resource: &str) -> Result<String, ErrorData> {
+        let limit = self.limit.unwrap_or(25);
+        if !(1..=100).contains(&limit) {
+            return Err(ErrorData::invalid_params("limit must be 1 to 100", None));
+        }
+        Ok(format!(
+            "/__mcp/{resource}?offset={}&limit={limit}",
+            self.offset
+        ))
+    }
+}
+
+fn config_summary(config: &Value) -> Value {
+    let mut result = summary(
+        config,
+        &[
+            "mode",
+            "log-level",
+            "ipv6",
+            "allow-lan",
+            "port",
+            "socks-port",
+            "mixed-port",
+            "redir-port",
+            "tproxy-port",
+        ],
+    );
+    result["tun"] = summary(&config["tun"], &["enable", "auto-route"]);
+    result
+}
+
 #[tool_router]
 impl ChimeraMcp {
     async fn read(&self, path: &str) -> Result<Value, ErrorData> {
@@ -207,6 +248,64 @@ impl ChimeraMcp {
             })
             .collect();
         Ok(CallToolResult::structured(json!({"groups":groups})))
+    }
+
+    #[tool(
+        description = "Read current mode, inbound ports, LAN, logging, IPv6 and TUN flags without addresses.",
+        annotations(read_only_hint = true)
+    )]
+    async fn get_config(&self) -> ResultData {
+        Ok(CallToolResult::structured(config_summary(
+            &self.read("/configs").await?,
+        )))
+    }
+
+    #[tool(
+        description = "Review LAN access, debug logging, manual TUN routing and rule fallback. Advisory only, not full validation.",
+        annotations(read_only_hint = true)
+    )]
+    async fn audit_config(&self) -> ResultData {
+        let config = self.read("/configs").await?;
+        let rules = self.read("/__mcp/fallback").await?;
+        let mut review = Vec::new();
+        if config["allow-lan"] == true {
+            review.push("lan_access_enabled");
+        }
+        if config["log-level"]
+            .as_str()
+            .is_some_and(|v| v.eq_ignore_ascii_case("debug"))
+        {
+            review.push("debug_logging");
+        }
+        if config["tun"]["enable"] == true && config["tun"]["auto-route"] == false {
+            review.push("manual_tun_routing");
+        }
+        Ok(CallToolResult::structured(
+            json!({"review":review,"rules":rules,"mode":config["mode"]}),
+        ))
+    }
+
+    #[tool(
+        description = "Page through ordered rule types by zero-based offset, excluding payloads and targets.",
+        annotations(read_only_hint = true)
+    )]
+    async fn list_rules(&self, Parameters(page): Parameters<Page>) -> ResultData {
+        Ok(CallToolResult::structured(
+            self.read(&page.path("rules")?).await?,
+        ))
+    }
+
+    #[tool(
+        description = "Page through active connection IDs, protocols and byte counters. Live membership can change between pages.",
+        annotations(read_only_hint = true)
+    )]
+    async fn list_connections(
+        &self,
+        Parameters(page): Parameters<Page>,
+    ) -> ResultData {
+        Ok(CallToolResult::structured(
+            self.read(&page.path("connections")?).await?,
+        ))
     }
 }
 
