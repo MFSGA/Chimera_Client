@@ -34,9 +34,10 @@ Base 4ae9d93e, Dashboard aa68630b, Cargo 832471fb. The local replacement
 keeps the dependency updates separate from the v0.36 router work.
 Reference pins remain 624b4265, 058db74f and 95492550 (Mihomo).
 
-- Dashboard builds with TypeScript 7.1.2. The ESLint parser still needs 6.0.3.
-  Removed baseUrl and retained relative path mappings. Regenerated the Nix
-  pnpm dependency hash. Recheck the parser peer range before removing TS 6.
+- Dashboard uses TypeScript 7.1.2 directly. Oxlint replaces typescript-eslint,
+  with the original React Hooks plugin and explicit JS and TS rules. Legacy
+  octal literals are parser errors. The two disabled React rules remain
+  disabled. Removed baseUrl, retained relative paths and refreshed the Nix hash.
 - Keep wind-base/core/naive at 0.2.2 alongside wind-tuic, ShadowQUIC at 0.4,
   windows at 0.62 and sock2proc's windows-sys at 0.61. The newer API families
   require separate migrations. Keep netlink-packet-core at 0.9 to match
@@ -58,3 +59,11 @@ Local checks on macOS arm64 with Rust 1.100.1, Node 22.23.3 and pnpm 11.27.0:
 - `RUSTFLAGS="--cfg tokio_unstable --cfg docker_test --cfg throughput_test" cargo check --locked -p clash-lib --tests --all-features`
   passed after the Bollard fix. Linux Docker execution and Windows regression
   remain for CI. Revert the replacement commits together to restore the old locks.
+
+The final TS7 migration was verified in a clean Dashboard directory with
+`pnpm install --frozen-lockfile`, `pnpm exec tsc -v` (7.1.2), `pnpm why typescript`
+(one version), `pnpm run lint`, `pnpm run typecheck`, `pnpm run build` and
+`pnpm test` (93 passed). Isolated negative fixtures triggered TS2322, TS1121,
+no-explicit-any, no-unused-vars and rules-of-hooks. Oxlint and ESLint rule
+implementations can differ. Revert the TS7-only commit to restore the dual
+compiler setup, including its corresponding pnpm lock and Nix hash.

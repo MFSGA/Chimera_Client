@@ -8,10 +8,11 @@ pins pnpm for CI and Nix, while `pnpm-lock.yaml` pins the complete dependency gr
 Use a version manager that reads `.node-version`, or enter the repository's
 `nix develop` shell for the matching local Node.js and pnpm versions.
 
-Run `pnpm build` to type-check with TypeScript 7 via the pinned
-`typescript-compiler` alias. ESLint still loads the TypeScript 6 API from
-`typescript`. Keep the two versions separate until typescript-eslint supports
-the new API. A bare `tsc` can resolve to the older executable.
+The Dashboard uses TypeScript 7 for the editor, `pnpm typecheck` and
+`pnpm build`. Oxlint checks the repository with the React Hooks plugin
+registered as `hooks`. ESLint remains a peer dependency of that plugin.
+The lint and build commands do not require the TypeScript 6 API.
+Run `pnpm test` for the Node test suite.
 
 ## Stack
 

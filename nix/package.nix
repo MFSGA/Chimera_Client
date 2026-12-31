@@ -63,7 +63,7 @@ rustPlatform.buildRustPackage {
     src = ../clash-dashboard;
     pnpm = pnpm;
     fetcherVersion = 4;
-    hash = "sha256-0waT+Kvwk5CB8+LJcps4EdZZn0EZsHLFJu2D3MOHF1A=";
+    hash = "sha256-7Yk+gh4LFbFiJ2NSn+tzy8uVyRHHrKYT+StszqoPZNc=";
   };
 
   nativeBuildInputs = [
