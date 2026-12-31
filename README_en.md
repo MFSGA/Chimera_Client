@@ -85,7 +85,7 @@ This is a snapshot of the current repository implementation. Platform, Cargo fea
 - VLESS + Reality + TCP
 - Trojan + TLS + WebSocket
 - Hysteria2
-- **[Tsubasa Streams](docs/tsubasa.md)** · Optional TCP and UDP outbound. Enable `tsubasa`. The transport dependency has a noncommercial license.
+- **[Tsubasa Streams](docs/tsubasa.md)** · Default builds include `tsubasa` for TCP and UDP. The transport has a noncommercial license.
 - SOCKS5 inbound / outbound
 - HTTP / Mixed listening ports
 - TUN mode
@@ -141,7 +141,7 @@ The project uses Cargo features to control optional functionality. Common featur
 - `aws-lc-rs`, `ring`: choose the underlying crypto provider.
 - `tproxy`, `redir`: transparent proxy related features.
 
-`clash-bin` enables `standard`, `aws-lc-rs`, `dashboard` and `mcp` by default. The local MCP endpoint stays off until configured. Active checks require separate consent. The `standard` feature pulls in `trojan`, `ws`, `tls`, `hysteria`, `reality`, `port`, `tun`, and other core capabilities.
+`clash-bin` enables `standard`, `aws-lc-rs`, `tsubasa`, `dashboard` and `mcp` by default. The local MCP endpoint stays off until configured. Active checks require separate consent. The `standard` feature pulls in `trojan`, `ws`, `tls`, `hysteria`, `reality`, `port`, `tun`, and other core capabilities.
 
 ## Development Commands
 

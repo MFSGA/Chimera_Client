@@ -71,7 +71,7 @@ Chimera Client — это клиентский проект на Rust, кото�
 - VLESS + Reality + TCP
 - Trojan + TLS + WebSocket
 - Hysteria2
-- **[Tsubasa Streams](docs/tsubasa.md)** · Дополнительный исходящий протокол для TCP и UDP. Включите `tsubasa`. Транспорт доступен по некоммерческой лицензии.
+- **[Tsubasa Streams](docs/tsubasa.md)** · В сборку по умолчанию входит `tsubasa` для TCP и UDP. Транспорт доступен по некоммерческой лицензии.
 - SOCKS5 inbound / outbound
 - HTTP / Mixed listening ports
 - Режим TUN
@@ -125,7 +125,7 @@ cargo run -p clash-rs -- --version
 - `aws-lc-rs`, `ring`: выбирают криптографический provider.
 - `tproxy`, `redir`: возможности, связанные с прозрачным проксированием.
 
-По умолчанию `clash-bin` включает `standard`, `aws-lc-rs`, `dashboard` и `mcp`. Локальный сервис MCP по умолчанию выключен. Активные проверки требуют отдельного согласия. Feature `standard` включает `trojan`, `ws`, `tls`, `hysteria`, `reality`, `port`, `tun` и другие ключевые возможности.
+По умолчанию `clash-bin` включает `standard`, `aws-lc-rs`, `tsubasa`, `dashboard` и `mcp`. Локальный сервис MCP по умолчанию выключен. Активные проверки требуют отдельного согласия. Feature `standard` включает `trojan`, `ws`, `tls`, `hysteria`, `reality`, `port`, `tun` и другие ключевые возможности.
 
 ## Команды разработки
 

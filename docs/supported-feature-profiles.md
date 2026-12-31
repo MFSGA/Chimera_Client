@@ -9,11 +9,11 @@ configuration.
 
 | Profile | Command | Behavior and boundary |
 | --- | --- | --- |
-| CLI default | `cargo build -p clash-rs --locked` | Includes `standard`, `aws-lc-rs`, `dashboard` and `mcp`. The MCP endpoint stays off until configured. Dashboard assets must be built first. |
+| CLI default | `cargo build -p clash-rs --locked` | Includes `standard`, `aws-lc-rs`, `tsubasa`, `dashboard` and `mcp`. The MCP endpoint stays off until configured. Dashboard assets must be built first. |
 | CLI standard, headless | `cargo build -p clash-rs --no-default-features --features standard,aws-lc-rs --locked` | Enables the standard protocol and listener bundle with AWS-LC, without embedding the Dashboard or requiring Node.js. |
 | CLI plus | `cargo build -p clash-rs --features plus --locked` | Adds Tor (`onion`) and WebAssembly proxy plugins (`plugin`) to `standard`. |
 | CLI Naive | `cargo build -p clash-rs --features naive --locked` | Adds Naive with a dynamically loaded Cronet library. Configure `cronet-lib-path` on the local node when needed. |
-| [CLI Tsubasa Streams](tsubasa.md) | `cargo build -p clash-rs --no-default-features --features mixed_port,aws-lc-rs-crypto,tsubasa --locked` | TCP and UDP outbound, optional PolyForm Noncommercial transport. Excluded from the default, standard and plus presets. |
+| [CLI Tsubasa Streams](tsubasa.md) | `cargo build -p clash-rs --no-default-features --features mixed_port,aws-lc-rs-crypto,tsubasa --locked` | TCP and UDP outbound, optional PolyForm Noncommercial transport. Included by default. With `--no-default-features`, neither `standard` nor `plus` enables it. |
 | CLI Hysteria performance | `cargo build -p clash-rs --no-default-features --features hysteria-perf --locked` | Hysteria client profile with AWS-LC crypto and mixed port; excludes DNS DoH3, unrelated proxy protocols, and Dashboard. The Hysteria QUIC transport remains enabled. |
 | CLI REALITY performance | `cargo build -p clash-rs --no-default-features --features reality-perf --locked` | REALITY client profile with mixed port; excludes Hysteria, XHTTP/H3, and DNS DoH3. |
 | CLI Linux zero-copy experiment | `cargo build -p clash-rs --release --no-default-features --features reality,mixed_port,zero_copy --locked` | Explicitly enables the Linux TCP splice path for an isolated benchmark. This feature is opt-in and does not change the default or standard profile. |

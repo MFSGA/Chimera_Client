@@ -16,6 +16,8 @@
         let
           pkgs = import nixpkgs {
             inherit system;
+            # The default CLI embeds the noncommercial Tsubasa transport.
+            config.allowUnfreePredicate = pkg: nixpkgs.lib.getName pkg == "chimera-client";
             overlays = [ rust-overlay.overlays.default ];
           };
           rust = pkgs.rust-bin.stable.${rustVersion}.default.override {

@@ -21,7 +21,10 @@ different application mode.
 3. Select SOCKS5 at `127.0.0.1:1080` in the application. The example routes every
    request to the listener. The server must authorize the final destination.
 
-The optional `tsubasa` feature is available on `clash-lib` and `clash-rs`.
+Default CLI builds include `tsubasa`. Only a configured Tsubasa outbound uses
+the transport. The library feature remains opt-in. To build the CLI without
+the noncommercial transport, prepare the Dashboard assets and run
+`cargo build --locked -p clash-rs --no-default-features --features standard,aws-lc-rs,dashboard,mcp`.
 A build without it rejects the proxy and reports the missing feature. Check
 the running binary's capabilities before loading a subscription.
 
@@ -60,7 +63,7 @@ Run the focused checks with
 They exercise the example, stream half-close, UDP target checks, session
 reuse and network reset. Remove the proxy and omit the feature to roll back.
 
-The feature is optional and included by `--all-features`. The transport is
+The release archive includes the notice and terms in `LICENSE`. The transport is
 distributed under [PolyForm Noncommercial 1.0.0](https://github.com/MFSGA/tsubasa-rs/blob/6037231bf60d500acd0edd702965bd8e25e5a9fc/LICENSE).
 Include its license and [notice](https://github.com/MFSGA/tsubasa-rs/blob/6037231bf60d500acd0edd702965bd8e25e5a9fc/NOTICE)
 when distributing a build that includes the transport.
