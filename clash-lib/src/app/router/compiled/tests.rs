@@ -374,3 +374,239 @@ async fn missing_geo_metadata_is_looked_up_once_per_address_not_per_rule() {
         assert_eq!(session.asn.as_deref(), Some("example"));
     }
 }
+
+#[tokio::test]
+#[ignore = "manual release benchmark"]
+async fn bench_route036() {
+    use crate::common::mmdb::{MmdbLookupCountry, MockMmdbLookupTrait};
+    use std::{hint::black_box, time::Instant};
+    for size in [4, 64, 4096] {
+        let rules = (0..size)
+            .map(|i| {
+                format!("IP-CIDR,10.{}.{}.0/24,X", i / 256, i % 256)
+                    .parse()
+                    .unwrap()
+            })
+            .collect();
+        let start = Instant::now();
+        let router = make_router(rules, MockClashResolver::new()).await.unwrap();
+        eprintln!("BENCH build-{size} {}", start.elapsed().as_nanos());
+        let last = format!("10.{}.{}.1", (size - 1) / 256, (size - 1) % 256);
+        for (label, ip) in [
+            ("first", "10.0.0.1"),
+            ("last", last.as_str()),
+            ("miss", "192.0.2.1"),
+        ] {
+            let mut sess = domain_session("test");
+            sess.resolved_ip = Some(ip.parse().unwrap());
+            let start = Instant::now();
+            for _ in 0..10000 {
+                black_box(
+                    router
+                        .execution
+                        .match_index_with_process(black_box(&mut sess), &mut |_| {})
+                        .await,
+                );
+            }
+            eprintln!(
+                "BENCH {label}-{size} {}",
+                start.elapsed().as_secs_f64() * 1e9 / 10000.0
+            );
+        }
+    }
+    let mut db = MockMmdbLookupTrait::new();
+    db.expect_lookup_country().returning(|_| {
+        Ok(MmdbLookupCountry {
+            country_code: "US".into(),
+        })
+    });
+    let rules = (0..64).map(|_| "GEOIP,CN,X".parse().unwrap()).collect();
+    let router = Router::new(
+        rules,
+        Default::default(),
+        Arc::new(MockClashResolver::new()),
+        Some(Arc::new(db)),
+        None,
+        None,
+        String::new(),
+    )
+    .await
+    .unwrap();
+    let mut sess = domain_session("test");
+    sess.resolved_ip = Some("192.0.2.1".parse().unwrap());
+    let start = Instant::now();
+    for _ in 0..10000 {
+        sess.country = None;
+        black_box(
+            router
+                .execution
+                .match_index_with_process(black_box(&mut sess), &mut |_| {})
+                .await,
+        );
+    }
+    eprintln!(
+        "BENCH geo64 {}",
+        start.elapsed().as_secs_f64() * 1e9 / 10000.0
+    );
+}
+
+#[tokio::test]
+async fn cidr_batches_preserve_original_rule_ids_for_both_families() {
+    let lines = [
+        "IP-CIDR,192.0.2.0/24,other",
+        "IP-CIDR,10.1.2.3/8,first,interface=en1",
+        "IP-CIDR6,2001:db8::/32,six",
+        "IP-CIDR,10.0.0.0/8,duplicate",
+        "IP-CIDR,10.1.0.0/16,narrow",
+        "IP-CIDR6,2001:db8:1::/48,narrow6",
+        "IP-CIDR,203.0.113.0/24,last",
+        "IP-CIDR6,::1/128,loop",
+        "IP-CIDR,0.0.0.0/0,all",
+        "IP-CIDR6,::/0,all6",
+    ];
+    for len in 7..=lines.len() {
+        let rules = || rules_with_padding(&lines[..len], len);
+        let reference: Vec<_> = rules()
+            .into_iter()
+            .map(|r| map_rule_type(r, None, None, None).unwrap())
+            .collect();
+        let router = make_router(rules(), MockClashResolver::new())
+            .await
+            .unwrap();
+        assert_eq!(router.rule_plan_summary().inline_rules, len);
+        assert_eq!(router.execution.compiled.slots.len() < len, len >= 8);
+        for ip in [
+            "10.1.1.1",
+            "10.0.0.0",
+            "2001:db8:1::1",
+            "::1",
+            "203.0.113.255",
+            "255.255.255.255",
+            "::",
+            "ffff::1",
+        ] {
+            let mut sess = domain_session("target.test");
+            sess.resolved_ip = Some(ip.parse().unwrap());
+            let want = reference.iter().position(|rule| rule.apply(&sess));
+            assert_eq!(
+                router
+                    .execution
+                    .match_index_with_process(&mut sess, &mut |_| {})
+                    .await,
+                want,
+                "{ip} len={len}"
+            );
+            #[cfg(feature = "mcp")]
+            if let Some(i) = want {
+                assert!(
+                    matches!(router.execution.preview(&mut sess),crate::app::router::RoutePreview::Matched(j,_) if i==j)
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn cidr_batches_do_not_cross_dns_source_or_domain_boundaries() {
+    let mut resolver = MockClashResolver::new();
+    resolver
+        .expect_resolve()
+        .once()
+        .returning(|_, _| Ok(Some("192.0.2.1".parse().unwrap())));
+    let mut lines = vec!["IP-CIDR,192.0.2.0/24,no,no-resolve"; 8];
+    lines.extend(["SRC-IP-CIDR,203.0.113.0/24,src"; 8]);
+    lines.push("DOMAIN,early.test,early");
+    lines.extend(["IP-CIDR,192.0.2.0/24,late"; 8]);
+    let router = make_router(rules_with_padding(&lines, 65), resolver)
+        .await
+        .unwrap();
+    let mut sess = domain_session("late.test");
+    #[cfg(feature = "mcp")]
+    assert!(matches!(
+        router.execution.preview(&mut sess),
+        crate::app::router::RoutePreview::Incomplete(17, "ip_required")
+    ));
+    assert_eq!(router.match_route(&mut sess).await.0, "late");
+    assert_eq!(
+        router
+            .match_route(&mut domain_session("early.test"))
+            .await
+            .0,
+        "early"
+    );
+    let mut src = domain_session("early.test");
+    src.source = "203.0.113.1:42".parse().unwrap();
+    assert_eq!(router.match_route(&mut src).await.0, "src");
+}
+
+#[tokio::test]
+async fn geoip_reuses_positive_and_negative_lookups_but_not_untrusted_country() {
+    use crate::common::mmdb::{MmdbLookupCountry, MockMmdbLookupTrait};
+    for found in [true, false] {
+        let mut db = MockMmdbLookupTrait::new();
+        db.expect_lookup_country().once().returning(move |_| {
+            if found {
+                Ok(MmdbLookupCountry {
+                    country_code: "US".into(),
+                })
+            } else {
+                Err(std::io::ErrorKind::NotFound.into())
+            }
+        });
+        let mut resolver = MockClashResolver::new();
+        resolver
+            .expect_resolve()
+            .once()
+            .returning(|_, _| Ok(Some("192.0.2.1".parse().unwrap())));
+        let router = Router::new(
+            rules_with_padding(
+                &["GEOIP,US,no,no-resolve", "GEOIP,CN,miss", "GEOIP,US,hit"],
+                3,
+            ),
+            Default::default(),
+            Arc::new(resolver),
+            Some(Arc::new(db)),
+            None,
+            None,
+            String::new(),
+        )
+        .await
+        .unwrap();
+        let mut sess = domain_session("late.test");
+        assert_eq!(
+            router
+                .execution
+                .match_index_with_process(&mut sess, &mut |_| {})
+                .await,
+            found.then_some(2)
+        );
+    }
+    let mut db = MockMmdbLookupTrait::new();
+    db.expect_lookup_country().once().returning(|_| {
+        Ok(MmdbLookupCountry {
+            country_code: "US".into(),
+        })
+    });
+    let router = Router::new(
+        rules_with_padding(&["GEOIP,CN,wrong"], 1),
+        Default::default(),
+        Arc::new(MockClashResolver::new()),
+        Some(Arc::new(db)),
+        None,
+        None,
+        String::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(router.rule_plan_summary().inline_rules, 0);
+    let mut sess = domain_session("stale.test");
+    sess.country = Some("CN".into());
+    sess.resolved_ip = Some("192.0.2.1".parse().unwrap());
+    assert_eq!(
+        router
+            .execution
+            .match_index_with_process(&mut sess, &mut |_| {})
+            .await,
+        None
+    );
+}

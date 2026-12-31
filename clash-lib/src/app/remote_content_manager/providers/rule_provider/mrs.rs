@@ -358,6 +358,36 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
     #[test]
+    fn mrs_intervals_keep_inclusive_bounds_and_address_families() {
+        let mut bytes = vec![IP_CIDR_SET_VERSION];
+        bytes.extend(3i64.to_be_bytes());
+        for addr in [
+            "::ffff:192.0.2.5",
+            "::ffff:192.0.2.9",
+            "2001:db8::1",
+            "2001:db8::3",
+            "::ffff:192.0.2.2",
+            "::ffff:192.0.2.4",
+        ] {
+            bytes.extend(addr.parse::<Ipv6Addr>().unwrap().octets());
+        }
+        let RuleContent::Ipcidr(set) =
+            parse_ipcidr_payload(&mut bytes.as_slice()).unwrap()
+        else {
+            panic!("missing IP set")
+        };
+        assert_eq!(set.interval_counts(), (1, 1));
+        for addr in ["192.0.2.2", "192.0.2.9", "2001:db8::1", "2001:db8::3"] {
+            assert!(set.contains(addr.parse().unwrap()));
+        }
+        for addr in ["192.0.2.1", "192.0.2.10", "2001:db8::", "2001:db8::4"] {
+            assert!(!set.contains(addr.parse().unwrap()));
+        }
+        bytes.pop();
+        assert!(parse_ipcidr_payload(&mut bytes.as_slice()).is_err());
+    }
+
+    #[test]
     fn test_range_to_cidrs_single_ip_v4() {
         let start = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1));
         let end = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1));

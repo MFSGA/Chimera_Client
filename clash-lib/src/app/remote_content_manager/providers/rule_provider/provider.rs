@@ -736,7 +736,7 @@ fn bench_route036_provider() {
         }
         eprintln!(
             "BENCH provider-{stride} {}",
-            start.elapsed().as_nanos() / 200000
+            start.elapsed().as_secs_f64() * 1e9 / 200000.0
         );
     }
 }

@@ -6,7 +6,10 @@
 
 use tracing::{info, trace};
 
-use super::{RuleMatcher, RuleSnapshot, compiled::CompiledRuleSet};
+use super::{
+    RuleMatcher, RuleSnapshot,
+    compiled::{CompiledRuleSet, Decision},
+};
 use crate::{Session, app::dns::ThreadSafeDNSResolver, common::mmdb::MmdbLookup};
 
 const MATCH: &str = "MATCH";
@@ -71,7 +74,7 @@ impl RuleExecution {
     #[cfg(feature = "mcp")]
     pub(super) fn preview(&self, sess: &mut Session) -> super::RoutePreview<'_> {
         use super::RoutePreview;
-        self.populate_geo(sess);
+        let geo_ip = self.populate_route_geo(sess);
         let hit = self.compiled.domain_hit(sess);
         let stop = hit.unwrap_or(self.rules.len());
         for slot in &self.compiled.slots {
@@ -81,16 +84,20 @@ impl RuleExecution {
             }
             let mut process = false;
             let matched =
-                slot.evaluate(&self.rules, sess, true, &mut |_| process = true);
+                slot.evaluate(&self.rules, sess, true, geo_ip, &mut |_| {
+                    process = true
+                });
             if process {
                 return RoutePreview::Incomplete(i, "process_required");
             }
             match matched {
-                None => return RoutePreview::Incomplete(i, "ip_required"),
-                Some(true) => {
+                Decision::NeedIp => {
+                    return RoutePreview::Incomplete(i, "ip_required");
+                }
+                Decision::Hit(i) => {
                     return RoutePreview::Matched(i, self.rules[i].as_ref());
                 }
-                Some(false) => {}
+                Decision::Miss => {}
             }
         }
         hit.map_or(RoutePreview::Implicit, |i| {
@@ -127,7 +134,7 @@ impl RuleExecution {
         // As in clash-rs 624b4265 match_entries, enrich once for the
         // initial address or when lazy DNS supplies it. A missing MMDB row
         // must not repeat the lookup for every unrelated predicate.
-        self.populate_geo(sess);
+        let mut geo_ip = self.populate_route_geo(sess);
         let mut ip_resolution_attempted = sess.resolved_ip.is_some();
 
         // The minimum indexed match proves that only earlier, non-indexed
@@ -144,9 +151,10 @@ impl RuleExecution {
                 &self.rules,
                 sess,
                 !ip_resolution_attempted,
+                geo_ip,
                 find_process,
             );
-            if matched.is_none() {
+            if matches!(matched, Decision::NeedIp) {
                 if !ip_resolution_attempted
                     && let Some(domain) = sess.destination.domain()
                 {
@@ -155,17 +163,30 @@ impl RuleExecution {
                         self.dns_resolver.resolve(domain, false).await
                     {
                         sess.resolved_ip = Some(ip);
-                        self.populate_geo(sess);
+                        geo_ip = self.populate_route_geo(sess);
                     }
                 }
-                matched = slot.evaluate(&self.rules, sess, false, find_process);
+                matched =
+                    slot.evaluate(&self.rules, sess, false, geo_ip, find_process);
             }
 
-            if matched.unwrap_or(false) {
+            if let Decision::Hit(index) = matched {
                 return Some(index);
             }
         }
         hit
+    }
+
+    // Only reuse a lookup (including a miss) performed for this address
+    // in this evaluation. Caller-supplied country metadata has no provenance.
+    fn populate_route_geo(&self, sess: &mut Session) -> Option<std::net::IpAddr> {
+        let lookup = sess.country.is_none() && self.country_mmdb.is_some();
+        self.populate_geo(sess);
+        if lookup {
+            sess.resolved_ip.or(sess.destination.ip())
+        } else {
+            None
+        }
     }
 
     pub(super) fn populate_geo(&self, sess: &mut Session) {
