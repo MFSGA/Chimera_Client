@@ -50,43 +50,19 @@ pub(super) struct Receipt {
 #[derive(Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Action {
-    SetMode {
-        mode: String,
-    },
-    CloseConnection {
-        connection_id: String,
-    },
+    SetMode { mode: String },
+    CloseConnection { connection_id: String },
     CloseAllConnections,
-    SelectProxy {
-        report_id: String,
-        node_id: String,
-    },
-    RepairRoute {
-        report_id: String,
-        node_id: String,
-    },
-    DnsQuery {
-        domain: String,
-        record_type: String,
-    },
+    SelectProxy { report_id: String, node_id: String },
+    RepairRoute { report_id: String, node_id: String },
+    DnsQuery { domain: String, record_type: String },
     FlushDnsCache,
-    UpdateProxyProvider {
-        provider_id: String,
-    },
-    UpdateRuleProvider {
-        provider_id: String,
-    },
-    HealthcheckProxyProvider {
-        provider_id: String,
-    },
-    UpdateConfig {
-        log_level: Option<String>,
-        ipv6: Option<bool>,
-    },
+    UpdateProxyProvider { provider_id: String },
+    UpdateRuleProvider { provider_id: String },
+    HealthcheckProxyProvider { provider_id: String },
+    UpdateConfig { ipv6: bool },
     ReloadConfig,
-    CheckEgress {
-        node_id: String,
-    },
+    CheckEgress { node_id: String },
 }
 
 #[derive(Clone)]
@@ -270,7 +246,7 @@ impl Action {
                 "Run this subscription's configured health checks, potentially contacting every node."
             }
             UpdateConfig { .. } => {
-                "Apply runtime log level or IPv6 settings. Verbose logs may expose traffic metadata. The config file stays unchanged."
+                "Change IPv6 resolution in the running controller. The config file stays unchanged."
             }
             ReloadConfig => {
                 "Reload the current on-disk configuration, replacing runtime overrides. The controller may disconnect."
@@ -347,21 +323,10 @@ impl Action {
                 parse(provider_id)?;
                 Ok(Value::Null)
             }
-            UpdateConfig { log_level, ipv6 } => {
-                if (log_level.is_none() && ipv6.is_none())
-                    || log_level.as_deref().is_some_and(|v| {
-                        !matches!(
-                            v,
-                            "info" | "warning" | "error" | "debug" | "trace"
-                        )
-                    })
-                {
-                    return Err(error("Invalid runtime settings"));
-                }
-                Ok(summary(
-                    &mcp.read("/configs").await?,
-                    &["log-level", "ipv6"],
-                ))
+            UpdateConfig { .. } => {
+                let current = mcp.read("/configs").await?;
+                let ipv6 = current["ipv6"].as_bool().ok_or_else(conflict)?;
+                Ok(json!({"ipv6":ipv6}))
             }
             FlushDnsCache | CloseAllConnections | ReloadConfig => Ok(Value::Null),
         }
@@ -463,20 +428,11 @@ impl Action {
                 )
                 .await
             }
-            UpdateConfig { log_level, ipv6 } => {
-                let mut patch = json!({});
-                if let Some(level) = log_level {
-                    patch["log-level"] = json!(level);
-                }
-                if let Some(value) = ipv6 {
-                    patch["ipv6"] = json!(value);
-                }
+            UpdateConfig { ipv6 } => {
+                let patch = json!({"ipv6":ipv6});
                 send(mcp, Method::PATCH, "/configs", patch.clone()).await?;
                 let after = mcp.read("/configs").await?;
-                if !patch
-                    .as_object()
-                    .is_some_and(|map| map.iter().all(|(k, v)| after[k] == *v))
-                {
+                if after["ipv6"] != *ipv6 {
                     return Err(conflict());
                 }
                 Ok(json!({"status":"verified","settings":patch,"restore":before}))
@@ -628,4 +584,23 @@ async fn apply(app: &Approval, ticket: &Ticket) -> Result<Value> {
         .action
         .execute(&app.mcp, &access, &ticket.before)
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn runtime_patch_only_accepts_verifiable_resolver_setting() {
+        let decode = |action: Value| {
+            serde_json::from_value::<Proposal>(json!({"action":action}))
+        };
+        assert!(decode(json!({"kind":"update_config","ipv6":false})).is_ok());
+        assert!(
+            decode(json!({"kind":"update_config","log_level":"debug","ipv6":true}))
+                .is_err()
+        );
+        assert!(
+            decode(json!({"kind":"update_config","payload":"port: 0"})).is_err()
+        );
+    }
 }

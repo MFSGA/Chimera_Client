@@ -29,4 +29,4 @@ description: Diagnose routing, DNS, node health and failures on a running local 
 - 切换或修复还需 probe 授权。用上述报告和节点 ID 申请 select_proxy 或 repair_route。后者会复测并在失败时尝试回退。rollback_unverified 时请用户核对实际节点。
 - check_egress 会让 Cloudflare 看到直连与代理出口。仅在用户同意后使用。结果仅代表该站点。
 - dns_query、订阅刷新及健康检查可能外联。关闭连接和重置 DNS 无法撤销。执行前说明影响范围。
-- validate_config 仅接受脱敏片段。update_config 仅影响运行时日志等级与 IPv6。reload_config 读取当前文件，重载后重新连接核验。
+- validate_config 仅接受脱敏片段。update_config 仅影响运行时解析器的 IPv6 开关。reload_config 读取当前文件，重载后重新连接核验。

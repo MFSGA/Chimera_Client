@@ -1123,9 +1123,11 @@ mcp: true
 | --- | --- | --- |
 | 5 | set_mode、close_connection、close_all_connections、select_proxy | configured 清除模式覆盖。断开操作只能确认 Controller 接受请求。切换要求同一授权的近期成功报告和相同组版本 |
 | 6 | dns_query、flush_dns_cache、update_proxy_provider、update_rule_provider、healthcheck_proxy_provider | 仅 A/AAAA，返回响应码、类型与 TTL。复用增强 DNS reset，保留 fake IP。订阅操作仅使用已有 provider_id，可能触发外联。检查完成不保证所有节点健康 |
-| 7 | validate_config 工具、update_config、reload_config | 离线校验脱敏 YAML，最多 64 KiB，仅返回范围、有效性和错误码。运行时仅改 log_level、ipv6，读回后附恢复值，恢复需重新确认。重载只用当前文件并沿用内核失败恢复逻辑。禁止任意路径和配置文件写入 |
+| 7 | validate_config 工具、update_config、reload_config | 离线校验脱敏 YAML，最多 64 KiB，仅返回范围、有效性和错误码。运行时仅改解析器 ipv6，读回后附恢复值，恢复需重新确认。重载只用当前文件并沿用内核失败恢复逻辑。禁止任意路径和配置文件写入 |
 | 8 | check_egress、repair_route | 出口对照仅向 www.cloudflare.com 的 /cdn-cgi/trace 发起直连及单节点 HTTPS，最多读取 4 KiB，仅返回是否一致或未知。不能推断其他站点、IPv6 或 DNS 均无泄漏。修复在审批后切换并复测，失败时按预期版本尝试恢复，rollback_unverified 需人工核对 |
 
 `select_proxy` 和 `repair_route` 传 report_id、node_id。切换写入通过内部路由检查选择版本、成员与提供者版本，外部 Controller 不注册这些内部路由。并发订阅变更与缓存持久化不构成原子事务。重载、订阅更新、关闭连接和 DNS 重置不能用通用撤销恢复。尚未接入任意配置持久化、进程重启、地理库更新和平台脚本。
 
-本地验证 `cargo test --offline --locked -p clash-lib --features mcp --lib -- mcp app::api::handlers::probes:: proxy::group::selector:: --test-threads=2` 通过 65 项，`cargo test --offline --locked -p clash-lib --features mcp,aws-lc-rs --test api_probe_tests -- --test-threads=2` 通过 13 项。`cargo check --offline --locked -p clash-lib --no-default-features`、`cargo fmt --all -- --check` 通过。用模拟 Controller 验证单次确认、跨授权隔离、字段过滤和复测失败回退。尚需真实客户端、订阅、重载及公网出口互操作验证。回退可撤销本批代码并重启，已执行的外部操作需单独核查。
+本地验证 `cargo test --offline --locked -p clash-lib --features mcp --lib -- mcp app::api::handlers::probes:: proxy::group::selector:: --test-threads=2` 通过 66 项，`cargo test --offline --locked -p clash-lib --features mcp,aws-lc-rs --test api_probe_tests -- --test-threads=2` 通过 13 项。`cargo check --offline --locked -p clash-lib --no-default-features`、`cargo fmt --all -- --check` 通过。用模拟 Controller 验证单次确认、跨授权隔离、字段过滤和复测失败回退。尚需真实客户端、订阅、重载及公网出口互操作验证。回退可撤销本批代码并重启，已执行的外部操作需单独核查。
+
+独立复核发现 Controller 日志级别的读回值无法证明已安装的日志过滤器生效。本批拒绝 log_level，包括与 ipv6 混传。后续如需开放，先验证运行中日志真实输出。`cargo test --offline --locked -p clash-lib --features mcp,aws-lc-rs --test api_tests -- client_capability_controller_endpoints_expose_validation_and_mode_override test_config_reload_via_empty_path_uses_stored_config_path test_config_reload_rejects_empty_or_directory_path_without_panicking --test-threads=1` 通过 3 项。`cargo clippy --offline --locked -p clash-lib --all-targets --all-features -- -D warnings` 通过。
