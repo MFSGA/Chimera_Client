@@ -7,6 +7,7 @@ pub(super) mod inventory;
 pub(super) mod logs;
 mod oauth;
 pub(super) mod operations;
+pub(super) mod privacy;
 mod providers;
 mod store;
 mod tools;

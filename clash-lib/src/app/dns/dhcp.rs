@@ -75,6 +75,14 @@ impl Debug for DhcpClient {
 
 #[async_trait]
 impl Client for DhcpClient {
+    #[cfg(feature = "mcp")]
+    fn privacy_profile(&self) -> super::health::PrivacyProfile {
+        super::health::PrivacyProfile {
+            transport: Some("dhcp"),
+            route: Some("dynamic"),
+            ecs: false,
+        }
+    }
     fn id(&self) -> String {
         format!("dhcp#{}", self.iface.name)
     }

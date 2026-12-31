@@ -689,15 +689,28 @@ impl ChimeraMcp {
     }
 
     #[tool(
-        description = "Passive DNS/TUN/IPv6 privacy review only. No public IP queries, cannot prove a leak or absence of leaks.",
+        description = "Inspect DNS upstream roles, plaintext transport, configured ECS and route uncertainty without sending traffic or revealing addresses.",
+        annotations(read_only_hint = true)
+    )]
+    async fn inspect_dns_privacy(&self) -> ResultData {
+        Ok(CallToolResult::structured(
+            self.read("/__mcp/dns-privacy").await?,
+        ))
+    }
+
+    #[tool(
+        description = "Review passive leak risks and DNS transport privacy. Does not run external queries.",
         annotations(read_only_hint = true)
     )]
     async fn check_leaks(&self) -> ResultData {
         let state = self.read("/diagnostics").await?;
         let config = self.read("/configs").await?;
-        Ok(CallToolResult::structured(super::insight::privacy_review(
-            &state, &config,
-        )))
+        let mut review = super::insight::privacy_review(&state, &config);
+        review["dnsPrivacy"] = self
+            .read("/__mcp/dns-privacy")
+            .await
+            .unwrap_or_else(|_| json!({"status":"unavailable"}));
+        Ok(CallToolResult::structured(review))
     }
 
     #[tool(

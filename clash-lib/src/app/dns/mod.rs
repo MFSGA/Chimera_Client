@@ -56,6 +56,11 @@ pub use server::exchange_with_resolver;
 pub trait Client: Sync + Send + Debug {
     /// used to identify the client for logging
     fn id(&self) -> String;
+    /// Configuration evidence only. No addresses or exchange contents.
+    #[cfg(feature = "mcp")]
+    fn privacy_profile(&self) -> health::PrivacyProfile {
+        Default::default()
+    }
     async fn exchange(&self, msg: &op::Message) -> anyhow::Result<op::Message>;
 
     /// S04b-n strict-only capability. Return the physical socket IDs reported

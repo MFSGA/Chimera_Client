@@ -1758,6 +1758,34 @@ impl Debug for DnsClient {
 
 #[async_trait]
 impl Client for DnsClient {
+    #[cfg(feature = "mcp")]
+    fn privacy_profile(&self) -> super::health::PrivacyProfile {
+        // SharedOutboundHandler::proto() is a placeholder, even for named proxies.
+        // A missing named proxy can fall back to direct at dial time.
+        let route = if self.rule_dispatch.is_some() {
+            "rules"
+        } else if self.proxy.name() == crate::config::internal::proxy::PROXY_DIRECT {
+            "direct"
+        } else {
+            "named_outbound"
+        };
+        let transport = match self.net {
+            DNSNetMode::Udp => "udp",
+            DNSNetMode::Tcp => "tcp",
+            DNSNetMode::DoH => "doh",
+            DNSNetMode::DoT => "dot",
+            DNSNetMode::Dhcp => "dhcp",
+        };
+        super::health::PrivacyProfile {
+            transport: Some(transport),
+            route: Some(route),
+            ecs: self
+                .ecs
+                .as_ref()
+                .is_some_and(|e| e.ipv4.is_some() || e.ipv6.is_some()),
+        }
+    }
+
     fn id(&self) -> String {
         format!("{}#{}:{}", self.net, self.host, self.port)
     }

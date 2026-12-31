@@ -15,6 +15,15 @@ use serde::Serialize;
 
 use super::{Client, ThreadSafeDNSClient};
 
+/// Runtime capabilities of one resolver, independent of its observed success.
+#[cfg(feature = "mcp")]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PrivacyProfile {
+    pub(crate) transport: Option<&'static str>,
+    pub(crate) route: Option<&'static str>,
+    pub(crate) ecs: bool,
+}
+
 /// Passive observations expire without new queries; silence is not health.
 const OBSERVATION_MAX_AGE_SECS: u64 = 300;
 
@@ -31,6 +40,9 @@ pub enum DnsHealthStatus {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DnsUpstreamHealth {
+    #[cfg(feature = "mcp")]
+    #[serde(skip)]
+    pub privacy: PrivacyProfile,
     pub server: String,
     pub status: DnsHealthStatus,
     pub successes: u64,
@@ -114,6 +126,8 @@ impl DnsHealthTracker {
         state.clients.push((
             group.to_owned(),
             DnsUpstreamHealth {
+                #[cfg(feature = "mcp")]
+                privacy: Default::default(),
                 server,
                 status: DnsHealthStatus::Unknown,
                 successes: 0,
@@ -293,6 +307,11 @@ impl Client for ObservedClient {
         self.inner.id()
     }
 
+    #[cfg(feature = "mcp")]
+    fn privacy_profile(&self) -> PrivacyProfile {
+        self.inner.privacy_profile()
+    }
+
     async fn exchange(&self, request: &Message) -> Result<Message> {
         let result = self.inner.exchange(request).await;
         self.tracker.record(self.index, &result);
@@ -322,6 +341,11 @@ pub(crate) fn observe_clients(
         .into_iter()
         .map(|client| {
             let index = tracker.register(group, client.id());
+            #[cfg(feature = "mcp")]
+            {
+                let profile = client.privacy_profile();
+                tracker.lock().clients[index].1.privacy = profile;
+            }
             Arc::new(ObservedClient {
                 inner: client,
                 tracker: tracker.clone(),
