@@ -13,20 +13,24 @@ const TWO_LEVEL_SLDS: &[&str] = &[
 ];
 
 /// Approximates the registrable domain without a public suffix list.
-pub fn domain_suffix(host: &str) -> String {
-    let host = host.trim_end_matches('.').to_ascii_lowercase();
-    let labels: Vec<&str> = host.split('.').collect();
-    let n = labels.len();
-    if n <= 2 {
-        return host;
-    }
-    let keep = if labels[n - 1].len() == 2 && TWO_LEVEL_SLDS.contains(&labels[n - 2])
-    {
-        3
-    } else {
-        2
+fn domain_suffix(host: &str) -> String {
+    // Same approximation as upstream, without a labels Vec or join per flow.
+    let host = host.trim_end_matches('.');
+    let mut labels = host.rsplit('.');
+    let tld = labels.next().unwrap_or_default();
+    let Some(second) = labels.next() else {
+        return host.to_ascii_lowercase();
     };
-    labels[n - keep..].join(".")
+    let mut bytes = tld.len() + 1 + second.len();
+    if tld.len() == 2
+        && TWO_LEVEL_SLDS
+            .iter()
+            .any(|s| s.eq_ignore_ascii_case(second))
+        && let Some(third) = labels.next()
+    {
+        bytes += third.len() + 1;
+    }
+    host[host.len() - bytes..].to_ascii_lowercase()
 }
 
 fn destination(raw: &str) -> (String, Option<u16>) {
@@ -48,6 +52,13 @@ pub(crate) fn clusters<'a>(
     versions: DecisionVersions,
     closed: &[RecentClosure],
 ) -> Value {
+    struct Cluster {
+        flow: uuid::Uuid,
+        at: i64,
+        later: bool,
+        count: usize,
+        signals: Vec<(Option<crate::app::dispatcher::attribution::Cause>, usize)>,
+    }
     let mut groups = HashMap::new();
     let mut rows = Vec::new();
     for e in entries.take(128).filter(|e| e.current(versions)) {
@@ -69,24 +80,36 @@ pub(crate) fn clusters<'a>(
             }
             continue;
         }
-        let cause = if silent {
-            json!("noResponse")
-        } else {
-            json!(e.cause())
-        };
-        let i=*row.get_or_insert_with(||{
-      rows.push(json!({"sampleFlowId":d.flow_id,"lastAtMs":d.recorded_at_ms,"laterOpened":*recovered,"count":0,"signals":{}}));
-      rows.len()-1
-   });
+        let cause = (!silent).then(|| e.cause());
+        let i = *row.get_or_insert_with(|| {
+            rows.push(Cluster {
+                flow: d.flow_id,
+                at: d.recorded_at_ms,
+                later: *recovered,
+                count: 0,
+                signals: Vec::new(),
+            });
+            rows.len() - 1
+        });
         let item = &mut rows[i];
-        item["count"] = json!(item["count"].as_u64().unwrap_or(0) + 1);
-        let count = &mut item["signals"][cause.as_str().unwrap_or("unknown")];
-        *count = json!(count.as_u64().unwrap_or(0) + 1);
+        item.count += 1;
+        if let Some((_, n)) = item.signals.iter_mut().find(|(c, _)| *c == cause) {
+            *n += 1
+        } else {
+            item.signals.push((cause, 1))
+        }
     }
-    rows.sort_by_key(|v| std::cmp::Reverse(v["count"].as_u64()));
-    rows.truncate(12);
-    Value::Array(rows)
+    rows.sort_by_key(|v| std::cmp::Reverse(v.count));
+    Value::Array(rows.into_iter().take(12).map(|row|{
+        let mut signals=json!({});
+        for (cause,n) in row.signals {
+            let label=cause.map(|c|json!(c)).unwrap_or_else(||json!("noResponse"));
+            signals[label.as_str().unwrap_or("unknown")]=json!(n);
+        }
+        json!({"sampleFlowId":row.flow,"lastAtMs":row.at,"laterOpened":row.later,"count":row.count,"signals":signals})
+    }).collect())
 }
+
 // A confidence label describes support for an observation, not a probability.
 pub(super) fn rank(cluster: &Value) -> Value {
     let mut rows: Vec<_> = cluster["signals"]
@@ -99,24 +122,119 @@ pub(super) fn rank(cluster: &Value) -> Value {
     let total = cluster["count"].as_u64().unwrap_or(0);
     let recovered = cluster["laterOpened"] == true;
     let conflict = rows.iter().any(|&(c, _)| c == "conflict");
-    let ranked=rows.into_iter().take(3).map(|(cause,count)|{
- let advice=super::insight::diagnosis(&json!({"attribution":{"cause":cause,"current":true}}));
- let step=advice["nextStep"].as_str().unwrap_or("collect_more_evidence");
- let specific=!matches!(cause,"proxyEndpoint"|"proxyReply"|"noResponse")&&step!="collect_more_evidence";
- let (confidence,reason,next)=if conflict{("insufficient","conflicting_identity","verify_flow_identity")}
- else if recovered{("low","later_connection_opened","check_for_recurrence")}
- else if count<=total/2{("low","mixed_signals","collect_more_evidence")}
- else if !specific{("low","ambiguous_stage","compare_service_paths")}
- else if count>=3 && count==total{("high","repeated_consistent_stage",step)}
- else{("medium","observed_stage",step)};
- json!({"signal":cause,"samples":count,"confidence":confidence,"reason":reason,"nextStep":next})
- }).collect();
+    let mut ranked = Vec::with_capacity(3);
+    for (cause, count) in rows.into_iter().take(3) {
+        let step = super::insight::next_step(cause);
+        let specific =
+            !matches!(cause, "proxyEndpoint" | "proxyReply" | "noResponse")
+                && step != "collect_more_evidence";
+        let (confidence, reason, next) = if conflict {
+            (
+                "insufficient",
+                "conflicting_identity",
+                "verify_flow_identity",
+            )
+        } else if recovered {
+            ("low", "later_connection_opened", "check_for_recurrence")
+        } else if count <= total / 2 {
+            ("low", "mixed_signals", "collect_more_evidence")
+        } else if !specific {
+            ("low", "ambiguous_stage", "compare_service_paths")
+        } else if count >= 3 && count == total {
+            ("high", "repeated_consistent_stage", step)
+        } else {
+            ("medium", "observed_stage", step)
+        };
+        ranked.push(json!({"signal":cause,"samples":count,"confidence":confidence,"reason":reason,"nextStep":next}));
+    }
     Value::Array(ranked)
+}
+
+// Reuse Smart's penalty-first ranking. A live HTTP measurement already
+// includes DNS-independent dial, TLS and response time; don't add them again.
+pub(super) fn recommend(report: &mut Value, smart: Option<&Value>) {
+    use crate::proxy::group::smart::policy;
+    use std::time::Duration;
+    let chain = !report["chainId"].is_null();
+    let mut scores = Vec::new();
+    let mut details = Vec::new();
+    for (index, node) in report["nodes"].as_array().into_iter().flatten().enumerate()
+    {
+        if node["matched"] != true || (chain && index == 0) {
+            continue;
+        }
+        let (Some(name), Some(ms)) =
+            (node["nodeId"].as_str(), node["elapsedMs"].as_u64())
+        else {
+            continue;
+        };
+        let candidate = smart.and_then(|s| {
+            s["alternatives"]
+                .as_array()?
+                .iter()
+                .find(|v| v["id"] == name)
+        });
+        if smart.is_some() && candidate.is_none() {
+            continue;
+        }
+        let penalty = candidate
+            .and_then(|v| v["penalty"].as_u64())
+            .unwrap_or(0)
+            .min(u32::MAX as u64) as u32;
+        let adjusted = candidate.and_then(|v| v["adjustedDelayMs"].as_u64());
+        let delay = adjusted.map_or(ms, |d| ms.saturating_add(d) / 2);
+        scores.push(policy::Candidate {
+            name,
+            alive: true,
+            adjusted_delay: Some(Duration::from_millis(delay)),
+            penalty,
+            penalty_source: None,
+        });
+        details.push(json!({"id":name,"httpStatus":node["http"]["statusCode"],"serviceMs":ms,"smartDelayMs":adjusted,"penalty":penalty,"scoreMs":delay,"recent":candidate.map(|c|&c["recent"])}));
+    }
+    let winner = policy::choose(&scores, None, Duration::ZERO);
+    let result = winner.map(|i| details[i].clone()).unwrap_or(Value::Null);
+    report["status"] = json!(if winner.is_none() {
+        "insufficient_evidence"
+    } else {
+        "candidate"
+    });
+    report["basis"] = json!(if smart.is_some() {
+        "service_and_smart"
+    } else if chain {
+        "full_chain_alternative"
+    } else {
+        "service_sample"
+    });
+    report[if smart.is_some() || chain {
+        "backup"
+    } else {
+        "bestMeasured"
+    }] = result;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn matched_service_and_smart_policy_are_both_required() {
+        let mut r = json!({"nodes":[
+         {"nodeId":"blocked","matched":false,"elapsedMs":1},
+         {"nodeId":"unstable","matched":true,"elapsedMs":2},
+         {"nodeId":"healthy","matched":true,"elapsedMs":45},
+         {"nodeId":"outside","matched":true,"elapsedMs":3}
+        ]});
+        let smart = json!({"alternatives":[
+         {"id":"blocked","penalty":0},
+         {"id":"unstable","penalty":2,"adjustedDelayMs":5},
+         {"id":"healthy","penalty":0,"adjustedDelayMs":55}
+        ]});
+        recommend(&mut r, Some(&smart));
+        assert_eq!(r["backup"]["id"], "healthy");
+        assert_eq!(r["backup"]["scoreMs"], 50);
+        recommend(&mut r, Some(&json!({"alternatives":[]})));
+        assert!(r["backup"].is_null());
+    }
     #[test]
     fn ranked_signals_require_consistent_evidence() {
         for (signals, later, expected) in [

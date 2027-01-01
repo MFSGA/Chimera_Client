@@ -1197,3 +1197,67 @@ uv run --no-project --offline --with ruff ruff check tools/mcp_codex_smoke.py
 ```
 
 CLI 两项测试通过。默认构建存在 macOS 调试版链接器的展开表大小警告。另在路径修复前通过三项 Controller 集成回归，命令与上节一致。
+
+## AI 故障诊断与服务级备用节点
+
+基线为 Chimera_Client `a2346700`。参考 clash-rs `0b623aa9` 的
+`mcp/suggest.rs` 后缀分组及无响应信号、meow-rs `387a890e` 的
+logbook 和 chain-health。沿用本地路径决策、授权存储和 Controller 探测器。
+不引入独立代理进程或第二套选路器。
+
+### 被动诊断
+
+`diagnose_network` 按需扫描最近最多 128 条决策，排除过期版本和缺失目标，
+按近似域名后缀或 IP、端口、逻辑出口和规则分组。只返回前 12 组，每组最多
+3 条归因。后缀采用启发式算法，共享域名下的不同服务可能合并。
+无响应只在最近 16 条关闭记录中按流 ID 匹配已上传但无下载的连接。
+后续建联成功不等于应用恢复。重复且一致的明确阶段信号至少 3 次才标为 high。
+混合、缺失或冲突的证据需要复核。置信度描述观测阶段，不代表预测概率。
+
+`operationHistory` 是所有已授权本机只读客户端可见的操作摘要。
+复用 `chimera-mcp.yaml` 的原子更新，保留最近 64 条已批准操作与服务、代理链检测结果。
+时间为 Unix 秒，verified 为空表示没有明确核验结果。仅保存时间、类别和核验标志。
+历史故障明细仍在内存，重启后不会恢复原始流量、域名或工具报告。
+写盘失败会记录警告，不重试已执行的操作。
+
+### 服务与多跳代理
+
+重新连接时在本机勾选主动检查和服务检查。旧授权默认无新权限。
+默认服务是 generate-204 和 cloudflare。要验证业务目标，可在本机配置明确允许的服务。
+下例替换默认列表，未配置的站点不会被自动探测。
+
+```yaml
+diagnostic-targets:
+  - id: github
+    host: github.com
+    path: /
+    expected-status: "200-299"
+    allow-direct: false
+  - id: chatgpt
+    host: chatgpt.com
+    path: /
+    expected-status: "200-299"
+    allow-direct: false
+```
+
+1. 调用 `list_probe_options` 获取服务 ID 和节点 UUID。
+2. 对 `check_service` 提交 `{"service_id":"github","node_ids":["<节点 UUID>"]}`。
+   仅执行已配置的 HTTPS HEAD，沿用现有并发限制、超时与地址校验。
+   最多比较三个节点。HTTP 状态须符合配置且低于 400 才可推荐。
+   登录、地区、内容可用性及吞吐均需另行验证。
+3. 诊断多跳时给两个工具传同一个 `chain_id`。当前入口自动纳入，
+   最多额外比较一个入口。入口单测与完整链路分别展示。链路结果不用于单节点推荐。
+4. 单节点比较后，用 `recommend_backup` 提交 `group_id` 和 `service_id`。
+   后者与 `target` 互斥。只读取同一授权、实例、配置、策略和网络版本下
+   120 秒内该服务最后一次非链式比较。内存最多存 32 份服务报告。
+   Smart 只返回排序前 128 个候选，超出范围的节点不参与本次比较。
+   将通过服务检查的节点与目标 Smart 备选取交集，排除预测首选、嵌套组、
+   冷却和不可用成员。优先低惩罚，再比较实测耗时与 Smart 调整延迟的均值。
+   缺少历史延迟时只用本轮耗时。普通备用推荐仍要求已有测速样本。该结果不写入转发评分，不会自动切换节点。
+   无匹配时返回证据不足。移除服务授权可阻止后续调用。
+
+### 本地验证
+
+- `CARGO_INCREMENTAL=0 cargo test --locked --offline -p clash-lib --features mcp --lib -- app::api::mcp:: incident_ app::api::handlers::probes:: proxy::group::smart::` 通过 128 项，性能用例单独运行。
+- `CARGO_INCREMENTAL=0 cargo test --locked --offline -p clash-lib --features mcp --lib -- --ignored incident_timing --nocapture` 用相同后缀的合成事件，每档 250 次。macOS ARM64 debug 单次测量中，16 条从 37.4 降至 23.3 微秒，128 条从 191.9 降至 119.8 微秒。对照为本轮初版聚类，优化了后缀分配和逐事件 JSON 构造。1024 条输入只检查前 128 条。未测线上转发吞吐、真实服务或模型回答准确率。
+- `cargo fmt --all -- --check` 和 `git diff --check` 通过。回滚时按逆序撤销本分支改动；恢复旧版本前可撤销新增服务授权。

@@ -25,6 +25,29 @@ use crate::{
     session::Network,
 };
 
+pub(super) fn next_step(cause: &str) -> &'static str {
+    match cause {
+        "dnsTimeout" | "dnsFailure" | "noAddress" | "fakeIpMappingMissing" => {
+            "inspect_dns_health"
+        }
+        "interfaceUnavailable"
+        | "networkChanged"
+        | "decisionChanged"
+        | "outboundChanged" => "refresh_network_state",
+        "proxyAuthentication" => "verify_proxy_credentials_locally",
+        "tlsCertificate" | "tlsHandshake" => "inspect_tls_configuration",
+        "proxyPolicy" | "rejected" | "outboundMissing" => "review_routing_policy",
+        "targetUnreachable" | "targetRefused" => "check_destination_availability",
+        "groupSelection" | "proxyEndpoint" | "proxyServer" | "proxyReply"
+        | "poolNotReady" => "inspect_group_health",
+        "localResources" => "inspect_local_resources",
+        "opened" | "closed" | "controllerClosed" | "idleTimeout" => {
+            "no_failure_inferred"
+        }
+        _ => "collect_more_evidence",
+    }
+}
+
 pub(super) fn diagnosis(flow: &Value) -> Value {
     let evidence = &flow["attribution"];
     let cause = evidence["cause"].as_str().unwrap_or("unknown");
@@ -35,30 +58,7 @@ pub(super) fn diagnosis(flow: &Value) -> Value {
     } else if evidence["related"]["laterOpened"] == true {
         "check_for_recurrence"
     } else {
-        match cause {
-            "dnsTimeout" | "dnsFailure" | "noAddress" | "fakeIpMappingMissing" => {
-                "inspect_dns_health"
-            }
-            "interfaceUnavailable"
-            | "networkChanged"
-            | "decisionChanged"
-            | "outboundChanged" => "refresh_network_state",
-            "proxyAuthentication" => "verify_proxy_credentials_locally",
-            "tlsCertificate" | "tlsHandshake" => "inspect_tls_configuration",
-            "proxyPolicy" | "rejected" | "outboundMissing" => {
-                "review_routing_policy"
-            }
-            "targetUnreachable" | "targetRefused" => {
-                "check_destination_availability"
-            }
-            "groupSelection" | "proxyEndpoint" | "proxyServer" | "proxyReply"
-            | "poolNotReady" => "inspect_group_health",
-            "localResources" => "inspect_local_resources",
-            "opened" | "closed" | "controllerClosed" | "idleTimeout" => {
-                "no_failure_inferred"
-            }
-            _ => "collect_more_evidence",
-        }
+        next_step(cause)
     };
     let mut result = summary(
         flow,
@@ -96,6 +96,8 @@ struct Preview {
 
 #[derive(serde::Deserialize)]
 struct Backup {
+    #[serde(default)]
+    service: bool,
     target: Option<String>,
 }
 
@@ -115,15 +117,15 @@ fn smart_view(report: &Value) -> Value {
     view
 }
 
-fn smart_backup(report: &Value) -> Value {
+fn smart_backup(report: &Value, service: bool) -> Value {
     let mut view = smart_view(report);
     let selected = report["selected"].as_str();
     // SmartDecision already orders candidates by penalty, adjusted delay and provider order.
-    let alternative = report["candidates"]
+    let alternatives: Vec<_> = report["candidates"]
         .as_array()
         .into_iter()
         .flatten()
-        .find_map(|entry| {
+        .filter_map(|entry| {
             let name = entry["name"].as_str()?;
             if name == selected?
                 || matches!(name, "DIRECT" | "REJECT" | "")
@@ -132,7 +134,8 @@ fn smart_backup(report: &Value) -> Value {
                 || entry["recent"]["penaltyRemainingMs"]
                     .as_u64()
                     .is_some_and(|ms| ms > 0)
-                || !entry["probeDelayMs"].is_u64()
+                // Service recommendations require a fresh HTTP sample downstream.
+                || (!service && !entry["probeDelayMs"].is_u64())
             {
                 return None;
             }
@@ -149,8 +152,13 @@ fn smart_backup(report: &Value) -> Value {
             );
             result["id"] = json!(id(name));
             Some(result)
-        });
-    view["backup"] = alternative.unwrap_or(Value::Null);
+        })
+        .take(if service { usize::MAX } else { 1 })
+        .collect();
+    view["backup"] = alternatives.first().cloned().unwrap_or(Value::Null);
+    if service {
+        view["alternatives"] = Value::Array(alternatives);
+    }
     view
 }
 
@@ -315,9 +323,10 @@ pub(super) fn routes(
         let mut report = if let Some(smart) =
             group.try_as_group_handler().and_then(|g| g.as_smart())
         {
-            smart_backup(&json!(
-                smart.decision(Network::Tcp, session.as_ref()).await
-            ))
+            smart_backup(
+                &json!(smart.decision(Network::Tcp, session.as_ref()).await),
+                q.service,
+            )
         } else if matches!(group.proto(), OutboundType::Selector) {
             manual_backup(&outbound, &group).await?
         } else {
@@ -450,9 +459,16 @@ mod tests {
             {"name":"private-unknown","eligible":true,"nested":false,"probeDelayMs":null},
             {"name":"DIRECT","eligible":true,"nested":false,"probeDelayMs":1}
         ]});
-        assert!(smart_backup(&report)["backup"].is_null());
+        assert!(smart_backup(&report, false)["backup"].is_null());
+        let service = smart_backup(&report, true);
+        let mut measured = json!({"nodes":[{"nodeId":id("private-unknown"),"matched":true,"elapsedMs":27}]});
+        super::super::intelligence::recommend(&mut measured, Some(&service));
+        assert_eq!(measured["backup"]["scoreMs"], 27);
+        measured["nodes"][0]["matched"] = json!(false);
+        super::super::intelligence::recommend(&mut measured, Some(&service));
+        assert!(measured["backup"].is_null());
         report["candidates"].as_array_mut().unwrap().push(json!({"name":"private-backup","eligible":true,"nested":false,"probeDelayMs":30,"penalty":1}));
-        let view = smart_backup(&report);
+        let view = smart_backup(&report, false);
         assert_eq!(view["backup"]["id"], json!(id("private-backup")));
         assert!(!view.to_string().contains("private-"));
     }
