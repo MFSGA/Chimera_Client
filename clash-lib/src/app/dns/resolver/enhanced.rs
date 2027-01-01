@@ -960,7 +960,7 @@ impl EnhancedResolver {
             ),
             fake_dns: match cfg.enhance_mode {
                 DNSMode::FakeIp => {
-                    let mut fake_dns = fakeip::FakeDns::new(fakeip::Opts {
+                    let fake_dns = fakeip::FakeDns::new(fakeip::Opts {
                         ipnet: cfg.fake_ip_range,
                         skipped_hostnames: if !cfg.fake_ip_filter.is_empty() {
                             let mut host = trie::StringTrie::new();
@@ -985,10 +985,7 @@ impl EnhancedResolver {
                         // Keep Fake-IP mappings in the runtime cache so they
                         // survive resolver replacement during config reload.
                         // The persistence flag only controls disk mirroring.
-                        store: Box::new(FileStore::with_persistence(
-                            store,
-                            cfg.store_fake_ip,
-                        )),
+                        store: FileStore::with_persistence(store, cfg.store_fake_ip),
                     })?
                     .with_reserved_ips(cfg.tun_reserved_ips.clone())?
                     .with_fake_ip_ttl(cfg.fake_ip_ttl)
@@ -1771,33 +1768,29 @@ impl ClashResolver for EnhancedResolver {
     }
 
     async fn is_fake_ip(&self, ip: std::net::IpAddr) -> bool {
-        if self.ensure_not_retired().is_err() || !self.fake_ip_enabled() {
+        let Some(pool) = &self.fake_dns else {
+            return false;
+        };
+        if self.ensure_not_retired().is_err() {
             return false;
         }
-
-        let mut fake_dns = self.fake_dns.as_ref().unwrap().write().await;
+        let fake_dns = pool.read().await;
         let result = fake_dns.is_fake_ip(ip).await;
         self.ensure_not_retired().is_ok() && result
     }
 
     async fn reverse_lookup(&self, ip: net::IpAddr) -> Option<String> {
         debug!("reverse lookup: {}", ip);
-        if self.ensure_not_retired().is_err() || !self.fake_ip_enabled() {
-            return None;
-        }
-
-        let mut fake_dns = self.fake_dns.as_ref().unwrap().write().await;
+        self.ensure_not_retired().ok()?;
+        let fake_dns = self.fake_dns.as_ref()?.read().await;
         let result = fake_dns.reverse_lookup(ip).await;
         self.ensure_not_retired().ok()?;
         result
     }
 
     async fn fake_ip_for_host(&self, host: &str) -> Option<net::IpAddr> {
-        if self.ensure_not_retired().is_err() || !self.fake_ip_enabled() {
-            return None;
-        }
-
-        let mut fake_dns = self.fake_dns.as_ref().unwrap().write().await;
+        self.ensure_not_retired().ok()?;
+        let mut fake_dns = self.fake_dns.as_ref()?.write().await;
         let result = fake_dns.lookup_existing(host).await;
         self.ensure_not_retired().ok()?;
         result
@@ -1991,83 +1984,6 @@ mod tests {
         resets: Arc<AtomicUsize>,
     }
 
-    struct EvictAfterExistStore {
-        allocated_ip: std::net::IpAddr,
-        mapping_present: bool,
-    }
-
-    #[async_trait]
-    impl crate::app::dns::fakeip::Store for EvictAfterExistStore {
-        async fn get_by_host(
-            &mut self,
-            _host: &str,
-            _family: crate::app::dns::fakeip::IpFamily,
-        ) -> Option<std::net::IpAddr> {
-            None
-        }
-
-        async fn get_by_host_and_renew_lease(
-            &mut self,
-            _host: &str,
-            _family: crate::app::dns::fakeip::IpFamily,
-            _lease_duration: std::time::Duration,
-        ) -> Option<std::net::IpAddr> {
-            None
-        }
-
-        async fn unexpired_mappings(&mut self) -> Vec<std::net::IpAddr> {
-            Vec::new()
-        }
-
-        async fn pub_by_host(
-            &mut self,
-            _host: &str,
-            _family: crate::app::dns::fakeip::IpFamily,
-            _ip: std::net::IpAddr,
-        ) {
-        }
-
-        async fn get_by_ip(&mut self, ip: std::net::IpAddr) -> Option<String> {
-            (self.mapping_present && ip == self.allocated_ip)
-                .then(|| "evicted.example.test".to_owned())
-        }
-
-        async fn put_by_ip(&mut self, _ip: std::net::IpAddr, _host: &str) {}
-
-        async fn try_assign(
-            &mut self,
-            _ip: std::net::IpAddr,
-            _host: &str,
-            _family: crate::app::dns::fakeip::IpFamily,
-            _lease_duration: std::time::Duration,
-        ) -> bool {
-            true
-        }
-
-        async fn del_by_host(
-            &mut self,
-            _host: &str,
-            _family: crate::app::dns::fakeip::IpFamily,
-        ) {
-        }
-
-        async fn exist(&mut self, ip: std::net::IpAddr) -> bool {
-            let exists = self.mapping_present && ip == self.allocated_ip;
-            if exists {
-                // Model eviction immediately after existence is observed and
-                // before the separate reverse-lookup call.
-                self.mapping_present = false;
-            }
-            exists
-        }
-
-        async fn copy_to(
-            &self,
-            _store: &mut Box<dyn crate::app::dns::fakeip::Store>,
-        ) {
-        }
-    }
-
     #[async_trait]
     impl crate::app::dns::Client for ResetCountingClient {
         fn id(&self) -> String {
@@ -2195,18 +2111,16 @@ mod tests {
         use tokio::io::AsyncReadExt;
 
         let fake_ip: std::net::IpAddr = "198.18.0.2".parse().unwrap();
-        let mut resolver = EnhancedResolver::from_clients(vec![], false);
-        resolver.fake_dns = Some(Arc::new(RwLock::new(
-            crate::app::dns::fakeip::FakeDns::new(crate::app::dns::fakeip::Opts {
-                ipnet: "198.18.0.0/30".parse().unwrap(),
-                skipped_hostnames: None,
-                store: Box::new(EvictAfterExistStore {
-                    allocated_ip: fake_ip,
-                    mapping_present: true,
-                }),
-            })
-            .unwrap(),
-        )));
+        // Model eviction between the dispatcher's separate existence and
+        // reverse lookups at the resolver boundary.
+        let mut resolver = crate::app::dns::MockClashResolver::new();
+        resolver.expect_ipv6().return_const(false);
+        resolver.expect_fake_ip_enabled().return_const(true);
+        resolver
+            .expect_is_fake_ip()
+            .once()
+            .returning(move |ip| ip == fake_ip);
+        resolver.expect_reverse_lookup().once().returning(|_| None);
         let resolver: ThreadSafeDNSResolver = Arc::new(resolver);
         assert!(resolver.fake_ip_enabled());
 
@@ -2319,7 +2233,7 @@ mod tests {
             crate::app::dns::fakeip::FakeDns::new(crate::app::dns::fakeip::Opts {
                 ipnet: "198.18.0.0/30".parse().unwrap(),
                 skipped_hostnames: None,
-                store: Box::new(crate::app::dns::fakeip::InMemStore::new(2)),
+                store: crate::app::dns::fakeip::FileStore::in_memory(),
             })
             .unwrap()
             .with_reuse_after(std::time::Duration::from_millis(50)),
@@ -2344,7 +2258,7 @@ mod tests {
             crate::app::dns::fakeip::FakeDns::new(crate::app::dns::fakeip::Opts {
                 ipnet: "198.18.0.0/30".parse().unwrap(),
                 skipped_hostnames: None,
-                store: Box::new(crate::app::dns::fakeip::InMemStore::new(2)),
+                store: crate::app::dns::fakeip::FileStore::in_memory(),
             })
             .unwrap(),
         )));
@@ -2372,7 +2286,7 @@ mod tests {
             crate::app::dns::fakeip::FakeDns::new(crate::app::dns::fakeip::Opts {
                 ipnet: "198.18.0.0/30".parse().unwrap(),
                 skipped_hostnames: None,
-                store: Box::new(crate::app::dns::fakeip::InMemStore::new(2)),
+                store: crate::app::dns::fakeip::FileStore::in_memory(),
             })
             .unwrap(),
         )));
@@ -2423,7 +2337,7 @@ mod tests {
             crate::app::dns::fakeip::FakeDns::new(crate::app::dns::fakeip::Opts {
                 ipnet: "198.18.0.0/30".parse().unwrap(),
                 skipped_hostnames: Some(filter),
-                store: Box::new(crate::app::dns::fakeip::InMemStore::new(2)),
+                store: crate::app::dns::fakeip::FileStore::in_memory(),
             })
             .unwrap(),
         )));
@@ -2453,7 +2367,7 @@ mod tests {
             crate::app::dns::fakeip::FakeDns::new(crate::app::dns::fakeip::Opts {
                 ipnet: "198.18.0.0/30".parse().unwrap(),
                 skipped_hostnames: Some(filter),
-                store: Box::new(crate::app::dns::fakeip::InMemStore::new(2)),
+                store: crate::app::dns::fakeip::FileStore::in_memory(),
             })
             .unwrap()
             .with_filter_mode(FakeIpFilterMode::Whitelist),

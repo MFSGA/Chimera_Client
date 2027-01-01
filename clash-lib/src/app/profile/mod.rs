@@ -64,12 +64,27 @@ impl ThreadSafeCacheFile {
         store_selected: bool,
         load_persisted_fake_ips: bool,
     ) -> Self {
-        let store = Arc::new(tokio::sync::RwLock::new(CacheFile::new(
+        Self::from_cache(
             path,
+            store_selected,
             load_persisted_fake_ips,
-        )));
+            CacheFile::new(path, load_persisted_fake_ips),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn in_memory() -> Self {
+        Self::from_cache("", false, false, CacheFile::default())
+    }
+
+    fn from_cache(
+        path: &str,
+        store_selected: bool,
+        load_persisted_fake_ips: bool,
+        store: CacheFile,
+    ) -> Self {
         Self {
-            store,
+            store: Arc::new(tokio::sync::RwLock::new(store)),
             store_selected,
             flush_enabled: Arc::new(AtomicBool::new(false)),
             flush_started: Arc::new(AtomicBool::new(false)),
@@ -227,12 +242,13 @@ impl ThreadSafeCacheFile {
     pub(crate) async fn get_fake_ip_by_host_key(
         &self,
         host_key: &str,
-        persistent: bool,
     ) -> Option<String> {
         self.store
             .read()
             .await
-            .get_fake_ip_by_host_key(host_key, persistent)
+            .fake_ip_host_to_ip
+            .get(host_key)
+            .cloned()
     }
 
     pub(crate) async fn unexpired_fake_ip_mappings(
@@ -320,12 +336,8 @@ impl ThreadSafeCacheFile {
         result
     }
 
-    pub(crate) async fn get_fake_host_by_ip(
-        &self,
-        ip: &str,
-        persistent: bool,
-    ) -> Option<String> {
-        self.store.read().await.get_fake_host_by_ip(ip, persistent)
+    pub(crate) async fn get_fake_host_by_ip(&self, ip: &str) -> Option<String> {
+        self.store.read().await.fake_ip_ip_to_host.get(ip).cloned()
     }
 
     pub async fn delete_fake_ip_by_host(&self, host: &str) {
@@ -354,6 +366,7 @@ impl ThreadSafeCacheFile {
     }
 }
 
+#[derive(Default)]
 struct CacheFile {
     db: Db,
     // Canonical in-process mappings shared by active and candidate resolvers.
@@ -657,18 +670,6 @@ impl CacheFile {
             .get(ip_or_host)
             .or_else(|| self.db.host_to_ip.get(ip_or_host))
             .cloned()
-    }
-
-    fn get_fake_ip_by_host_key(
-        &self,
-        host_key: &str,
-        _persistent: bool,
-    ) -> Option<String> {
-        self.fake_ip_maps().1.get(host_key).cloned()
-    }
-
-    fn get_fake_host_by_ip(&self, ip: &str, _persistent: bool) -> Option<String> {
-        self.fake_ip_maps().0.get(ip).cloned()
     }
 
     fn get_fake_ip_by_host_and_renew_lease(
@@ -1042,7 +1043,7 @@ mod tests {
             "restart must preserve an unexpired fake-IP lease"
         );
         assert_eq!(
-            restored.get_fake_host_by_ip(ip, true).await.as_deref(),
+            restored.get_fake_host_by_ip(ip).await.as_deref(),
             Some("first.example")
         );
     }
@@ -1084,7 +1085,7 @@ mod tests {
             "the old persistent owner must not survive an IP reassignment"
         );
         assert_eq!(
-            cache.get_fake_host_by_ip(ip, false).await.as_deref(),
+            cache.get_fake_host_by_ip(ip).await.as_deref(),
             Some("new.example"),
             "the active volatile mapping must remain available in memory"
         );
@@ -1106,12 +1107,12 @@ mod tests {
         );
 
         assert_eq!(
-            cache.get_fake_ip_by_host_key("old.example", false).await,
+            cache.get_fake_ip_by_host_key("old.example").await,
             None,
             "store_fake_ip=false must not expose a persisted mapping after process startup"
         );
         assert_eq!(
-            cache.get_fake_host_by_ip("198.18.0.2", false).await,
+            cache.get_fake_host_by_ip("198.18.0.2").await,
             None,
             "the reverse index should follow the same non-persistent setting"
         );

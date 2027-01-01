@@ -7,23 +7,17 @@ use std::{
 
 use crate::{Error, common::trie, config::def::FakeIpFilterMode};
 
-use async_trait::async_trait;
-use byteorder::{BigEndian, ByteOrder};
 use tokio::sync::RwLock;
 use tracing::info;
 
 mod file_store;
-#[cfg(test)]
-mod mem_store;
 
 pub use file_store::FileStore;
-#[cfg(test)]
-pub use mem_store::InMemStore;
 
 pub struct Opts {
     pub ipnet: ipnet::IpNet,
     pub skipped_hostnames: Option<trie::StringTrie<bool>>,
-    pub store: Box<dyn Store>,
+    pub store: FileStore,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -50,74 +44,20 @@ pub enum AssignmentResult {
     Occupied { retry_at: Option<Instant> },
 }
 
-#[async_trait]
-pub trait Store: Sync + Send {
-    async fn get_by_host(
-        &mut self,
-        host: &str,
-        family: IpFamily,
-    ) -> Option<net::IpAddr>;
-    async fn get_by_host_and_renew_lease(
-        &mut self,
-        host: &str,
-        family: IpFamily,
-        lease_duration: Duration,
-    ) -> Option<net::IpAddr>;
-    async fn unexpired_mappings(&mut self) -> Vec<net::IpAddr>;
-    #[cfg(test)]
-    async fn pub_by_host(&mut self, host: &str, family: IpFamily, ip: net::IpAddr);
-    async fn get_by_ip(&mut self, ip: net::IpAddr) -> Option<String>;
-    #[cfg(test)]
-    async fn put_by_ip(&mut self, ip: net::IpAddr, host: &str);
-    async fn try_assign(
-        &mut self,
-        ip: net::IpAddr,
-        host: &str,
-        family: IpFamily,
-        lease_duration: Duration,
-    ) -> bool;
-    /// Assign an address and report when a busy address may become reusable.
-    /// The default treats a failed legacy assignment as immediately retryable,
-    /// so stores without lease deadlines cannot cache pool exhaustion.
-    async fn try_assign_with_retry_at(
-        &mut self,
-        ip: net::IpAddr,
-        host: &str,
-        family: IpFamily,
-        lease_duration: Duration,
-    ) -> AssignmentResult {
-        if self.try_assign(ip, host, family, lease_duration).await {
-            AssignmentResult::Assigned
-        } else {
-            AssignmentResult::Occupied {
-                retry_at: Some(Instant::now()),
-            }
-        }
-    }
-    /// A generation that changes when stored mappings may free or occupy slots.
-    /// Returning `None` disables saturation caching for custom stores.
-    async fn availability_generation(&mut self) -> Option<u64> {
-        None
-    }
-    async fn del_by_host(&mut self, host: &str, family: IpFamily);
-    async fn exist(&mut self, ip: net::IpAddr) -> bool;
-    async fn copy_to(&self, store: &mut Box<dyn Store>);
-}
-
 pub type ThreadSafeFakeDns = Arc<RwLock<FakeDns>>;
 
 pub struct FakeDns {
     range: PoolRange,
-    #[allow(dead_code)]
-    gateway: u32,
     cursor: u32,
     reserved_ips: Vec<net::IpAddr>,
     lease_duration: Duration,
     skipped_hostnames: Option<trie::StringTrie<bool>>,
     filter_mode: FakeIpFilterMode,
     ipnet: ipnet::IpNet,
-    store: Box<dyn Store>,
+    store: FileStore,
     pool_exhaustion: Option<PoolExhaustion>,
+    #[cfg(test)]
+    assignment_attempts: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -132,6 +72,14 @@ enum PoolRange {
     V6 { first: u128, capacity: u32 },
 }
 
+impl PoolRange {
+    fn capacity(self) -> u32 {
+        match self {
+            Self::V4 { capacity, .. } | Self::V6 { capacity, .. } => capacity,
+        }
+    }
+}
+
 impl FakeDns {
     /// Maximum supported number of fake-IP addresses in a configured range.
     /// The default /16 fits, while in-memory mappings remain bounded.
@@ -140,7 +88,7 @@ impl FakeDns {
     fn validated_range(
         ipnet: &ipnet::IpNet,
         expected_family: IpFamily,
-    ) -> Result<(PoolRange, u32), Error> {
+    ) -> Result<PoolRange, Error> {
         match (ipnet, expected_family) {
             (ipnet::IpNet::V4(_), IpFamily::V6) => {
                 return Err(Error::InvalidConfig(
@@ -165,8 +113,8 @@ impl FakeDns {
                     ));
                 }
 
-                let network_addr = Self::ip_to_uint(&network.network());
-                let broadcast = Self::ip_to_uint(&network.broadcast());
+                let network_addr = u32::from(network.network());
+                let broadcast = u32::from(network.broadcast());
                 let capacity = broadcast - (network_addr + 2);
                 if capacity > Self::MAX_CAPACITY {
                     return Err(Error::InvalidConfig(format!(
@@ -174,13 +122,10 @@ impl FakeDns {
                         Self::MAX_CAPACITY
                     )));
                 }
-                Ok((
-                    PoolRange::V4 {
-                        first: network_addr + 2,
-                        capacity,
-                    },
-                    network_addr + 1,
-                ))
+                Ok(PoolRange::V4 {
+                    first: network_addr + 2,
+                    capacity,
+                })
             }
             ipnet::IpNet::V6(network) => {
                 let network_address = network.network();
@@ -194,37 +139,21 @@ impl FakeDns {
                             .to_string(),
                     ));
                 }
-                let host_bits = 128 - network.prefix_len();
-                if host_bits == 0 {
-                    return Err(Error::InvalidConfig(
-                        "fake-ip-range6 must contain at least one allocatable address"
-                            .to_string(),
-                    ));
-                }
-
-                let address_count = if host_bits == 128 {
-                    u128::MAX
-                } else {
-                    1_u128 << host_bits
-                };
-                let capacity = address_count
-                    .saturating_sub(1)
-                    .min(Self::MAX_CAPACITY as u128)
+                // Reserving the network address leaves exactly hostmask
+                // addresses, even for prefixes wider than our pool limit.
+                let capacity = u128::from(network.hostmask())
+                    .min(u128::from(Self::MAX_CAPACITY))
                     as u32;
-                let first =
-                    u128::from(network_address).checked_add(1).ok_or_else(|| {
-                        Error::InvalidConfig(
-                            "fake-ip-range6 has no allocatable addresses"
-                                .to_string(),
-                        )
-                    })?;
                 if capacity == 0 {
                     return Err(Error::InvalidConfig(
                         "fake-ip-range6 must contain at least one allocatable address"
                             .to_string(),
                     ));
                 }
-                Ok((PoolRange::V6 { first, capacity }, 0))
+                Ok(PoolRange::V6 {
+                    first: u128::from(network_address) + 1,
+                    capacity,
+                })
             }
         }
     }
@@ -239,11 +168,10 @@ impl FakeDns {
     }
 
     fn new_for_family(opt: Opts, expected_family: IpFamily) -> Result<Self, Error> {
-        let (range, gateway) = Self::validated_range(&opt.ipnet, expected_family)?;
+        let range = Self::validated_range(&opt.ipnet, expected_family)?;
 
         Ok(Self {
             range,
-            gateway,
             cursor: 0,
             reserved_ips: Vec::new(),
             lease_duration: Duration::from_secs(2),
@@ -252,6 +180,8 @@ impl FakeDns {
             ipnet: opt.ipnet,
             store: opt.store,
             pool_exhaustion: None,
+            #[cfg(test)]
+            assignment_attempts: 0,
         })
     }
 
@@ -260,12 +190,8 @@ impl FakeDns {
         expected_family: IpFamily,
         reserved_ips: &[net::IpAddr],
     ) -> Result<(), Error> {
-        let (range, _) = Self::validated_range(&ipnet, expected_family)?;
-        let capacity = match range {
-            PoolRange::V4 { capacity, .. } | PoolRange::V6 { capacity, .. } => {
-                capacity
-            }
-        };
+        let range = Self::validated_range(&ipnet, expected_family)?;
+        let capacity = range.capacity();
         let reserved = reserved_ips.iter().copied().collect::<HashSet<_>>();
         if !(0..capacity).any(|offset| {
             let ip = Self::ip_at(range, offset);
@@ -334,7 +260,7 @@ impl FakeDns {
         Ok(ip)
     }
 
-    pub async fn validate_unexpired_mappings(&mut self) -> Result<(), Error> {
+    pub async fn validate_unexpired_mappings(&self) -> Result<(), Error> {
         for ip in self.store.unexpired_mappings().await {
             if IpFamily::of(ip) == self.family() && !self.is_allocatable(ip) {
                 return Err(Error::InvalidConfig(
@@ -359,7 +285,7 @@ impl FakeDns {
         None
     }
 
-    pub async fn reverse_lookup(&mut self, ip: net::IpAddr) -> Option<String> {
+    pub async fn reverse_lookup(&self, ip: net::IpAddr) -> Option<String> {
         if !self.is_allocatable(ip) {
             None
         } else {
@@ -388,22 +314,13 @@ impl FakeDns {
         }
     }
 
-    #[allow(dead_code)]
-    pub async fn exist(&mut self, ip: net::IpAddr) -> bool {
-        if !self.is_allocatable(ip) {
-            false
-        } else {
-            self.store.exist(ip).await
-        }
-    }
-
-    pub async fn is_fake_ip(&mut self, ip: net::IpAddr) -> bool {
+    pub async fn is_fake_ip(&self, ip: net::IpAddr) -> bool {
         // Only IPs that are both within the fake-IP range *and* have actually
         // been allocated in the store should be treated as fake IPs.  This
         // prevents directed-broadcast addresses (e.g. 198.18.0.255 for the
         // /24 TUN subnet) that fall inside the wider fake-IP /16 range from
         // triggering a failed reverse-lookup in the dispatcher.
-        self.is_allocatable(ip) && self.store.exist(ip).await
+        self.is_allocatable(ip) && self.store.get_by_ip(ip).await.is_some()
     }
 
     fn is_allocatable(&self, ip: net::IpAddr) -> bool {
@@ -416,7 +333,7 @@ impl FakeDns {
                 if ip.is_broadcast() || ip.is_multicast() {
                     return false;
                 }
-                let ip = Self::ip_to_uint(&ip);
+                let ip = u32::from(ip);
                 ip >= first && ip < first + capacity
             }
             (PoolRange::V6 { first, capacity }, net::IpAddr::V6(ip)) => {
@@ -441,89 +358,53 @@ impl FakeDns {
         }
     }
 
-    #[allow(dead_code)]
-    pub fn gateway(&self) -> net::Ipv4Addr {
-        net::Ipv4Addr::from(self.gateway)
-    }
-
-    #[allow(dead_code)]
-    pub fn ipnet(&self) -> ipnet::IpNet {
-        self.ipnet
-    }
-
-    #[allow(dead_code)]
-    pub async fn copy_from(&mut self, src: &Self) {
-        src.store.copy_to(&mut self.store).await;
-    }
-
     async fn get(&mut self, host: &str) -> Result<net::IpAddr, Error> {
-        if let Some(cached) = self.pool_exhaustion {
-            let generation = self.store.availability_generation().await;
-            let lease_is_still_active = cached
+        let generation = self.store.availability_generation();
+        let range = self.ipnet;
+        let exhausted = || {
+            Error::DNSError(format!(
+                "fake-ip pool has no reusable addresses for range {range}"
+            ))
+        };
+        if let Some(cached) = self.pool_exhaustion
+            && cached.generation == generation
+            && cached
                 .retry_at
-                .is_none_or(|retry_at| Instant::now() < retry_at);
-            if generation == Some(cached.generation) && lease_is_still_active {
-                return Err(Error::DNSError(format!(
-                    "fake-ip pool has no reusable addresses for range {}",
-                    self.ipnet
-                )));
-            }
-            self.pool_exhaustion = None;
+                .is_none_or(|deadline| Instant::now() < deadline)
+        {
+            return Err(exhausted());
         }
 
-        let generation_before_scan = self.store.availability_generation().await;
-        let capacity = match self.range {
-            PoolRange::V4 { capacity, .. } | PoolRange::V6 { capacity, .. } => {
-                capacity
-            }
-        };
-        let mut next_retry_at: Option<Instant> = None;
+        self.pool_exhaustion = None;
+        let mut retry_at: Option<Instant> = None;
+        let capacity = self.range.capacity();
         for _ in 0..capacity {
             let ip = self.next_ip(capacity);
             if !self.is_allocatable(ip) {
                 continue;
             }
-            match self
-                .store
-                .try_assign_with_retry_at(
-                    ip,
-                    host,
-                    self.family(),
-                    self.lease_duration,
-                )
-                .await
+            #[cfg(test)]
             {
-                AssignmentResult::Assigned => {
-                    self.pool_exhaustion = None;
-                    return Ok(ip);
-                }
+                self.assignment_attempts += 1;
+            }
+            match self.store.try_assign(ip, host, self.lease_duration).await {
+                AssignmentResult::Assigned => return Ok(ip),
                 AssignmentResult::Occupied {
-                    retry_at: Some(retry_at),
+                    retry_at: Some(deadline),
                 } => {
-                    next_retry_at = Some(
-                        next_retry_at
-                            .map_or(retry_at, |earliest| earliest.min(retry_at)),
-                    );
+                    retry_at = Some(retry_at.map_or(deadline, |t| t.min(deadline)));
                 }
                 AssignmentResult::Occupied { retry_at: None } => {}
             }
         }
 
-        let generation_after_scan = self.store.availability_generation().await;
-        if let (Some(before), Some(after)) =
-            (generation_before_scan, generation_after_scan)
-            && before == after
-        {
-            self.pool_exhaustion = Some(PoolExhaustion {
-                generation: after,
-                retry_at: next_retry_at,
-            });
-        }
-
-        Err(Error::DNSError(format!(
-            "fake-ip pool has no reusable addresses for range {}",
-            self.ipnet
-        )))
+        // A concurrent mutation during the scan invalidates this snapshot
+        // on the next lookup, just like one immediately after the scan.
+        self.pool_exhaustion = Some(PoolExhaustion {
+            generation,
+            retry_at,
+        });
+        Err(exhausted())
     }
 
     fn next_ip(&mut self, capacity: u32) -> net::IpAddr {
@@ -542,108 +423,19 @@ impl FakeDns {
             }
         }
     }
-
-    fn ip_to_uint(ip: &net::Ipv4Addr) -> u32 {
-        BigEndian::read_u32(&ip.octets())
-    }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        net,
-        sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering},
-        },
-        time::Duration,
-    };
+    use std::{net, sync::Arc, time::Duration};
 
-    use async_trait::async_trait;
-
-    use crate::{
-        app::dns::fakeip::{FileStore, mem_store::InMemStore},
-        app::profile::ThreadSafeCacheFile,
-        common::trie,
-    };
-
-    use super::{FakeDns, IpFamily, Opts, Store};
-
-    struct GenerationOnlyStore(InMemStore);
-
-    #[async_trait]
-    impl Store for GenerationOnlyStore {
-        async fn get_by_host(
-            &mut self,
-            host: &str,
-            family: IpFamily,
-        ) -> Option<net::IpAddr> {
-            self.0.get_by_host(host, family).await
-        }
-
-        async fn get_by_host_and_renew_lease(
-            &mut self,
-            host: &str,
-            family: IpFamily,
-            lease_duration: Duration,
-        ) -> Option<net::IpAddr> {
-            self.0
-                .get_by_host_and_renew_lease(host, family, lease_duration)
-                .await
-        }
-
-        async fn unexpired_mappings(&mut self) -> Vec<net::IpAddr> {
-            self.0.unexpired_mappings().await
-        }
-
-        async fn pub_by_host(
-            &mut self,
-            host: &str,
-            family: IpFamily,
-            ip: net::IpAddr,
-        ) {
-            self.0.pub_by_host(host, family, ip).await;
-        }
-
-        async fn get_by_ip(&mut self, ip: net::IpAddr) -> Option<String> {
-            self.0.get_by_ip(ip).await
-        }
-
-        async fn put_by_ip(&mut self, ip: net::IpAddr, host: &str) {
-            self.0.put_by_ip(ip, host).await;
-        }
-
-        async fn try_assign(
-            &mut self,
-            ip: net::IpAddr,
-            host: &str,
-            family: IpFamily,
-            lease_duration: Duration,
-        ) -> bool {
-            self.0.try_assign(ip, host, family, lease_duration).await
-        }
-
-        async fn availability_generation(&mut self) -> Option<u64> {
-            self.0.availability_generation().await
-        }
-
-        async fn del_by_host(&mut self, host: &str, family: IpFamily) {
-            self.0.del_by_host(host, family).await;
-        }
-
-        async fn exist(&mut self, ip: net::IpAddr) -> bool {
-            self.0.exist(ip).await
-        }
-
-        async fn copy_to(&self, store: &mut Box<dyn Store>) {
-            self.0.copy_to(store).await;
-        }
-    }
+    use super::{AssignmentResult, FakeDns, FileStore, IpFamily, Opts};
+    use crate::{app::profile::ThreadSafeCacheFile, common::trie};
 
     #[tokio::test]
-    async fn test_inmem_basic() {
+    async fn ephemeral_pool_keeps_bidirectional_mappings() {
         let ipnet = "192.168.0.0/29".parse::<ipnet::IpNet>().unwrap();
-        let store = Box::new(InMemStore::new(10));
+        let store = FileStore::in_memory();
         let mut pool = FakeDns::new(Opts {
             ipnet,
             skipped_hostnames: None,
@@ -664,11 +456,11 @@ mod tests {
         assert_eq!(last, net::IpAddr::from([192, 168, 0, 3]));
         assert!(bar.is_some());
         assert_eq!(bar, Some("bar.com".into()));
-        assert_eq!(pool.gateway(), net::IpAddr::from([192, 168, 0, 1]));
-        assert_eq!(pool.ipnet().to_string(), ipnet.to_string());
-        assert!(pool.exist(net::IpAddr::from([192, 168, 0, 3])).await);
-        assert!(!pool.exist(net::IpAddr::from([192, 168, 0, 4])).await);
-        assert!(!pool.exist("::1".parse().unwrap()).await);
+        assert!(!pool.is_allocatable(net::IpAddr::from([192, 168, 0, 1])));
+        assert_eq!(pool.ipnet, ipnet);
+        assert!(pool.is_fake_ip(net::IpAddr::from([192, 168, 0, 3])).await);
+        assert!(!pool.is_fake_ip(net::IpAddr::from([192, 168, 0, 4])).await);
+        assert!(!pool.is_fake_ip("::1".parse().unwrap()).await);
     }
 
     #[test]
@@ -676,7 +468,7 @@ mod tests {
         let opts = || Opts {
             ipnet: "198.18.0.0/30".parse().unwrap(),
             skipped_hostnames: None,
-            store: Box::new(InMemStore::new(1)),
+            store: FileStore::in_memory(),
         };
 
         let configured = FakeDns::new(opts()).unwrap().with_fake_ip_ttl(29);
@@ -691,7 +483,7 @@ mod tests {
         let mut pool = FakeDns::new(Opts {
             ipnet: "192.168.0.0/29".parse().unwrap(),
             skipped_hostnames: None,
-            store: Box::new(InMemStore::new(10)),
+            store: FileStore::in_memory(),
         })
         .unwrap();
 
@@ -707,7 +499,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_allocates_every_usable_address_without_gateway_or_broadcast() {
-        let store = Box::new(InMemStore::new(10));
+        let store = FileStore::in_memory();
         let mut pool = FakeDns::new(Opts {
             ipnet: "192.168.0.0/29".parse().unwrap(),
             skipped_hostnames: None,
@@ -735,7 +527,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_30_pool_allocates_its_single_usable_address() {
-        let store = Box::new(InMemStore::new(10));
+        let store = FileStore::in_memory();
         let mut pool = FakeDns::new(Opts {
             ipnet: "192.168.0.0/30".parse().unwrap(),
             skipped_hostnames: None,
@@ -754,7 +546,7 @@ mod tests {
         let mut pool = FakeDns::new(Opts {
             ipnet: "192.168.0.0/29".parse().unwrap(),
             skipped_hostnames: None,
-            store: Box::new(InMemStore::new(10)),
+            store: FileStore::in_memory(),
         })
         .unwrap()
         .with_reserved_ips(
@@ -785,10 +577,10 @@ mod tests {
             path.to_str().unwrap(),
             false,
         );
-        let mut pool = FakeDns::new(Opts {
+        let pool = FakeDns::new(Opts {
             ipnet: "192.168.0.0/29".parse().unwrap(),
             skipped_hostnames: None,
-            store: Box::new(FileStore::new(cache)),
+            store: FileStore::new(cache),
         })
         .unwrap()
         .with_reserved_ips(vec!["192.168.0.2".parse().unwrap()])
@@ -815,7 +607,7 @@ mod tests {
             let result = FakeDns::new(Opts {
                 ipnet: ipnet.parse().unwrap(),
                 skipped_hostnames: None,
-                store: Box::new(InMemStore::new(10)),
+                store: FileStore::in_memory(),
             });
             assert!(result.is_err(), "{ipnet} must be rejected");
         }
@@ -827,7 +619,7 @@ mod tests {
             let result = FakeDns::new_v6(Opts {
                 ipnet: ipnet.parse().unwrap(),
                 skipped_hostnames: None,
-                store: Box::new(InMemStore::new(10)),
+                store: FileStore::in_memory(),
             });
             assert!(result.is_err(), "{ipnet} must be rejected");
         }
@@ -838,7 +630,7 @@ mod tests {
         let mut pool = FakeDns::new_v6(Opts {
             ipnet: "fd00::/126".parse().unwrap(),
             skipped_hostnames: None,
-            store: Box::new(InMemStore::new(10)),
+            store: FileStore::in_memory(),
         })
         .unwrap();
 
@@ -867,13 +659,13 @@ mod tests {
         let mut ipv4 = FakeDns::new(Opts {
             ipnet: "198.18.0.0/16".parse().unwrap(),
             skipped_hostnames: None,
-            store: Box::new(FileStore::new(cache.clone())),
+            store: FileStore::new(cache.clone()),
         })
         .unwrap();
         let mut ipv6 = FakeDns::new_v6(Opts {
             ipnet: "fd00::/96".parse().unwrap(),
             skipped_hostnames: None,
-            store: Box::new(FileStore::new(cache.clone())),
+            store: FileStore::new(cache.clone()),
         })
         .unwrap();
 
@@ -897,13 +689,13 @@ mod tests {
         let mut restored_ipv4 = FakeDns::new(Opts {
             ipnet: "198.18.0.0/16".parse().unwrap(),
             skipped_hostnames: None,
-            store: Box::new(FileStore::new(cache.clone())),
+            store: FileStore::new(cache.clone()),
         })
         .unwrap();
         let mut restored_ipv6 = FakeDns::new_v6(Opts {
             ipnet: "fd00::/96".parse().unwrap(),
             skipped_hostnames: None,
-            store: Box::new(FileStore::new(cache.clone())),
+            store: FileStore::new(cache.clone()),
         })
         .unwrap();
 
@@ -919,7 +711,7 @@ mod tests {
         let mut changed_ipv4_range = FakeDns::new(Opts {
             ipnet: "198.19.0.0/16".parse().unwrap(),
             skipped_hostnames: None,
-            store: Box::new(FileStore::new(cache.clone())),
+            store: FileStore::new(cache.clone()),
         })
         .unwrap();
         assert_eq!(
@@ -935,7 +727,7 @@ mod tests {
 
     #[tokio::test]
     async fn full_pool_recycles_the_oldest_mapping_and_keeps_newer_mappings() {
-        let store = Box::new(InMemStore::new(2));
+        let store = FileStore::in_memory();
 
         let ipnet = "192.168.0.0/29".parse::<ipnet::IpNet>().unwrap();
         let mut pool = FakeDns::new(Opts {
@@ -974,7 +766,7 @@ mod tests {
         let mut pool = FakeDns::new(Opts {
             ipnet: "198.18.0.0/30".parse().unwrap(),
             skipped_hostnames: None,
-            store: Box::new(InMemStore::new(1)),
+            store: FileStore::in_memory(),
         })
         .unwrap()
         .with_reuse_after(Duration::from_millis(40));
@@ -997,23 +789,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn wrapping_pool_skips_renewed_address_and_reuses_next_expired_one() {
+        let mut pool = FakeDns::new(Opts {
+            ipnet: "198.18.0.0/29".parse().unwrap(),
+            skipped_hostnames: None,
+            store: FileStore::in_memory(),
+        })
+        .unwrap()
+        .with_reuse_after(Duration::ZERO);
+        let first = pool.lookup("kept.example").await.unwrap();
+        let second = pool.lookup("expired.example").await.unwrap();
+        for host in ["third.example", "fourth.example", "fifth.example"] {
+            pool.lookup(host).await.unwrap();
+        }
+
+        let mut pool = pool.with_fake_ip_ttl(60);
+        assert_eq!(pool.lookup("kept.example").await.unwrap(), first);
+        assert_eq!(pool.lookup("new.example").await.unwrap(), second);
+        assert_eq!(pool.lookup_existing("expired.example").await, None);
+        assert_eq!(
+            pool.reverse_lookup(first).await.as_deref(),
+            Some("kept.example")
+        );
+        assert_eq!(
+            pool.reverse_lookup(second).await.as_deref(),
+            Some("new.example")
+        );
+    }
+
+    #[tokio::test]
     async fn full_fake_ip_pool_skips_rescans_until_a_lease_expires() {
-        let assign_attempts = Arc::new(AtomicUsize::new(0));
-        let store =
-            InMemStore::new(1).with_assign_attempt_counter(assign_attempts.clone());
+        let store = FileStore::in_memory();
         let mut pool = FakeDns::new(Opts {
             ipnet: "198.18.0.0/30".parse().unwrap(),
             skipped_hostnames: None,
-            store: Box::new(store),
+            store,
         })
         .unwrap()
         .with_reuse_after(Duration::from_secs(1));
 
         let ip = pool.lookup("first.example").await.unwrap();
-        assert_eq!(assign_attempts.load(Ordering::Relaxed), 1);
+        assert_eq!(pool.assignment_attempts, 1);
 
         assert!(pool.lookup("unmapped-1.example").await.is_err());
-        assert_eq!(assign_attempts.load(Ordering::Relaxed), 2);
+        assert_eq!(pool.assignment_attempts, 2);
 
         for attempt in 2..=4 {
             assert!(
@@ -1022,41 +841,14 @@ mod tests {
                     .is_err()
             );
             assert_eq!(
-                assign_attempts.load(Ordering::Relaxed),
-                2,
+                pool.assignment_attempts, 2,
                 "repeated misses should not rescan a pool before its earliest lease expires"
             );
         }
 
         tokio::time::sleep(Duration::from_millis(1_050)).await;
         assert_eq!(pool.lookup("after-expiry.example").await.unwrap(), ip);
-        assert_eq!(assign_attempts.load(Ordering::Relaxed), 3);
-    }
-
-    #[tokio::test]
-    async fn legacy_store_with_generation_does_not_cache_unknown_lease_deadlines() {
-        let assign_attempts = Arc::new(AtomicUsize::new(0));
-        let store = GenerationOnlyStore(
-            InMemStore::new(1).with_assign_attempt_counter(assign_attempts.clone()),
-        );
-        let mut pool = FakeDns::new(Opts {
-            ipnet: "198.18.0.0/30".parse().unwrap(),
-            skipped_hostnames: None,
-            store: Box::new(store),
-        })
-        .unwrap()
-        .with_reuse_after(Duration::from_secs(60));
-
-        pool.lookup("first.example").await.unwrap();
-        assert!(pool.lookup("second.example").await.is_err());
-        assert_eq!(assign_attempts.load(Ordering::Relaxed), 2);
-
-        assert!(pool.lookup("third.example").await.is_err());
-        assert_eq!(
-            assign_attempts.load(Ordering::Relaxed),
-            3,
-            "a store using the legacy assignment default must rescan rather than cache unknown lease deadlines"
-        );
+        assert_eq!(pool.assignment_attempts, 3);
     }
 
     #[tokio::test]
@@ -1069,14 +861,14 @@ mod tests {
         let mut active_pool = FakeDns::new(Opts {
             ipnet,
             skipped_hostnames: None,
-            store: Box::new(FileStore::with_persistence(cache.clone(), false)),
+            store: FileStore::with_persistence(cache.clone(), false),
         })
         .unwrap()
         .with_reuse_after(Duration::from_secs(60));
-        let mut reload_candidate = FakeDns::new(Opts {
+        let reload_candidate = FakeDns::new(Opts {
             ipnet,
             skipped_hostnames: None,
-            store: Box::new(FileStore::with_persistence(reload_cache, false)),
+            store: FileStore::with_persistence(reload_cache, false),
         })
         .unwrap()
         .with_reuse_after(Duration::from_secs(60));
@@ -1108,7 +900,7 @@ mod tests {
         let mut pool = FakeDns::new(Opts {
             ipnet: "198.18.0.0/30".parse().unwrap(),
             skipped_hostnames: None,
-            store: Box::new(InMemStore::new(1)),
+            store: FileStore::in_memory(),
         })
         .unwrap()
         .with_reuse_after(Duration::from_millis(70));
@@ -1134,7 +926,7 @@ mod tests {
         let mut first = FakeDns::new(Opts {
             ipnet: "198.18.0.0/30".parse().unwrap(),
             skipped_hostnames: None,
-            store: Box::new(FileStore::new(cache.clone())),
+            store: FileStore::new(cache.clone()),
         })
         .unwrap()
         .with_reuse_after(Duration::from_millis(50));
@@ -1144,7 +936,7 @@ mod tests {
         let mut reloaded = FakeDns::new(Opts {
             ipnet: "198.18.0.0/30".parse().unwrap(),
             skipped_hostnames: None,
-            store: Box::new(FileStore::new(cache)),
+            store: FileStore::new(cache),
         })
         .unwrap()
         .with_reuse_after(Duration::from_millis(50));
@@ -1166,54 +958,42 @@ mod tests {
             path.to_str().unwrap(),
             false,
         );
-        let mut store = FileStore::new(cache);
-        let ip: net::IpAddr = "198.18.0.2".parse().unwrap();
+        check_shorter_renewal(FileStore::new(cache)).await;
+    }
 
-        assert!(
+    async fn check_shorter_renewal(store: FileStore) {
+        let ip = "198.18.0.2".parse().unwrap();
+        let short = Duration::from_millis(20);
+        assert!(matches!(
             store
-                .try_assign(
-                    ip,
-                    "first.example",
-                    IpFamily::V4,
-                    Duration::from_millis(300),
-                )
-                .await
-        );
+                .try_assign(ip, "first.example", Duration::from_millis(300))
+                .await,
+            AssignmentResult::Assigned
+        ));
         assert_eq!(
             store
-                .get_by_host_and_renew_lease(
-                    "first.example",
-                    IpFamily::V4,
-                    Duration::from_millis(20),
-                )
+                .get_by_host_and_renew_lease("first.example", IpFamily::V4, short)
                 .await,
             Some(ip)
         );
-
         tokio::time::sleep(Duration::from_millis(180)).await;
         assert!(
-            !store
-                .try_assign(
-                    ip,
-                    "second.example",
-                    IpFamily::V4,
-                    Duration::from_millis(20),
-                )
-                .await,
+            matches!(
+                store.try_assign(ip, "second.example", short).await,
+                AssignmentResult::Occupied { .. }
+            ),
             "a lower configured TTL must not revoke an earlier longer answer"
         );
-
         tokio::time::sleep(Duration::from_millis(160)).await;
-        assert!(
-            store
-                .try_assign(
-                    ip,
-                    "second.example",
-                    IpFamily::V4,
-                    Duration::from_millis(20),
-                )
-                .await
-        );
+        assert!(matches!(
+            store.try_assign(ip, "second.example", short).await,
+            AssignmentResult::Assigned
+        ));
+    }
+
+    #[tokio::test]
+    async fn shorter_renewal_does_not_shorten_existing_ip_lease() {
+        check_shorter_renewal(FileStore::in_memory()).await;
     }
 
     #[tokio::test]
@@ -1232,7 +1012,7 @@ mod tests {
         let mut pool = FakeDns::new(Opts {
             ipnet: "198.18.0.0/30".parse().unwrap(),
             skipped_hostnames: None,
-            store: Box::new(FileStore::new(cache)),
+            store: FileStore::new(cache),
         })
         .unwrap()
         .with_reuse_after(Duration::from_millis(40));
@@ -1252,6 +1032,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reassigning_host_removes_old_ip_mapping() {
+        let store = FileStore::in_memory();
+        let first: net::IpAddr = "198.18.0.2".parse().unwrap();
+        let second: net::IpAddr = "198.18.0.3".parse().unwrap();
+
+        store.put_by_ip(first, "example.com").await;
+        store.put_by_ip(second, "example.com").await;
+
+        assert_eq!(
+            store.get_by_host("example.com", IpFamily::V4).await,
+            Some(second)
+        );
+        assert_eq!(store.get_by_ip(first).await, None);
+        assert_eq!(
+            store.get_by_ip(second).await.as_deref(),
+            Some("example.com")
+        );
+    }
+
+    #[tokio::test]
+    async fn reassigning_ip_removes_old_host_mapping() {
+        let store = FileStore::in_memory();
+        let ip: net::IpAddr = "198.18.0.2".parse().unwrap();
+
+        store.put_by_ip(ip, "old.example").await;
+        store.put_by_ip(ip, "new.example").await;
+
+        assert_eq!(store.get_by_host("old.example", IpFamily::V4).await, None);
+        assert_eq!(
+            store.get_by_host("new.example", IpFamily::V4).await,
+            Some(ip)
+        );
+        assert_eq!(store.get_by_ip(ip).await.as_deref(), Some("new.example"));
+    }
+
+    #[tokio::test]
     async fn file_store_reassignment_removes_stale_host_to_ip_entry() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("cache.yaml");
@@ -1260,12 +1076,10 @@ mod tests {
             false,
         );
         let ip: net::IpAddr = "198.18.0.2".parse().unwrap();
-        let mut store = FileStore::new(cache.clone());
+        let store = FileStore::new(cache.clone());
 
         store.put_by_ip(ip, "old.example").await;
-        store.pub_by_host("old.example", IpFamily::V4, ip).await;
         store.put_by_ip(ip, "new.example").await;
-        store.pub_by_host("new.example", IpFamily::V4, ip).await;
 
         assert_eq!(cache.get_fake_ip("old.example").await, None);
         assert_eq!(
@@ -1284,12 +1098,10 @@ mod tests {
         );
         let old_ip: net::IpAddr = "198.18.0.2".parse().unwrap();
         let new_ip: net::IpAddr = "198.18.0.3".parse().unwrap();
-        let mut store = FileStore::new(cache.clone());
+        let store = FileStore::new(cache.clone());
 
         store.put_by_ip(old_ip, "example.com").await;
-        store.pub_by_host("example.com", IpFamily::V4, old_ip).await;
         store.put_by_ip(new_ip, "example.com").await;
-        store.pub_by_host("example.com", IpFamily::V4, new_ip).await;
 
         assert_eq!(cache.get_fake_ip(&old_ip.to_string()).await, None);
         assert_eq!(
@@ -1306,16 +1118,20 @@ mod tests {
     async fn file_store_reverse_lookup_rejects_one_sided_persisted_mapping() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("cache.yaml");
+        std::fs::write(&path, "ip_to_host:\n  198.18.0.2: stale.example\n").unwrap();
         let cache = crate::app::profile::ThreadSafeCacheFile::new(
             path.to_str().unwrap(),
             false,
         );
         let ip: net::IpAddr = "198.18.0.2".parse().unwrap();
-        cache.set_ip_to_host(&ip.to_string(), "stale.example").await;
-        let mut pool = FakeDns::new(Opts {
+        assert_eq!(
+            cache.get_fake_host_by_ip("198.18.0.2").await.as_deref(),
+            Some("stale.example")
+        );
+        let pool = FakeDns::new(Opts {
             ipnet: "198.18.0.0/16".parse().unwrap(),
             skipped_hostnames: None,
-            store: Box::new(FileStore::new(cache)),
+            store: FileStore::new(cache),
         })
         .unwrap();
 
@@ -1332,16 +1148,10 @@ mod tests {
         );
         let numeric_host_ip: net::IpAddr = "198.18.0.2".parse().unwrap();
         let colliding_cache_key: net::IpAddr = "198.18.0.3".parse().unwrap();
-        let mut store = FileStore::new(cache);
+        let store = FileStore::new(cache);
 
         store.put_by_ip(numeric_host_ip, "198.18.0.3").await;
-        store
-            .pub_by_host("198.18.0.3", IpFamily::V4, numeric_host_ip)
-            .await;
         store.put_by_ip(colliding_cache_key, "other.example").await;
-        store
-            .pub_by_host("other.example", IpFamily::V4, colliding_cache_key)
-            .await;
 
         assert_eq!(
             store.get_by_host("198.18.0.3", IpFamily::V4).await,
@@ -1361,7 +1171,7 @@ mod tests {
         let pool = FakeDns::new(Opts {
             ipnet: "192.168.0.0/30".parse().unwrap(),
             skipped_hostnames: Some(patterns),
-            store: Box::new(InMemStore::new(10)),
+            store: FileStore::in_memory(),
         })
         .unwrap()
         .with_filter_mode(FakeIpFilterMode::Whitelist);
@@ -1374,7 +1184,7 @@ mod tests {
         let empty = FakeDns::new(Opts {
             ipnet: "192.168.0.0/30".parse().unwrap(),
             skipped_hostnames: None,
-            store: Box::new(InMemStore::new(10)),
+            store: FileStore::in_memory(),
         })
         .unwrap()
         .with_filter_mode(FakeIpFilterMode::Whitelist);
@@ -1386,7 +1196,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_pool_skip() {
-        let store = Box::new(InMemStore::new(10));
+        let store = FileStore::in_memory();
 
         let ipnet = "192.168.0.0/30".parse::<ipnet::IpNet>().unwrap();
         let mut tree = trie::StringTrie::new();
@@ -1417,7 +1227,7 @@ mod tests {
         let mut pool = FakeDns::new(Opts {
             ipnet: "192.168.0.0/29".parse().unwrap(),
             skipped_hostnames: None,
-            store: Box::new(FileStore::new(cache)),
+            store: FileStore::new(cache),
         })
         .unwrap();
 
@@ -1432,41 +1242,34 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "copy not implemented"]
-    async fn test_pool_clone() {
-        let store = Box::new(InMemStore::new(2));
-
-        let ipnet = "192.168.0.0/24".parse::<ipnet::IpNet>().unwrap();
-        let mut pool = FakeDns::new(Opts {
-            ipnet,
-            skipped_hostnames: None,
-            store,
-        })
-        .unwrap();
-
+    async fn replacement_pool_uses_shared_cache_without_copying_mappings() {
+        let cache = ThreadSafeCacheFile::in_memory();
+        let make_pool = || {
+            FakeDns::new(Opts {
+                ipnet: "192.168.0.0/24".parse().unwrap(),
+                skipped_hostnames: None,
+                store: FileStore::with_persistence(cache.clone(), false),
+            })
+            .unwrap()
+        };
+        let mut pool = make_pool();
         let first = pool.lookup("foo.com").await.unwrap();
         let last = pool.lookup("bar.com").await.unwrap();
-        assert_eq!(first, net::IpAddr::from([192, 168, 0, 2]));
-        assert_eq!(last, net::IpAddr::from([192, 168, 0, 3]));
-
-        let store = Box::new(InMemStore::new(2));
-
-        let mut new_pool = FakeDns::new(Opts {
-            ipnet,
-            skipped_hostnames: None,
-            store,
-        })
-        .unwrap();
-
-        new_pool.copy_from(&pool).await;
-
-        assert!(new_pool.reverse_lookup(first).await.is_some());
-        assert!(new_pool.reverse_lookup(last).await.is_some());
+        let replacement = make_pool();
+        drop(pool);
+        assert_eq!(
+            replacement.reverse_lookup(first).await.as_deref(),
+            Some("foo.com")
+        );
+        assert_eq!(
+            replacement.reverse_lookup(last).await.as_deref(),
+            Some("bar.com")
+        );
     }
 
     #[tokio::test]
     async fn test_is_fake_ip_excludes_broadcast_and_unallocated() {
-        let store = Box::new(InMemStore::new(10));
+        let store = FileStore::in_memory();
 
         // Use 198.18.0.0/16 (the default fake-ip-range) to mirror the real
         // production setup described in the bug report, where the TUN gateway

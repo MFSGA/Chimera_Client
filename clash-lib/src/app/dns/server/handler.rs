@@ -305,7 +305,7 @@ mod tests {
     use crate::{
         app::dns::{
             MockClashResolver, ThreadSafeDNSResolver,
-            fakeip::{FakeDns, InMemStore, Opts},
+            fakeip::{FakeDns, FileStore, Opts},
         },
         common::trie,
     };
@@ -330,7 +330,7 @@ mod tests {
         FakeDns::new(Opts {
             ipnet: "198.18.0.0/16".parse().unwrap(),
             skipped_hostnames: Some(skipped_hostnames),
-            store: Box::new(InMemStore::new(1)),
+            store: FileStore::in_memory(),
         })
         .unwrap()
     }

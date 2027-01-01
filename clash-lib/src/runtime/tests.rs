@@ -77,7 +77,7 @@ async fn cancellation_interrupts_control_task_supervision() {
 
 #[tokio::test]
 async fn fake_ip_mapping_survives_reload_candidate_with_default_ephemeral_store() {
-    use crate::app::dns::fakeip::{FileStore, IpFamily, Store};
+    use crate::app::dns::fakeip::{AssignmentResult, FileStore};
     use std::time::Duration;
 
     initialize();
@@ -102,18 +102,19 @@ async fn fake_ip_mapping_survives_reload_candidate_with_default_ephemeral_store(
     assert!(!active.store_fake_ip);
 
     let ip = "198.18.0.2".parse().unwrap();
-    let mut active_store =
+    let active_store =
         FileStore::with_persistence(active.cache_store.clone(), false);
     assert_eq!(
         active_store.get_by_ip(ip).await,
         None,
         "default store_fake_ip=false must not load persisted mappings"
     );
-    assert!(
+    assert!(matches!(
         active_store
-            .try_assign(ip, "reload.example", IpFamily::V4, Duration::from_secs(60),)
-            .await
-    );
+            .try_assign(ip, "reload.example", Duration::from_secs(60))
+            .await,
+        AssignmentResult::Assigned
+    ));
     assert_eq!(
         active.cache_store.get_fake_ip("198.18.0.2").await,
         None,
@@ -129,7 +130,7 @@ async fn fake_ip_mapping_survives_reload_candidate_with_default_ephemeral_store(
     .await
     .expect("reload candidate should reuse the active cache state");
     assert!(candidate.store_fake_ip);
-    let mut candidate_store =
+    let candidate_store =
         FileStore::with_persistence(candidate.cache_store.clone(), true);
     assert_eq!(
         candidate_store.get_by_ip(ip).await.as_deref(),
