@@ -1,11 +1,4 @@
 mod enhanced;
-
-#[cfg(all(target_feature = "crt-static", target_env = "gnu"))]
-#[path = "system_static_crt.rs"]
-mod system;
-
-#[cfg(not(all(target_feature = "crt-static", target_env = "gnu")))]
-#[path = "system.rs"]
 mod system;
 
 use std::sync::Arc;

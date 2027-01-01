@@ -241,8 +241,17 @@ pub trait ClashResolver: Sync + Send {
     }
 }
 
-/// Returns the IP address if `host` is a valid IP literal, otherwise `None`.
-/// Used by resolvers to short-circuit DNS resolution for IP literals.
-pub(crate) fn parse_ip_literal(host: &str) -> Option<std::net::IpAddr> {
-    host.parse().ok()
+/// IP literals bypass DNS, but must still respect the global IPv6 policy.
+fn checked_ip_literal(
+    host: &str,
+    ipv6: bool,
+) -> anyhow::Result<Option<std::net::IpAddr>> {
+    let ip = host.parse::<std::net::IpAddr>().ok();
+    if !ipv6 && ip.is_some_and(|ip| ip.is_ipv6()) {
+        return Err(crate::Error::DNSError(format!(
+            "IPv6 is disabled; cannot resolve IPv6 literal `{host}`"
+        ))
+        .into());
+    }
+    Ok(ip)
 }

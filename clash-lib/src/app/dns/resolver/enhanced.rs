@@ -22,7 +22,7 @@ use crate::{
     config::def::DNSMode,
     dns::{
         ClashResolver, Config, ResolverKind, RuleDispatch, ThreadSafeDNSClient,
-        ThreadSafeDNSResolver,
+        ThreadSafeDNSResolver, checked_ip_literal,
         fakeip::{self, FakeIpStore, ThreadSafeFakeDns},
         filters::{
             DomainFilter, FallbackDomainFilter, FallbackIPFilter, GeoIPFilter,
@@ -30,7 +30,6 @@ use crate::{
         },
         health::{DnsHealthTracker, observe_clients},
         helper::make_clients,
-        parse_ip_literal,
     },
     proxy::utils::NetworkPathSource,
 };
@@ -1072,6 +1071,52 @@ impl EnhancedResolver {
         Ok(ip)
     }
 
+    fn local_address(&self, host: &str) -> anyhow::Result<Option<net::IpAddr>> {
+        match checked_ip_literal(host, self.ipv6())? {
+            Some(ip) => Ok(Some(ip)),
+            None => self.hosts_address(host),
+        }
+    }
+
+    /// Return at most one address of the requested family. A local answer
+    /// for the other family is authoritative and must not fall through to DNS.
+    async fn resolve_one(
+        &self,
+        host: &str,
+        kind: rr::RecordType,
+        enhanced: bool,
+    ) -> anyhow::Result<Option<net::IpAddr>> {
+        use rr::RecordType::{A, AAAA};
+        self.ensure_not_retired()?;
+        if kind == AAAA && !self.ipv6() {
+            return Err(Error::DNSError("IPv6 is disabled".into()).into());
+        }
+        if let Some(ip) = self.local_address(host)? {
+            return Ok(match (kind, ip) {
+                (A, net::IpAddr::V4(_)) | (AAAA, net::IpAddr::V6(_)) => Some(ip),
+                _ => None,
+            });
+        }
+        if enhanced
+            && kind == A
+            && let Some(pool) = &self.fake_dns
+        {
+            let mut fake_dns = pool.write().await;
+            if !fake_dns.should_skip(host) {
+                let result = fake_dns.lookup(host).await;
+                self.ensure_not_retired()?;
+                debug!("fake dns lookup: {} -> {:?}", host, result);
+                let ip = result?;
+                if !ip.is_ipv4() {
+                    return Err(anyhow!("IPv4 fake-IP pool returned {ip}"));
+                }
+                return Ok(Some(ip));
+            }
+        }
+        let ips = self.lookup_ip(host, kind).await?;
+        Ok(ips.choose(&mut rand::rng()).copied())
+    }
+
     /// guaranteed to return at least 1 IP address when Ok
     async fn lookup_ip(
         &self,
@@ -1202,6 +1247,20 @@ impl EnhancedResolver {
     }
 }
 
+fn missing_record(detail: &str) -> bool {
+    detail.contains("NODATA") || detail.contains("NXDomain")
+}
+
+fn no_ipv4_address(host: &str, detail: Option<&str>) -> anyhow::Error {
+    let message =
+        format!("IPv6 is disabled and hostname `{host}` has no IPv4 address");
+    Error::DNSError(match detail {
+        Some(reason) => format!("{message}: {reason}"),
+        None => message,
+    })
+    .into()
+}
+
 #[async_trait]
 impl ClashResolver for EnhancedResolver {
     #[instrument(skip(self), level = "trace")]
@@ -1210,83 +1269,52 @@ impl ClashResolver for EnhancedResolver {
         host: &str,
         enhanced: bool,
     ) -> anyhow::Result<Option<net::IpAddr>> {
+        use rr::RecordType::{A, AAAA};
         self.ensure_not_retired()?;
-        if let Some(ip) = parse_ip_literal(host) {
-            if ip.is_ipv6() && !self.ipv6.load(Relaxed) {
-                return Err(Error::DNSError(format!(
-                    "IPv6 is disabled; cannot resolve IPv6 literal `{host}`"
-                ))
-                .into());
-            }
+        if let Some(ip) = checked_ip_literal(host, self.ipv6())? {
             return Ok(Some(ip));
         }
 
-        match self.ipv6.load(Relaxed) {
-            true => {
-                // Keep the first usable address without waiting for the
-                // other family; if neither succeeds, preserve both failures.
-                let mut pending = futures::stream::FuturesUnordered::new();
-                pending.push(
-                    async {
-                        (
-                            "AAAA",
-                            self.resolve_v6(host, enhanced)
-                                .await
-                                .map(|ip| ip.map(net::IpAddr::from)),
-                        )
-                    }
-                    .boxed(),
-                );
-                pending.push(
-                    async {
-                        (
-                            "A",
-                            self.resolve_v4(host, enhanced)
-                                .await
-                                .map(|ip| ip.map(net::IpAddr::from)),
-                        )
-                    }
-                    .boxed(),
-                );
-                let mut errors = Vec::new();
-                while let Some((record_type, result)) = pending.next().await {
-                    match result {
-                        Ok(Some(ip)) => return Ok(Some(ip)),
-                        Ok(None) => {}
-                        Err(error) => errors.push(format!("{record_type}: {error}")),
-                    }
-                }
-                if errors.is_empty() {
-                    Ok(None)
-                } else {
-                    Err(anyhow!(
-                        "DNS resolution failed for {host}: {}",
-                        errors.join("; ")
-                    ))
-                }
-            }
-            false => match self.resolve_v4(host, enhanced).await {
-                Ok(Some(ip)) => Ok(Some(net::IpAddr::V4(ip))),
-                Ok(None) => Err(Error::DNSError(format!(
-                    "IPv6 is disabled and hostname `{host}` has no IPv4 address"
-                ))
-                .into()),
+        if !self.ipv6() {
+            return match self.resolve_one(host, A, enhanced).await {
+                Ok(Some(ip)) => Ok(Some(ip)),
+                Ok(None) => Err(no_ipv4_address(host, None)),
                 Err(error) => {
                     let detail = error.to_string();
-                    let message = if detail.contains("NODATA")
-                        || detail.contains("NXDomain")
-                    {
-                        format!(
-                            "IPv6 is disabled and hostname `{host}` has no IPv4 address: {detail}"
-                        )
+                    if missing_record(&detail) {
+                        Err(no_ipv4_address(host, Some(&detail)))
                     } else {
-                        format!(
+                        Err(Error::DNSError(format!(
                             "IPv6 is disabled; IPv4 lookup for hostname `{host}` failed: {detail}"
-                        )
-                    };
-                    Err(Error::DNSError(message).into())
+                        )).into())
+                    }
                 }
-            },
+            };
+        }
+
+        // Race the two families. An empty answer or an error must not hide
+        // a usable result from the other family.
+        let mut pending = futures::stream::FuturesUnordered::new();
+        for kind in [AAAA, A] {
+            pending.push(async move {
+                (kind, self.resolve_one(host, kind, enhanced).await)
+            });
+        }
+        let mut errors = Vec::new();
+        while let Some((kind, result)) = pending.next().await {
+            match result {
+                Ok(Some(ip)) => return Ok(Some(ip)),
+                Ok(None) => {}
+                Err(error) => errors.push(format!("{kind}: {error}")),
+            }
+        }
+        if errors.is_empty() {
+            Ok(None)
+        } else {
+            Err(anyhow!(
+                "DNS resolution failed for {host}: {}",
+                errors.join("; ")
+            ))
         }
     }
 
@@ -1295,76 +1323,44 @@ impl ClashResolver for EnhancedResolver {
         host: &str,
         enhanced: bool,
     ) -> anyhow::Result<Vec<net::IpAddr>> {
-        self.ensure_not_retired()?;
-        if let Some(ip) = parse_ip_literal(host) {
-            if ip.is_ipv6() && !self.ipv6.load(Relaxed) {
-                return Err(Error::DNSError(format!(
-                    "IPv6 is disabled; cannot resolve IPv6 literal `{host}`"
-                ))
-                .into());
-            }
-            return Ok(vec![ip]);
-        }
+        use rr::RecordType::{A, AAAA};
         if enhanced {
             return Ok(self.resolve(host, true).await?.into_iter().collect());
         }
-        if let Some(ip) = self.hosts_address(host)? {
-            if ip.is_ipv6() && !self.ipv6.load(Relaxed) {
-                return Err(Error::DNSError(format!(
-                    "IPv6 is disabled and hostname `{host}` has no IPv4 address"
-                ))
-                .into());
+        self.ensure_not_retired()?;
+        if let Some(ip) = self.local_address(host)? {
+            if ip.is_ipv6() && !self.ipv6() {
+                return Err(no_ipv4_address(host, None));
             }
             return Ok(vec![ip]);
         }
 
-        let ipv4 = self.lookup_ip(host, rr::RecordType::A);
-        let ipv6_enabled = self.ipv6.load(Relaxed);
-        let ipv6 = async {
+        let ipv6_enabled = self.ipv6();
+        let (v4, v6) = tokio::join!(self.lookup_ip(host, A), async {
             if ipv6_enabled {
-                self.lookup_ip(host, rr::RecordType::AAAA).await
+                self.lookup_ip(host, AAAA).await
             } else {
                 Ok(Vec::new())
             }
-        };
-        let (ipv4, ipv6) = tokio::join!(ipv4, ipv6);
+        });
         let mut addresses = Vec::new();
         let mut errors = Vec::new();
-        match ipv4 {
-            Ok(ips) => addresses.extend(ips),
-            Err(error) => errors.push(format!("A: {error}")),
+        for (kind, result) in [(A, v4), (AAAA, v6)] {
+            match result {
+                Ok(ips) => addresses.extend(ips),
+                Err(error) => errors.push(format!("{kind}: {error}")),
+            }
         }
-        match ipv6 {
-            Ok(ips) => addresses.extend(ips),
-            Err(error) => errors.push(format!("AAAA: {error}")),
+        if addresses.is_empty() {
+            // lookup_ip guarantees at least one address on success.
+            let detail = errors.join("; ");
+            if !ipv6_enabled && missing_record(&detail) {
+                return Err(no_ipv4_address(host, Some(&detail)));
+            }
+            return Err(anyhow!("DNS resolution failed for {host}: {detail}"));
         }
         addresses.sort_unstable();
         addresses.dedup();
-        if addresses.is_empty() {
-            let no_ipv4_record = !ipv6_enabled
-                && errors.iter().any(|error| {
-                    error.starts_with("A: ")
-                        && (error.contains("NODATA") || error.contains("NXDomain"))
-                });
-            return Err(if errors.is_empty() {
-                if ipv6_enabled {
-                    anyhow!("no record for hostname: {host}")
-                } else {
-                    Error::DNSError(format!(
-                        "IPv6 is disabled and hostname `{host}` has no IPv4 address"
-                    ))
-                    .into()
-                }
-            } else if no_ipv4_record {
-                Error::DNSError(format!(
-                    "IPv6 is disabled and hostname `{host}` has no IPv4 address: {}",
-                    errors.join("; ")
-                ))
-                .into()
-            } else {
-                anyhow!("DNS resolution failed for {host}: {}", errors.join("; "))
-            });
-        }
         Ok(addresses)
     }
 
@@ -1374,52 +1370,12 @@ impl ClashResolver for EnhancedResolver {
         host: &str,
         enhanced: bool,
     ) -> anyhow::Result<Option<net::Ipv4Addr>> {
-        self.ensure_not_retired()?;
-        if let Some(ip) = parse_ip_literal(host) {
-            return match ip {
-                net::IpAddr::V4(ip) => Ok(Some(ip)),
-                net::IpAddr::V6(_) if !self.ipv6.load(Relaxed) => {
-                    Err(Error::DNSError(format!(
-                        "IPv6 is disabled; cannot resolve IPv6 literal `{host}`"
-                    ))
-                    .into())
-                }
-                net::IpAddr::V6(_) => Ok(None),
-            };
-        }
-
-        if let Some(ip) = self.hosts_address(host)? {
-            return Ok(match ip {
-                net::IpAddr::V4(v4) => Some(v4),
-                net::IpAddr::V6(_) => None,
-            });
-        }
-
-        if enhanced && self.fake_ip_enabled() {
-            let mut fake_dns = self.fake_dns.as_ref().unwrap().write().await;
-            if !fake_dns.should_skip(host) {
-                let ip = fake_dns.lookup(host).await;
-                self.ensure_not_retired()?;
-                debug!("fake dns lookup: {} -> {:?}", host, ip);
-                match ip {
-                    Ok(net::IpAddr::V4(v4)) => return Ok(Some(v4)),
-                    Ok(other) => {
-                        return Err(anyhow!("IPv4 fake-IP pool returned {other}"));
-                    }
-                    Err(error) => return Err(error.into()),
-                }
-            }
-        }
-
-        match self.lookup_ip(host, rr::RecordType::A).await {
-            Ok(result) => {
-                Ok(result.choose(&mut rand::rng()).and_then(|ip| match ip {
-                    net::IpAddr::V4(v4) => Some(*v4),
-                    _ => None,
-                }))
-            }
-            Err(e) => Err(e),
-        }
+        Ok(
+            match self.resolve_one(host, rr::RecordType::A, enhanced).await? {
+                Some(net::IpAddr::V4(ip)) => Some(ip),
+                _ => None,
+            },
+        )
     }
 
     #[instrument(skip(self), level = "trace")]
@@ -1428,34 +1384,12 @@ impl ClashResolver for EnhancedResolver {
         host: &str,
         _enhanced: bool,
     ) -> anyhow::Result<Option<net::Ipv6Addr>> {
-        self.ensure_not_retired()?;
-        if !self.ipv6.load(Relaxed) {
-            return Err(Error::DNSError("IPv6 is disabled".into()).into());
-        }
-        if let Some(ip) = parse_ip_literal(host) {
-            return Ok(match ip {
-                net::IpAddr::V6(ip) => Some(ip),
-                net::IpAddr::V4(_) => None,
-            });
-        }
-
-        if let Some(ip) = self.hosts_address(host)? {
-            return Ok(match ip {
-                net::IpAddr::V6(v6) => Some(v6),
-                net::IpAddr::V4(_) => None,
-            });
-        }
-
-        match self.lookup_ip(host, rr::RecordType::AAAA).await {
-            Ok(result) => {
-                Ok(result.choose(&mut rand::rng()).and_then(|ip| match ip {
-                    net::IpAddr::V6(v6) => Some(*v6),
-                    _ => None,
-                }))
-            }
-
-            Err(e) => Err(e),
-        }
+        Ok(
+            match self.resolve_one(host, rr::RecordType::AAAA, false).await? {
+                Some(net::IpAddr::V6(ip)) => Some(ip),
+                _ => None,
+            },
+        )
     }
 
     #[instrument(skip(self))]
@@ -2862,6 +2796,43 @@ mod tests {
             .await
             .expect_err("IPv6 literal must not bypass the global setting");
         assert!(error.to_string().contains("IPv6 is disabled"));
+    }
+
+    #[tokio::test]
+    async fn resolve_returns_the_first_address_while_the_other_family_is_pending() {
+        #[derive(Debug)]
+        struct PendingAaaa(tokio::sync::Notify);
+
+        #[async_trait]
+        impl crate::app::dns::Client for PendingAaaa {
+            fn id(&self) -> String {
+                "pending-aaaa".into()
+            }
+
+            async fn exchange(
+                &self,
+                query: &op::Message,
+            ) -> anyhow::Result<op::Message> {
+                if query.queries[0].query_type() == rr::RecordType::AAAA {
+                    self.0.notify_one();
+                    return std::future::pending().await;
+                }
+                // Require both requests to be in flight before releasing A.
+                self.0.notified().await;
+                Ok(response_with_a(Ipv4Addr::new(192, 0, 2, 55)))
+            }
+        }
+
+        let client = Arc::new(PendingAaaa(tokio::sync::Notify::new()));
+        let resolver = EnhancedResolver::from_clients(vec![client], true);
+        let answer = tokio::time::timeout(
+            Duration::from_secs(1),
+            resolver.resolve("proxy.example.com", false),
+        )
+        .await
+        .expect("a stalled AAAA must not delay a usable A record")
+        .unwrap();
+        assert_eq!(answer, Some(IpAddr::from([192, 0, 2, 55])));
     }
 
     #[tokio::test]
