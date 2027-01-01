@@ -41,9 +41,9 @@ pub(super) struct Watch {
 
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Alert {
+pub(super) struct Alert {
     sequence: u64,
-    at_ms: i64,
+    pub(super) at_ms: i64,
     severity: playbook::Severity,
     #[serde(flatten)]
     finding: Finding,
@@ -354,6 +354,44 @@ impl Reader {
     fn check(&self) -> Result<(), ErrorData> {
         self.grant().map(|_| ())
     }
+    pub(super) async fn history(
+        &self,
+        api: &ChimeraMcp,
+        query: super::history::Query,
+    ) -> Result<Value, ErrorData> {
+        use super::history::{Request, View};
+        self.check()?;
+        let alerts = if matches!(query.view, View::Timeline { .. }) {
+            self.shared
+                .monitor
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .alerts
+                .iter()
+                .copied()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let executions =
+            if matches!(query.view, View::Timeline { .. } | View::Action(_)) {
+                self.shared.actions.executions(&self.grant, query.instance)
+            } else {
+                Vec::new()
+            };
+        let request = Request {
+            query,
+            alerts,
+            executions,
+        };
+        let builder =
+            http::Request::get(super::history::PATH).extension(Arc::new(request));
+        let result = api.read_request(builder).await?;
+        self.check()?;
+        Ok(result)
+    }
+
     async fn observe(
         &self,
         api: &ChimeraMcp,

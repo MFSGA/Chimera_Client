@@ -1622,6 +1622,18 @@ impl RuntimeStatus {
                 && health.cooldown_until.is_some_and(|until| now < until)
         })
     }
+    /// Preserve only timestamps, state and generation counters. No raw
+    /// component reports, errors or interface identifiers in the MCP history.
+    #[cfg(feature = "mcp")]
+    pub(crate) fn phase_history(
+        &self,
+    ) -> impl Iterator<Item = (i64, NetworkPhase, NetworkPhase, OperationToken)> + '_
+    {
+        self.transitions
+            .iter()
+            .map(|t| (t.at_ms, t.from, t.to, t.token))
+    }
+
     pub(crate) fn phase(&self) -> NetworkPhase {
         self.phase
     }

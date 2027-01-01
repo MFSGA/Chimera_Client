@@ -293,7 +293,20 @@ url = "{base}/mcp"
             )
             public = http_conn.getresponse()
             assert public.status == 200 and "context" not in json.loads(public.read())
+            http_conn.request(
+                "GET",
+                "/__mcp/incident-history",
+                headers={"Authorization": f"Bearer {secret}"},
+            )
+            assert http_conn.getresponse().status == 404
             http_conn.close()
+            impact = call("analyze_app_impact", **ids)
+            assert impact["total"]["dialFailed"] == 1
+            assert impact["total"]["targetDnsWithoutAddresses"] == int(
+                expected == "nx_domain"
+            )
+            assert impact["anchorProcessKey"] == facts["process"].get("key")
+            assert name.decode() not in json.dumps(impact)
             target = facts["dns"]["target"]
             assert target["a"] == expected
             assert target["stages"]["rule" if expected == "addresses" else "outbound"]
@@ -323,11 +336,11 @@ url = "{base}/mcp"
                     "check_destination_availability",
                 )
             )
-        # A loopback opening lets an AI start from a live ID, without using
-        # any of the host's actual flows or relying on OS process visibility.
-        closed.listen(1)
-        closed.settimeout(5)
-        with socket.create_connection(proxy, timeout=5) as client:
+
+        # Negative control. Resetting DNS cannot open this IP-only listener.
+        # Observe a failed attempt, an approved operation and a later retry,
+        # verifying that neither ordering nor a reply is treated as causation.
+        def dial_loopback(client):
             client.sendall(b"\x05\x01\x00")
             with client.makefile("rb") as incoming:
                 assert incoming.read(2) == b"\x05\x00"
@@ -336,6 +349,31 @@ url = "{base}/mcp"
                 + closed.getsockname()[1].to_bytes(2, "big")
                 + b"x"
             )
+
+        with socket.create_connection(proxy, timeout=18) as client:
+            dial_loopback(client)
+            try:
+                while client.recv(32):
+                    pass
+            except ConnectionResetError:
+                pass
+        state = call("list_connection_failures")
+        before = state["attempts"][0]["flowId"]
+        instance = state["instanceId"]
+        focus = {"instance_id": instance, "flow_id": before}
+        change = plan(kind="flush_dns_cache")
+        comparison = {"instance_id": instance, "before_flow_id": before}
+        receipt = {"action_id": change["actionId"], **comparison}
+        assert call("compare_repair_effect", **receipt)["status"] == "not_comparable"
+        assert approve(change)["status"] == "dns_reset"
+        waiting = call("compare_repair_effect", **receipt)
+        assert waiting["status"] == "awaiting_retry" and not waiting["serviceVerified"]
+        # A loopback opening lets an AI start from a live ID, without using
+        # any of the host's actual flows or relying on OS process visibility.
+        closed.listen(1)
+        closed.settimeout(5)
+        with socket.create_connection(proxy, timeout=5) as client:
+            dial_loopback(client)
             with closed.accept()[0] as peer:
                 peer.settimeout(5)
                 assert peer.recv(1) == b"x"
@@ -349,6 +387,32 @@ url = "{base}/mcp"
                 assert current["lifecycle"]["state"] == "active"
                 assert current["context"]["process"].get("key") == live["processKey"]
                 assert current["context"]["dns"]["target"]["resolution"] == "unobserved"
+                peer.sendall(b"reply")
+                with client.makefile("rb") as incoming:
+                    assert incoming.read(10)[:2] == b"\x05\x00"
+                    assert incoming.read(5) == b"reply"
+                timeline = call("get_incident_timeline", **focus)
+                events = timeline["events"]
+                assert [e["atMs"] for e in events] == sorted(e["atMs"] for e in events)
+                assert [e["flowId"] for e in events if e["type"] == "attempt"] == [
+                    before,
+                    live["id"],
+                ]
+                assert any(e.get("actionId") == change["actionId"] for e in events)
+                assert "127.0.0.1" not in json.dumps(timeline)
+                for args in [receipt, {"after_flow_id": live["id"], **comparison}]:
+                    effect = call("compare_repair_effect", **args)
+                    assert effect["status"] == "observed"
+                    assert effect["before"]["dialFailed"] == 1
+                    assert (
+                        effect["after"]["opened"]
+                        == effect["after"]["tcpWithReceivedData"]
+                        == 1
+                    )
+                    assert effect["deltaDialFailureBasisPoints"] == -10000
+                    assert (
+                        not effect["serviceVerified"] and not effect["causalityProven"]
+                    )
         assert config.read_bytes() == original
         return
 

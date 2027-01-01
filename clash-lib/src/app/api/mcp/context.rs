@@ -30,9 +30,13 @@ pub(in crate::app::api) struct Request {
     pub labels: bool,
 }
 
-fn key(instance: Uuid, kind: &str, value: impl Hash) -> String {
+pub(super) fn code(instance: Uuid, kind: &str, value: impl Hash) -> u64 {
     static SALT: LazyLock<RandomState> = LazyLock::new(RandomState::new);
-    format!("{:016x}", SALT.hash_one((instance, kind, value)))
+    SALT.hash_one((instance, kind, value))
+}
+
+fn key(instance: Uuid, kind: &str, value: impl Hash) -> String {
+    format!("{:016x}", code(instance, kind, value))
 }
 
 pub(super) fn application_key(instance: Uuid, name: &str) -> String {

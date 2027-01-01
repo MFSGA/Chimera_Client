@@ -243,7 +243,7 @@ pub(crate) enum Comparison {
 }
 
 impl Comparison {
-    fn same_outbound(
+    pub(crate) fn same_outbound(
         self,
         selected: &StoredPathDecision,
         other: &StoredPathDecision,

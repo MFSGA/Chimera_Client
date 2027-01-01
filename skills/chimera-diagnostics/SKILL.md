@@ -73,3 +73,9 @@ description: Diagnose a local Chimera Client through MCP. Use for passive alerts
 - 先用 inspect_dns_privacy 核对各路径的 socket.status。observed 是本机最近响应的套接字证据，不能据此确定公网递归服务器或宣称无泄漏。明文配置与实际观测分开说明。
 - 只有用户明确要求跨重启保存时才用 prepare_action 的 persist_config，每次只传 mode 或 ipv6。让用户核对文件变更并自行确认。saved 只代表写盘成功，重载要单独获得确认，生效后用 get_config 核实。
 - 恢复磁盘配置时调用 list_config_versions，核对字段和前后值，只用 restorable 为真的 versionId 发起 restore_version，参数名为 version_id。命中手动修改冲突时停止，不强行重写。运行时的 prepare_restore 与磁盘版本分开使用。
+
+### 故障范围与复测
+
+用 `get_incident_timeline(instance_id, flow_id)` 看同目标和协议的事件，省略 flow_id 看总体异常。控制器事件只能作背景。
+用 `analyze_app_impact` 核对同一逻辑出口下的应用、失败原因与有回包的对照组。未知进程不计为独立应用，同名程序可能被合并。
+用户重试后，调用 `compare_repair_effect`，传入 instance_id、before_flow_id 和 action_id 或 after_flow_id 二选一。没有重试、操作回滚或版本变化时说明证据缺口。单次建连、收到字节或时间先后都不能证明业务恢复或修复因果。不要为了获取对比数据自行执行变更。

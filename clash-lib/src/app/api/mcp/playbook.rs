@@ -125,7 +125,12 @@ impl Finding {
                     )
                 }
                 _ => (
-                    &["list_connection_failures", "diagnose_failure"],
+                    &[
+                        "list_connection_failures",
+                        "diagnose_failure",
+                        "get_incident_timeline",
+                        "analyze_app_impact",
+                    ],
                     "verify_same_flow_and_check_for_recurrence",
                 ),
             },

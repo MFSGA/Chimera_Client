@@ -67,11 +67,14 @@ pub(crate) struct RecentClosure {
     #[cfg(feature = "mcp")]
     #[serde(skip)]
     pub(crate) silent: bool,
+    #[cfg(feature = "mcp")]
+    #[serde(skip)]
+    pub(crate) received: bool,
     pub flow_id: uuid::Uuid,
     // Filled by diagnostics only if a decision for this exact ID still exists.
     pub current: Option<bool>,
-    closed_at_ms: i64,
-    end_reason: FlowEndReason,
+    pub(crate) closed_at_ms: i64,
+    pub(crate) end_reason: FlowEndReason,
 }
 
 /// Minimal per-tracker evidence. Never serialize the session or proxy chain.
@@ -295,11 +298,40 @@ impl StatisticsManager {
                 flow_id: entry.uuid,
                 #[cfg(feature = "mcp")]
                 silent: entry.upload_total > 0 && entry.download_total == 0,
+                #[cfg(feature = "mcp")]
+                received: entry.download_total > 0,
                 current: None,
                 closed_at_ms: entry.closed_at.timestamp_millis(),
                 end_reason: entry.end_reason,
             })
             .collect()
+    }
+
+    /// Only the requested live IDs, never a copy of all connections or sessions.
+    /// A missing tracker can be in handoff, so it does not count as a failure.
+    #[cfg(feature = "mcp")]
+    pub(crate) async fn reply_flags(
+        &self,
+        ids: &[uuid::Uuid],
+    ) -> HashMap<uuid::Uuid, bool> {
+        let mut flags = HashMap::with_capacity(ids.len());
+        if ids.is_empty() {
+            return flags;
+        }
+        let connections = self.connections.lock().await;
+        for id in ids {
+            if let Some((tracker, _)) = connections.get(id) {
+                flags.insert(
+                    *id,
+                    tracker
+                        .tracker_info()
+                        .download_total
+                        .load(Ordering::Relaxed)
+                        > 0,
+                );
+            }
+        }
+        flags
     }
 
     /// Read one tracker without copying either table or joining by destination.

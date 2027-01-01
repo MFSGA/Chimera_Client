@@ -230,12 +230,6 @@ impl ChimeraMcp {
         path: &str,
         context: Option<super::context::Request>,
     ) -> Result<Value, ErrorData> {
-        let failed = || {
-            ErrorData::internal_error(
-                "Diagnostic unavailable or response too large",
-                None,
-            )
-        };
         let builder = if let Some(context) = context {
             Request::get(path).extension(context)
         } else if path == "/__mcp/incidents" {
@@ -243,6 +237,19 @@ impl ChimeraMcp {
                 .extension(crate::app::api::handlers::diagnostics::GroupEvidence)
         } else {
             Request::get(path)
+        };
+        self.read_request(builder).await
+    }
+
+    pub(super) async fn read_request(
+        &self,
+        builder: http::request::Builder,
+    ) -> Result<Value, ErrorData> {
+        let failed = || {
+            ErrorData::internal_error(
+                "Diagnostic unavailable or response too large",
+                None,
+            )
         };
         let request = builder.body(Body::empty()).map_err(|_| failed())?;
         let response = tokio::time::timeout(
@@ -314,6 +321,54 @@ impl ChimeraMcp {
             .enrich(self, &mut report)
             .await?;
         Ok(CallToolResult::structured(report))
+    }
+
+    #[tool(
+        description = "Show recent failed attempts, closures, network changes, alerts and your unexpired operations. Give instance_id and optionally flow_id for all attempts to its target and protocol. Controller events are context only. No probes.",
+        annotations(read_only_hint = true)
+    )]
+    async fn get_incident_timeline(
+        &self,
+        Parameters(input): Parameters<super::history::Timeline>,
+        ctx: RequestContext<RoleServer>,
+    ) -> ResultData {
+        Ok(CallToolResult::structured(
+            super::monitor::Reader::require(&ctx)?
+                .history(self, input.query()?)
+                .await?,
+        ))
+    }
+
+    #[tool(
+        description = "Compare affected applications and responsive peers for one flow. Use instance_id and flow_id from recent failures. Process keys match get_flow_context. Other routes and unknown processes are separate. No probes.",
+        annotations(read_only_hint = true)
+    )]
+    async fn analyze_app_impact(
+        &self,
+        Parameters(input): Parameters<super::history::Impact>,
+        ctx: RequestContext<RoleServer>,
+    ) -> ResultData {
+        Ok(CallToolResult::structured(
+            super::monitor::Reader::require(&ctx)?
+                .history(self, input.query()?)
+                .await?,
+        ))
+    }
+
+    #[tool(
+        description = "Compare recent attempts for the same target, protocol and logical outbound. Give instance_id and before_flow_id with either an approved action_id or a later after_flow_id. No changes or probes. No retry means no evidence.",
+        annotations(read_only_hint = true)
+    )]
+    async fn compare_repair_effect(
+        &self,
+        Parameters(input): Parameters<super::history::RepairCheck>,
+        ctx: RequestContext<RoleServer>,
+    ) -> ResultData {
+        Ok(CallToolResult::structured(
+            super::monitor::Reader::require(&ctx)?
+                .history(self, input.query()?)
+                .await?,
+        ))
     }
 
     #[tool(
