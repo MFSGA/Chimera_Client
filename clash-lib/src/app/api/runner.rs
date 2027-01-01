@@ -501,7 +501,10 @@ impl Runner for ApiRunner {
                 outbound_manager.clone(),
                 router.clone(),
                 statistics_manager.clone(),
+                instance_id,
             );
+            #[cfg(feature = "mcp")]
+            let rule_revision = router.rule_revision;
             let rule_routes = handlers::rule::routes(router.clone());
             let router = Router::new()
                 .route("/", get(handlers::hello::handle))
@@ -595,8 +598,16 @@ impl Runner for ApiRunner {
                 .clone()
                 .with_state(app_state.clone())
                 .merge(inventory)
+                .merge(super::mcp::history::routes(
+                    instance_id,
+                    app_state.statistics_manager.clone(),
+                    global_state.clone(),
+                ))
                 .merge(operations)
-                .merge(super::mcp::versions::routes(global_state.clone()))
+                .merge(super::mcp::versions::routes(
+                    global_state.clone(),
+                    rule_revision,
+                ))
                 .merge(super::mcp::privacy::routes(
                     dns_resolver.clone(),
                     global_state.clone(),
@@ -643,13 +654,11 @@ impl Runner for ApiRunner {
                 let router_clone = if controller_cfg.mcp {
                     match super::mcp::attach(
                         router_clone,
-                        mcp_api.merge(super::mcp::logs::routes(
-                            &log_source,
-                            cancellation_token.child_token(),
-                        )),
+                        mcp_api,
                         &cwd,
                         controller_cfg.secret.clone(),
                         cancellation_token.child_token(),
+                        Some(&log_source),
                     ) {
                         Ok(routes) => routes,
                         Err(e) => {

@@ -2,13 +2,20 @@
 //! Opt-in MCP with separate consent for fixed-target probes. Only merged into the authenticated TCP controller.
 mod actions;
 mod active;
+pub(super) mod context;
+pub(super) mod history;
 mod insight;
+pub(crate) mod intelligence;
 pub(super) mod inventory;
-pub(super) mod logs;
+mod logs;
+mod monitor;
 mod oauth;
 pub(super) mod operations;
+mod playbook;
 pub(super) mod privacy;
 mod providers;
+mod repair;
+mod rule_plan;
 mod store;
 mod tools;
 pub(super) mod versions;
@@ -39,6 +46,9 @@ pub struct McpShared {
     store: Arc<store::Store>,
     pending: oauth::Pending,
     reports: active::Reports,
+    repairs: repair::Memory,
+    monitor: Arc<monitor::Monitor>,
+    services: active::Reports,
     actions: actions::Queue,
     cancel: CancellationToken,
     secret: Option<String>,
@@ -49,6 +59,7 @@ pub fn attach(
     cwd: &str,
     secret: Option<String>,
     cancel: CancellationToken,
+    source: Option<&tokio::sync::broadcast::Sender<crate::app::logging::LogEvent>>,
 ) -> std::io::Result<Router> {
     let secret = secret
         .filter(|s| !s.trim().is_empty())
@@ -57,6 +68,9 @@ pub fn attach(
         store: shared_store(&Path::new(cwd).join(STATE_FILE))?,
         pending: Default::default(),
         reports: Default::default(),
+        repairs: Default::default(),
+        monitor: Default::default(),
+        services: Default::default(),
         actions: Default::default(),
         cancel: cancel.clone(),
         secret: Some(secret.clone()),
@@ -66,6 +80,14 @@ pub fn attach(
         .route("/mcp/clients/{id}", axum::routing::delete(revoke_client))
         .with_state(shared.clone())
         .route_layer(super::middlewares::auth::AuthMiddlewareLayer::new(secret));
+    let api = match source {
+        Some(logs) => api.merge(logs::routes(
+            logs,
+            cancel.child_token(),
+            shared.monitor.clone(),
+        )),
+        None => api,
+    };
     let approvals = actions::routes(shared.clone(), api.clone());
     let service = mcp_service(
         ChimeraMcp { api },
@@ -145,6 +167,7 @@ async fn list_clients(State(shared): State<Arc<McpShared>>) -> impl IntoResponse
                 "clientId": g.client_id,
                 "clientName": g.client_name,
                 "scope": g.scope,
+                "labels": g.labels,
                 "createdAt": g.created_at,
                 "lastUsed": g.last_used,
             })
@@ -231,6 +254,7 @@ mod tests {
                 dir.path().to_str().unwrap(),
                 Some("fixture".into()),
                 CancellationToken::new(),
+                None,
             )
             .unwrap();
             let token = connect(&app, probe, probe).await;
@@ -294,6 +318,15 @@ mod tests {
         allow_probe: bool,
         operate: bool,
     ) -> String {
+        connect_services(app, request_probe, allow_probe, operate, false).await
+    }
+    pub(super) async fn connect_services(
+        app: &Router,
+        request_probe: bool,
+        allow_probe: bool,
+        operate: bool,
+        services: bool,
+    ) -> String {
         let callback = "http://127.0.0.1:12345/cb";
         let (status, _, data) = send(
             app,
@@ -334,6 +367,11 @@ mod tests {
             .next()
             .unwrap();
         let consent = format!("request_id={id}&action=approve&secret=fixture");
+        let consent = if services {
+            format!("{consent}&services=yes")
+        } else {
+            consent
+        };
         let consent = format!("{consent}&operate=yes");
         let consent = if allow_probe {
             format!("{consent}&probe=yes")
@@ -399,6 +437,7 @@ mod tests {
             dir.path().to_str().unwrap(),
             Some("fixture".into()),
             CancellationToken::new(),
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -425,6 +464,7 @@ mod tests {
             "list_rule_providers",
             "match_rule_provider",
             "explain_route",
+            "get_flow_context",
             "diagnose_failure",
             "recommend_backup",
             "list_probe_options",
@@ -433,6 +473,11 @@ mod tests {
             "plan_node_switch",
             "verify_node_switch",
             "get_recent_logs",
+            "get_incident_timeline",
+            "analyze_app_impact",
+            "compare_repair_effect",
+            "watch_network",
+            "plan_rule",
             "check_leaks",
             "suggest_rules",
         ] {
@@ -453,6 +498,16 @@ mod tests {
                 "explain_route",
                 json!({"target":"example.test","network":"bad"}),
                 "Expected tcp",
+            ),
+            (
+                "get_flow_context",
+                json!({"instance_id":uuid::Uuid::nil(),"flow_id":uuid::Uuid::nil(),"include_labels":true}),
+                "require separate consent",
+            ),
+            (
+                "get_flow_context",
+                json!({"instance_id":uuid::Uuid::nil(),"flow_id":uuid::Uuid::nil()}),
+                "dnsTimeout",
             ),
             (
                 "diagnose_failure",
@@ -588,6 +643,7 @@ mod tests {
             dir.path().to_str().unwrap(),
             Some("fixture".into()),
             CancellationToken::new(),
+            None,
         )
         .unwrap();
         let token = connect_scoped(&app, false, false, true).await;

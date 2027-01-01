@@ -299,6 +299,19 @@ impl OutboundManager {
         self.proxy_manager.alive_and_last_delay(name).await
     }
 
+    /// Avoid a partial baseline when a subscription is publishing or unavailable.
+    #[cfg(feature = "mcp")]
+    pub(crate) fn cached_provider_members(&self) -> Option<usize> {
+        if self.proxy_providers.is_empty() || self.proxy_providers.len() > 64 {
+            return None;
+        }
+        self.proxy_providers
+            .values()
+            .try_fold(0usize, |total, provider| {
+                total.checked_add(provider.try_read().ok()?.cached_member_count()?)
+            })
+    }
+
     #[cfg(feature = "mcp")]
     pub(crate) async fn proxy_page(
         &self,

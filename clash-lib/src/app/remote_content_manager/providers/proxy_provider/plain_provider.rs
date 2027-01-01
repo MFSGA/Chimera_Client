@@ -85,6 +85,11 @@ impl ProxyProvider for PlainProvider {
         self.proxies.clone()
     }
 
+    #[cfg(feature = "mcp")]
+    fn cached_member_count(&self) -> Option<usize> {
+        Some(self.proxies.len())
+    }
+
     async fn strict_content_snapshot(&self) -> Option<ProxyProviderContentSnapshot> {
         Some(ProxyProviderContentSnapshot {
             revision: 1, // The plain provider is immutable after construction.

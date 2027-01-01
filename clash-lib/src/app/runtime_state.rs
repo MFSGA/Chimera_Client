@@ -407,6 +407,8 @@ impl From<DecisionVersions> for DecisionContext {
 pub(crate) struct StoredPathDecision {
     pub decision: crate::app::flow::PathDecisionRecord,
     pub evidence: Option<AttemptEvidence>,
+    #[cfg(feature = "mcp")]
+    pub context: Option<Box<crate::app::flow::evidence::AttemptContext>>,
     pub stored_at: Instant,
 }
 
@@ -503,6 +505,15 @@ impl RuntimeStatus {
         for stored in &mut self.path_decisions {
             stored.stored_at = expired_at;
         }
+    }
+
+    /// Match a retained socket against current observations without cloning the inventory.
+    #[cfg(feature = "mcp")]
+    pub(crate) fn diagnostic_paths(
+        &self,
+    ) -> Option<(u64, &[PathCandidateObservation])> {
+        (self.observed.is_some() && self.automatic_supported)
+            .then_some((self.network_version, &self.path_candidates))
     }
 
     /// Clone the bounded OS path observations for shadow planning without
@@ -888,6 +899,22 @@ impl RuntimeStatus {
         decision: crate::app::flow::PathDecisionRecord,
         evidence: Option<AttemptEvidence>,
     ) -> bool {
+        self.record_dial(
+            decision,
+            evidence,
+            #[cfg(feature = "mcp")]
+            None,
+        )
+    }
+
+    pub(crate) fn record_dial(
+        &mut self,
+        decision: crate::app::flow::PathDecisionRecord,
+        evidence: Option<AttemptEvidence>,
+        #[cfg(feature = "mcp")] context: Option<
+            Box<crate::app::flow::evidence::AttemptContext>,
+        >,
+    ) -> bool {
         self.expire_path_decisions();
         if decision.network_version != self.network_version {
             self.rejected_stale_results =
@@ -902,6 +929,8 @@ impl RuntimeStatus {
         self.path_decisions.push_back(StoredPathDecision {
             decision,
             evidence,
+            #[cfg(feature = "mcp")]
+            context,
             stored_at: Instant::now(),
         });
         true
@@ -1598,6 +1627,18 @@ impl RuntimeStatus {
                 && health.cooldown_until.is_some_and(|until| now < until)
         })
     }
+    /// Preserve only timestamps, state and generation counters. No raw
+    /// component reports, errors or interface identifiers in the MCP history.
+    #[cfg(feature = "mcp")]
+    pub(crate) fn phase_history(
+        &self,
+    ) -> impl Iterator<Item = (i64, NetworkPhase, NetworkPhase, OperationToken)> + '_
+    {
+        self.transitions
+            .iter()
+            .map(|t| (t.at_ms, t.from, t.to, t.token))
+    }
+
     pub(crate) fn phase(&self) -> NetworkPhase {
         self.phase
     }

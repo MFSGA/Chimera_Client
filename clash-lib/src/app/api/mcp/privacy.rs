@@ -20,14 +20,14 @@ pub(in crate::app::api) fn routes(
             let network = {
                 let guard = status.read().await;
                 guard
-                    .strict_dns_generations()
-                    .and_then(|_| guard.shadow_path_snapshot())
+                    .diagnostic_paths()
+                    .map(|(generation, paths)| (generation, paths.to_vec()))
             };
             Json(report(
                 snapshot,
                 network
                     .as_ref()
-                    .map(|(generation, paths, _)| (*generation, paths.as_slice())),
+                    .map(|(generation, paths)| (*generation, paths.as_slice())),
             ))
         }),
     )
@@ -44,20 +44,30 @@ fn evidence(
     let Some(path) = &upstream.socket else {
         return json!({"status":"no_unique_socket"});
     };
-    let Some((generation, candidates)) = network else {
-        return json!({"status":"network_unknown"});
-    };
-    if path.network_generation != generation {
-        return json!({"status":"stale_network"});
+    match candidate(path, network) {
+        Ok(c) => {
+            json!({"status":"observed","family":path.family,"interfaceKind":c.interface_kind,"lastSuccessAt":upstream.last_success_at})
+        }
+        Err(status) => json!({"status":status}),
     }
-    let Some(candidate) = candidates.iter().find(|c| {
-        c.interface == path.interface
-            && c.family == path.family
-            && Some(c.source_address) == path.source_address
-    }) else {
-        return json!({"status":"unmatched_socket"});
-    };
-    json!({"status":"observed","family":path.family,"interfaceKind":candidate.interface_kind,"lastSuccessAt":upstream.last_success_at})
+}
+
+pub(super) fn candidate<'a>(
+    path: &crate::app::flow::NetworkPathId,
+    network: Option<(u64, &'a [PathCandidateObservation])>,
+) -> Result<&'a PathCandidateObservation, &'static str> {
+    let (generation, candidates) = network.ok_or("network_unknown")?;
+    if path.network_generation != generation {
+        return Err("stale_network");
+    }
+    candidates
+        .iter()
+        .find(|c| {
+            c.interface == path.interface
+                && c.family == path.family
+                && Some(c.source_address) == path.source_address
+        })
+        .ok_or("unmatched_socket")
 }
 
 fn report(

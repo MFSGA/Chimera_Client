@@ -1,4 +1,4 @@
-//! Local-only versioned edits of explicit, top-level YAML scalar settings.
+//! Local-only versioned edits of explicit, top-level settings and exact fallback exceptions.
 //! History contains reversible setting deltas, never copies of the subscription.
 use anyhow::{Context, Result, ensure};
 use axum::{Json, Router, http::StatusCode, routing::post};
@@ -91,6 +91,146 @@ fn edit(text: &str, key: &str, to: &str) -> Result<(String, String)> {
     Ok((candidate, old.into()))
 }
 
+// Edit one canonical list item, never reserialize the user's configuration.
+// The inverse requires both file digests and the exact generated marker.
+// Neither the hostname nor the group name is stored in the undo journal.
+fn rule_edit(
+    text: &str,
+    request: &Value,
+    insert: bool,
+    live_rules: u64,
+) -> Result<(String, String, Value)> {
+    use crate::config::{def::RunMode, internal::rule::RuleType};
+    let mut expected: serde_yaml::Value = serde_yaml::from_str(text)?;
+    let rules = expected
+        .get_mut("rules")
+        .and_then(|v| v.as_sequence_mut())
+        .context("explicit rules required")?;
+    let last = rules.len().checked_sub(1).context("fallback required")?;
+    let fallback = rules[last].as_str().context("missing fallback")?;
+    let RuleType::Match { target } = fallback.parse::<RuleType>()? else {
+        anyhow::bail!("last rule must be a plain MATCH")
+    };
+    ensure!(!matches!(target.as_str(), "REJECT" | "REJECT-DROP"));
+    let mut offset = 0;
+    let mut in_rules = false;
+    let mut items = 0;
+    let mut candidate = text.to_owned();
+    let mut changed = false;
+    let index = if insert {
+        last
+    } else {
+        last.checked_sub(1).context("missing insertion")?
+    };
+    let position = json!({"insertBeforeIndex":index,"fallbackId":super::providers::id(&target)});
+    for raw in text.split_inclusive('\n') {
+        let start = offset;
+        offset += raw.len();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if !in_rules {
+            in_rules = raw.starts_with("rules:")
+                && raw
+                    .split('#')
+                    .next()
+                    .is_some_and(|line| line.trim_end() == "rules:");
+            continue;
+        }
+        ensure!(trimmed.starts_with("- "));
+        if items != index {
+            items += 1;
+            continue;
+        }
+        let indent = &raw[..raw.len() - raw.trim_start().len()];
+        ensure!(indent.bytes().all(|b| b == b' '));
+        if insert {
+            let place = if request["placement"].is_null() {
+                &request["expected"]
+            } else {
+                &request["placement"]
+            };
+            ensure!(
+                place["insertBeforeIndex"] == index
+                    && place["fallbackId"] == position["fallbackId"]
+            );
+            let rule: super::rule_plan::ExactRule =
+                serde_json::from_value(request["action"]["rule"].clone())?;
+            let line = rule.line().context("invalid host rule")?;
+            ensure!(!rules.iter().any(|v| v.as_str() == Some(&line)));
+            let eol = if raw.ends_with("\r\n") { "\r\n" } else { "\n" };
+            candidate.insert_str(
+                start,
+                &format!(
+                    "{indent}- {}  # chimera-mcp{eol}",
+                    serde_json::to_string(&line)?
+                ),
+            );
+            rules.insert(index, serde_yaml::Value::String(line));
+        } else {
+            let line = rules[index].as_str().context("missing exception")?;
+            ensure!(
+                trimmed
+                    == format!("- {}  # chimera-mcp", serde_json::to_string(line)?)
+            );
+            ensure!(matches!(
+                line.parse::<RuleType>()?,
+                RuleType::Domain { .. }
+                    | RuleType::IpCidr {
+                        no_resolve: true,
+                        ..
+                    }
+            ));
+            candidate.replace_range(start..offset, "");
+            rules.remove(index);
+        }
+        changed = true;
+        break;
+    }
+    ensure!(
+        changed
+            && candidate.len() <= LIMIT as usize
+            && expected == serde_yaml::from_str::<serde_yaml::Value>(&candidate)?
+    );
+    let mut config = crate::Config::Str(candidate.clone())
+        .try_parse()?
+        .validate()?;
+    ensure!(matches!(config.general.mode, RunMode::Rule));
+    if insert {
+        // An unchanged final MATCH does not imply that earlier policies still
+        // match the live simulation. Compare the complete original ordered list.
+        ensure!(config.rules.len() == last + 2);
+        let inserted = config.rules.remove(index);
+        ensure!(
+            inserted.target() == "DIRECT"
+                || config.proxy_groups.contains_key(inserted.target())
+        );
+        ensure!(RuleType::revision(&config.rules) == live_rules);
+    }
+    Ok((
+        candidate,
+        if insert { "absent" } else { "inserted" }.into(),
+        position,
+    ))
+}
+
+impl Version {
+    fn restorable(&self, current: &str) -> bool {
+        self.after == current && (self.key != "rules" || self.to == "inserted")
+    }
+    fn valid(&self) -> bool {
+        if self.key == "rules" {
+            matches!(
+                (self.from.as_str(), self.to.as_str()),
+                ("absent", "inserted") | ("inserted", "absent")
+            )
+        } else {
+            valid(&self.key, &self.from) && valid(&self.key, &self.to)
+        }
+    }
+}
+
 fn stage(path: &Path, bytes: &[u8]) -> Result<tempfile::NamedTempFile> {
     let mut tmp = tempfile::NamedTempFile::new_in(path.parent().context("parent")?)?;
     tmp.write_all(bytes)?;
@@ -98,7 +238,7 @@ fn stage(path: &Path, bytes: &[u8]) -> Result<tempfile::NamedTempFile> {
     Ok(tmp)
 }
 
-fn process(path: &Path, request: &Value) -> Result<Value> {
+fn process(path: &Path, request: &Value, live_rules: u64) -> Result<Value> {
     let absolute = std::path::absolute(path)?;
     let path = absolute.as_path();
     let parent = path.parent().context("parent")?;
@@ -113,19 +253,15 @@ fn process(path: &Path, request: &Value) -> Result<Value> {
     };
     let mut history: Vec<Version> =
         serde_json::from_str(raw.as_deref().unwrap_or("[]"))?;
-    ensure!(
-        history.len() <= KEEP
-            && history
-                .iter()
-                .all(|v| valid(&v.key, &v.from) && valid(&v.key, &v.to))
-    );
+    ensure!(history.len() <= KEEP && history.iter().all(Version::valid));
     let action = &request["action"];
     let (key, to, restore) = match action["kind"].as_str() {
         Some("list") => {
             return Ok(
-                json!({"versions":history.iter().rev().map(|v|json!({"versionId":v.id,"field":v.key,"from":v.from,"to":v.to,"restorable":v.after==current})).collect::<Vec<_>>()}),
+                json!({"versions":history.iter().rev().map(|v|json!({"versionId":v.id,"field":v.key,"from":v.from,"to":v.to,"restorable":v.restorable(&current)})).collect::<Vec<_>>()}),
             );
         }
+        Some("insert_rule") => ("rules", "inserted", None),
         Some("persist_config") => {
             match (action["mode"].as_str(), action["ipv6"].as_bool()) {
                 (Some(mode), None) => ("mode", mode, None),
@@ -142,18 +278,28 @@ fn process(path: &Path, request: &Value) -> Result<Value> {
                 .parse::<Uuid>()?;
             let v = history
                 .iter()
-                .find(|v| v.id == id && v.after == current)
+                .find(|v| v.id == id && v.restorable(&current))
                 .context("stale version")?;
             (v.key.as_str(), v.from.as_str(), Some(v))
         }
         _ => anyhow::bail!("unsupported operation"),
     };
-    let (candidate, from) = edit(&text, key, to)?;
+    let (candidate, from, position) = if key == "rules" {
+        rule_edit(&text, request, restore.is_none(), live_rules)?
+    } else {
+        let (candidate, from) = edit(&text, key, to)?;
+        (candidate, from, Value::Null)
+    };
     let after = digest(&candidate);
     if let Some(v) = restore {
         ensure!(v.before == after && v.to == from);
     }
-    let preview = json!({"field":key,"from":from,"to":to,"revision":Uuid::new_v5(&NONCE,current.as_bytes()),"reloadRequired":true});
+    let mut preview = json!({"field":key,"from":from,"to":to,"revision":Uuid::new_v5(&NONCE,current.as_bytes()),"reloadRequired":true});
+    if let Some(fields) = position.as_object() {
+        for (name, value) in fields {
+            preview[name] = value.clone();
+        }
+    }
     if request["expected"].is_null() {
         return Ok(preview);
     }
@@ -209,7 +355,10 @@ fn process(path: &Path, request: &Value) -> Result<Value> {
     Ok(json!({"status":"saved","versionId":id,"reloadRequired":true}))
 }
 
-pub(in crate::app::api) fn routes(global: Arc<Mutex<crate::GlobalState>>) -> Router {
+pub(in crate::app::api) fn routes(
+    global: Arc<Mutex<crate::GlobalState>>,
+    live_rules: u64,
+) -> Router {
     Router::new().route(
         "/__mcp/versions",
         post(move |Json(request): Json<Value>| async move {
@@ -219,11 +368,13 @@ pub(in crate::app::api) fn routes(global: Arc<Mutex<crate::GlobalState>>) -> Rou
                 .config_path
                 .clone()
                 .ok_or(StatusCode::CONFLICT)?;
-            tokio::task::spawn_blocking(move || process(Path::new(&file), &request))
-                .await
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-                .map(Json)
-                .map_err(|_| StatusCode::CONFLICT)
+            tokio::task::spawn_blocking(move || {
+                process(Path::new(&file), &request, live_rules)
+            })
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .map(Json)
+            .map_err(|_| StatusCode::CONFLICT)
         }),
     )
 }
@@ -231,8 +382,64 @@ pub(in crate::app::api) fn routes(global: Arc<Mutex<crate::GlobalState>>) -> Rou
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn process(path: &Path, request: &Value) -> Result<Value> {
+        super::process(path, request, 0)
+    }
     const ORIGINAL: &str =
         "mode: rule  # preserve\r\nipv6: false\r\nsecret: private-test\r\n";
+    #[test]
+    fn exact_rule_roundtrip_and_stale_file_rejection() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        let original = "mode: rule\r\nsecret: private-test\r\nproxy-groups:\r\n  - {name: AI, type: select, proxies: [DIRECT]}\r\nrules: # keep\r\n  - DOMAIN,other.test,DIRECT\r\n  - MATCH,DIRECT # keep\r\n";
+        fs::write(&path, original).unwrap();
+        let parsed = crate::Config::Str(original.to_owned()).try_parse().unwrap();
+        let live = crate::config::internal::rule::RuleType::revision(&parsed.rules);
+        let process =
+            |path: &Path, request: &Value| super::process(path, request, live);
+        let mut save = json!({"action":{"kind":"insert_rule","rule":{"host":"private.test","via":"AI"}},"placement":{"insertBeforeIndex":0,"fallbackId":super::super::providers::id("DIRECT")}});
+        assert!(process(&path, &save).is_err());
+        save["placement"]["insertBeforeIndex"] = json!(1);
+        for drifted in [
+            original.replace("other.test,DIRECT", "private.test,REJECT"),
+            original.replace("proxy-groups:", "proxies:").replace(
+                "type: select, proxies: [DIRECT]",
+                "type: socks5, server: 127.0.0.1, port: 1080",
+            ),
+        ] {
+            crate::Config::Str(drifted.clone())
+                .try_parse()
+                .unwrap()
+                .validate()
+                .unwrap();
+            fs::write(&path, &drifted).unwrap();
+            assert!(process(&path, &save).is_err());
+            assert_eq!(read(&path).unwrap(), drifted);
+        }
+        fs::write(&path, original).unwrap();
+        save["expected"] = process(&path, &save).unwrap();
+        save["placement"] = Value::Null;
+        assert_eq!(read(&path).unwrap(), original);
+        let result = process(&path, &save).unwrap();
+        let changed = read(&path).unwrap();
+        assert!(changed.contains(
+            "DOMAIN,private.test,AI\"  # chimera-mcp\r\n  - MATCH,DIRECT"
+        ));
+        let mut undo = json!({"action":{"kind":"restore_version","version_id":result["versionId"]}});
+        undo["expected"] = process(&path, &undo).unwrap();
+        assert!(
+            !read(&dir.path().join(".config.yaml.chimera-versions.json"))
+                .unwrap()
+                .contains("private")
+        );
+        fs::write(&path, format!("{changed}# manual")).unwrap();
+        assert!(process(&path, &undo).is_err());
+        fs::write(&path, changed).unwrap();
+        process(&path, &undo).unwrap();
+        assert_eq!(read(&path).unwrap(), original);
+        assert!(process(&path, &undo).is_err());
+    }
+
     #[test]
     fn reversible_delta_preserves_yaml_and_never_exports_secrets() {
         let dir = tempfile::tempdir().unwrap();

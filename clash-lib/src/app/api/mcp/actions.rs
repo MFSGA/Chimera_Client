@@ -82,6 +82,9 @@ enum Action {
     UpdateConfig {
         ipv6: bool,
     },
+    InsertRule {
+        rule: super::rule_plan::ExactRule,
+    },
     PersistConfig {
         mode: Option<String>,
         ipv6: Option<bool>,
@@ -104,6 +107,21 @@ struct Ticket {
     before: Value,
     at: Instant,
     result: Value,
+    group: Option<u64>,
+    executed: Option<(Instant, Instant, super::store::EventKind)>,
+}
+
+/// Minimal copy of a completed receipt, kept within its original grant and TTL.
+/// Never include arguments, approval URLs, destinations, node IDs or secrets.
+#[derive(Clone, Copy)]
+pub(super) struct Execution {
+    pub id: Uuid,
+    pub started: Instant,
+    pub finished: Instant,
+    pub kind: super::store::EventKind,
+    pub status: &'static str,
+    pub versions: (u64, u64, u64),
+    pub group: Option<u64>,
 }
 
 #[derive(Default)]
@@ -113,6 +131,52 @@ pub(super) struct Queue {
 }
 
 impl Queue {
+    pub(super) fn executions(&self, grant: &str, instance: Uuid) -> Vec<Execution> {
+        let Ok(entries) = self.entries.lock() else {
+            return Vec::new();
+        };
+        entries
+            .iter()
+            .filter_map(|(id, t)| {
+                let (started, finished, kind) = t.executed?;
+                if t.grant != grant
+                    || t.at.elapsed() >= TTL
+                    || t.context["instanceId"].as_str()?.parse::<Uuid>().ok()?
+                        != instance
+                {
+                    return None;
+                }
+                let status = match t.result["status"].as_str() {
+                    Some("verified") => "verified",
+                    Some("selection_verified") => "selection_verified",
+                    Some("selection_and_tls_verified") => {
+                        "selection_and_tls_verified"
+                    }
+                    Some("rolled_back") => "rolled_back",
+                    Some("rollback_unverified") => "rollback_unverified",
+                    Some("dns_reset") => "dns_reset",
+                    Some("saved") => "saved",
+                    Some("completed") => "completed",
+                    Some("accepted") => "accepted",
+                    _ => "unverified",
+                };
+                Some(Execution {
+                    id: *id,
+                    started,
+                    finished,
+                    kind,
+                    status,
+                    versions: (
+                        t.context["configVersion"].as_u64()?,
+                        t.context["policyVersion"].as_u64()?,
+                        t.context["networkVersion"].as_u64()?,
+                    ),
+                    group: t.group,
+                })
+            })
+            .collect()
+    }
+
     fn lookup(&self, key: Uuid) -> Option<Ticket> {
         let mut entries = self.entries.lock().ok()?;
         entries.retain(|_, t| t.at.elapsed() < TTL);
@@ -229,7 +293,17 @@ impl Operator {
         let key = Uuid::new_v4();
         let description = action.description();
         let result = json!({"actionId":key,"approvalUrl":format!("{}/mcp/actions/{key}",self.base),"status":"pending","expiresInSeconds":120,"effect":description,"before":before});
+        let group = match &action {
+            Action::SelectProxy { report_id, .. }
+            | Action::RepairRoute { report_id, .. } => self
+                .shared
+                .reports
+                .group_key(&self.grant, parse(report_id)?),
+            _ => None,
+        };
         let ticket = Ticket {
+            group,
+            executed: None,
             grant: self.grant.clone(),
             base: self.base.clone(),
             action,
@@ -344,8 +418,11 @@ impl Action {
             UpdateConfig { .. } => {
                 "Change IPv6 resolution in the running controller. The config file stays unchanged."
             }
+            InsertRule { .. } => {
+                "Insert one exact host/IP rule before the final MATCH in the current YAML. Affects all ports, including UDP. DIRECT exposes your network address. Reload or restart separately to apply."
+            }
             PersistConfig { .. } | RestoreVersion { .. } => {
-                "Replace one setting in the current YAML and save a local undo record. Applies on reload or restart. Direct mode exposes your network address."
+                "Replace one setting or undo an approved rule insertion in the current YAML. Applies on reload or restart. Direct mode exposes your network address."
             }
             ReloadConfig => {
                 "Reload the current on-disk configuration, replacing runtime overrides. The controller may disconnect."
@@ -394,7 +471,7 @@ impl Action {
                     ));
                 }
                 let key = parse(node_id)?;
-                let options = access.list(mcp, None).await?;
+                let options = access.list(mcp, None, None).await?;
                 if !options["nodes"]
                     .as_array()
                     .is_some_and(|nodes| nodes.contains(&json!(key)))
@@ -426,6 +503,16 @@ impl Action {
                 let current = mcp.read("/configs").await?;
                 let ipv6 = current["ipv6"].as_bool().ok_or_else(conflict)?;
                 Ok(json!({"ipv6":ipv6}))
+            }
+            InsertRule { rule } => {
+                let placement = rule.placement(mcp).await?;
+                send(
+                    mcp,
+                    Method::POST,
+                    "/__mcp/versions",
+                    json!({"action":self,"placement":placement}),
+                )
+                .await
             }
             PersistConfig { .. } | RestoreVersion { .. } => {
                 send(mcp, Method::POST, "/__mcp/versions", json!({"action":self}))
@@ -561,7 +648,7 @@ impl Action {
                 }
                 Ok(json!({"status":"verified","settings":patch,"restore":before}))
             }
-            PersistConfig { .. } | RestoreVersion { .. } => {
+            InsertRule { .. } | PersistConfig { .. } | RestoreVersion { .. } => {
                 send(
                     mcp,
                     Method::POST,
@@ -672,12 +759,49 @@ async fn confirm(
     }
     // Do not abandon a switch between mutation and rollback on browser disconnect.
     let task = tokio::spawn(async move {
+        // Exclude every dial overlapping validation, mutation, verification
+        // or rollback. The proposal timestamp is not an execution boundary.
+        let started = Instant::now();
         let result = apply(&app,&ticket).await.unwrap_or_else(|_| {
             json!({"status":"unverified","nextStep":"refresh_state_before_retry"})
         });
+        let finished = Instant::now();
+        use super::store::EventKind as K;
+        use Action::*;
+        let kind = match &ticket.action {
+            SetMode { .. } => K::Mode,
+            CloseConnection { .. } | CloseAllConnections => K::Close,
+            SelectProxy { .. } => K::Switch,
+            RepairRoute { .. } => K::Repair,
+            DnsQuery { .. } | FlushDnsCache => K::Dns,
+            UpdateProxyProvider { .. }
+            | UpdateRuleProvider { .. }
+            | HealthcheckProxyProvider { .. } => K::Provider,
+            InsertRule { .. } | UpdateConfig { .. } | PersistConfig { .. } => {
+                K::Config
+            }
+            RestoreVersion { .. } => K::Restore,
+            ReloadConfig => K::Reload,
+            CheckEgress { .. } => K::Probe,
+        };
+        app.shared.monitor.action(&result);
+        app.shared
+            .store
+            .record(
+                kind,
+                match result["status"].as_str() {
+                    Some("verified" | "selection_and_tls_verified") => Some(true),
+                    Some("unverified" | "rolled_back" | "rollback_unverified") => {
+                        Some(false)
+                    }
+                    _ => None,
+                },
+            )
+            .await;
         if let Ok(mut entries) = app.shared.actions.entries.lock()
             && let Some(t) = entries.get_mut(&key)
         {
+            t.executed = Some((started, finished, kind));
             t.result = result.clone();
         }
         result

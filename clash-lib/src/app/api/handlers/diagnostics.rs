@@ -18,7 +18,7 @@ use crate::{
         api::AppState,
         dispatcher::{
             FlowLifecycle, RecentClosure, StatisticsManager,
-            attribution::{Attribution, Cause},
+            attribution::{Attribution, Cause, Comparison},
         },
         dns::{DnsHealthStatus, ThreadSafeDNSResolver},
         flow::{PathDecisionRecord, PathExecutionOutcome},
@@ -87,6 +87,9 @@ struct Overview {
     dns_status: DnsHealthStatus,
     routing: RulePlanSummary,
     tun_status: &'static str,
+    #[cfg(feature = "mcp")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    clusters: Option<serde_json::Value>,
     attempts: Vec<FailedAttempt>,
     closures: Vec<RecentClosure>,
 }
@@ -126,12 +129,30 @@ fn recent_attempts(
     attempts
 }
 
-async fn overview(State(state): State<Diagnostics>) -> impl IntoResponse {
+#[cfg(feature = "mcp")]
+#[derive(Clone)]
+pub(crate) struct GroupEvidence;
+async fn overview(
+    State(state): State<Diagnostics>,
+    #[cfg(feature = "mcp")] grouped: Option<axum::Extension<GroupEvidence>>,
+) -> impl IntoResponse {
     let status = state.global.lock().await.network_status.clone();
     let mut closures = state.statistics.recent_closures(EVENT_LIMIT).await;
+    #[cfg(feature = "mcp")]
+    let clusters;
     let (phase, (config_version, policy_version, network_version, _), attempts) = {
         let status = status.read().await;
         let versions = status.decision_versions();
+        #[cfg(feature = "mcp")]
+        {
+            clusters = grouped.map(|_| {
+                crate::app::api::mcp::intelligence::clusters(
+                    status.recent_path_decisions(),
+                    versions,
+                    &closures,
+                )
+            });
+        }
         let attempts = recent_attempts(&status, versions, &mut closures);
         (status.phase(), versions, attempts)
     };
@@ -158,6 +179,8 @@ async fn overview(State(state): State<Diagnostics>) -> impl IntoResponse {
             dns_status,
             routing: state.routing,
             tun_status,
+            #[cfg(feature = "mcp")]
+            clusters,
             attempts,
             closures,
         }),
@@ -258,12 +281,18 @@ struct FlowDetail {
     lifecycle: Option<FlowLifecycle>,
     decision: Option<Decision>,
     attribution: Attribution,
+    #[cfg(feature = "mcp")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    context: Option<serde_json::Value>,
 }
 
 async fn flow_detail(
     State(state): State<Diagnostics>,
     Path(id): Path<String>,
     Query(query): Query<InstanceQuery>,
+    #[cfg(feature = "mcp")] request: Option<
+        axum::Extension<crate::app::api::mcp::context::Request>,
+    >,
 ) -> impl IntoResponse {
     let headers = [(CACHE_CONTROL, "no-store")];
     let Ok(flow_id) = Uuid::parse_str(&id) else {
@@ -275,6 +304,8 @@ async fn flow_detail(
     // The two retention windows are independent. A failed attempt may never
     // have entered statistics, while a long-lived tracker can outlast Explain.
     let lifecycle = state.statistics.flow_lifecycle(flow_id).await;
+    #[cfg(feature = "mcp")]
+    let context;
     let status = state.global.lock().await.network_status.clone();
     let (
         (config_version, policy_version, network_version, _),
@@ -286,8 +317,25 @@ async fn flow_detail(
             .recent_path_decisions()
             .find(|entry| entry.decision.flow_id == flow_id);
         let versions = status.decision_versions();
-        let attribution =
-            Attribution::describe(&status, versions, attempt, lifecycle.as_ref());
+        let comparison = Comparison::Recorded;
+        #[cfg(feature = "mcp")]
+        let comparison = if request.is_some() {
+            Comparison::Logical
+        } else {
+            comparison
+        };
+        let attribution = Attribution::describe(
+            &status,
+            versions,
+            attempt,
+            lifecycle.as_ref(),
+            comparison,
+        );
+        #[cfg(feature = "mcp")]
+        {
+            context = request
+                .map(|request| request.snapshot(&status, attempt, &attribution));
+        }
         let decision = attempt.map(Decision::from);
         (versions, decision, attribution)
     };
@@ -305,6 +353,8 @@ async fn flow_detail(
             lifecycle,
             decision,
             attribution,
+            #[cfg(feature = "mcp")]
+            context: context.map(|facts| facts.report(state.instance_id)),
         }),
     )
         .into_response()
@@ -314,6 +364,49 @@ async fn flow_detail(
 mod tests {
     use super::*;
 
+    #[cfg(feature = "mcp")]
+    fn history(n: usize) -> Vec<StoredPathDecision> {
+        (0..n)
+            .map(|i| {
+                let mut decision = record();
+                decision.destination = Some(format!("private{i}.example.co.uk:443"));
+                StoredPathDecision {
+                    decision,
+                    evidence: None,
+                    context: None,
+                    stored_at: tokio::time::Instant::now(),
+                }
+            })
+            .collect()
+    }
+    #[cfg(feature = "mcp")]
+    #[test]
+    fn incident_grouping_is_bounded_private_and_current() {
+        use crate::app::api::mcp::intelligence::clusters;
+        let mut events = history(130);
+        events[0].decision.outcome = PathExecutionOutcome::Connected;
+        events[1].decision.network_version = 1;
+        events[2].decision.route.outbound = "other".into();
+        let result = clusters(events.iter(), (2, 3, 4, 5), &[]);
+        assert_eq!(result[0]["count"], 125);
+        assert_eq!(result[0]["laterOpened"], true);
+        assert_eq!(result[1]["count"], 1);
+        assert!(!result.to_string().contains("private"));
+    }
+    #[cfg(feature = "mcp")]
+    #[test]
+    #[ignore = "on-demand comparative timing"]
+    fn incident_timing() {
+        use crate::app::api::mcp::intelligence::clusters;
+        for n in [0, 16, 128, 1024] {
+            let events = history(n);
+            let start = std::time::Instant::now();
+            for _ in 0..250 {
+                std::hint::black_box(clusters(events.iter(), (2, 3, 4, 5), &[]));
+            }
+            eprintln!("incident scan {n}: {:?}/call", start.elapsed() / 250);
+        }
+    }
     fn record() -> PathDecisionRecord {
         PathDecisionRecord {
             flow_id: Uuid::new_v4(),
@@ -344,6 +437,8 @@ mod tests {
         let mut entry = StoredPathDecision {
             decision: record(),
             evidence: None,
+            #[cfg(feature = "mcp")]
+            context: None,
             stored_at: tokio::time::Instant::now(),
         };
         entry.decision.outcome = PathExecutionOutcome::Connected;

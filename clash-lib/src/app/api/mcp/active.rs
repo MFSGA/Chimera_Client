@@ -65,6 +65,65 @@ impl Reports {
         rows.push_back(e);
         Ok(())
     }
+    // Reuse recent authorized comparisons. Never start a measurement for a trend.
+    fn service_trends(
+        &self,
+        grant: &str,
+        context: &Value,
+        started: Instant,
+        report: &mut Value,
+    ) -> Result<()> {
+        let rows = self.0.lock().map_err(|_| unavailable())?;
+        let service = report["serviceId"].clone();
+        for node in report["nodes"].as_array_mut().into_iter().flatten() {
+            let mut previous = rows
+                .iter()
+                .rev()
+                .filter(|s| {
+                    s.at < started
+                        && s.at.elapsed() < TTL
+                        && s.grant == grant
+                        && s.context == *context
+                        && s.report["serviceId"] == service
+                })
+                .filter_map(|s| {
+                    s.report["nodes"]
+                        .as_array()?
+                        .iter()
+                        .find(|n| n["nodeId"] == node["nodeId"])
+                });
+            let (Some(a), Some(b)) = (previous.next(), previous.next()) else {
+                continue;
+            };
+            if [a, b, &*node].iter().any(|n| n["matched"] != true) {
+                continue;
+            }
+            let (Some(x), Some(y), Some(ms)) = (
+                a["elapsedMs"].as_u64(),
+                b["elapsedMs"].as_u64(),
+                node["elapsedMs"].as_u64(),
+            ) else {
+                continue;
+            };
+            let slower = x.max(y);
+            if ms >= slower.saturating_mul(3) && ms.saturating_sub(slower) >= 250 {
+                node["latencyWarning"] = json!({"baselineUpperMs":slower,"previousSamples":2,
+                    "scope":"same_service_and_node_id","nextStep":"confirm_with_fresh_measurement"});
+            }
+        }
+        Ok(())
+    }
+    /// Bind a switch receipt to the requested group without retaining its name.
+    pub(super) fn group_key(&self, grant: &str, key: Uuid) -> Option<u64> {
+        let rows = self.0.lock().ok()?;
+        let row = rows
+            .iter()
+            .find(|e| e.grant == grant && e.key == key && e.at.elapsed() < TTL)?;
+        Some(crate::app::flow::evidence::AttemptContext::group_key(
+            row.selector["group"].as_str()?,
+        ))
+    }
+
     fn find(&self, grant: &str, key: Uuid) -> Result<Evidence> {
         self.0
             .lock()
@@ -191,13 +250,195 @@ impl Access {
         Ok(options)
     }
 
+    pub(super) async fn service_backup(
+        &self,
+        mcp: &ChimeraMcp,
+        group: &str,
+        service: &str,
+    ) -> Result<Value> {
+        if !self.services_allowed() {
+            return Err(invalid("Approve service checks first."));
+        }
+        let opts = self.options(mcp, None).await?;
+        let context = summary(&opts, &CONTEXT);
+        let host = opts["services"]
+            .as_array()
+            .and_then(|items| items.iter().find(|p| p["id"] == service))
+            .and_then(|p| p["host"].as_str())
+            .ok_or_else(stale)?;
+        let sample = self
+            .shared
+            .services
+            .0
+            .lock()
+            .map_err(|_| unavailable())?
+            .iter()
+            .rev()
+            .find(|s| {
+                s.grant == self.grant
+                    && s.context == context
+                    && s.report["serviceId"] == service
+            })
+            .cloned()
+            .ok_or_else(stale)?;
+        if sample.at.elapsed() >= TTL {
+            return Err(stale());
+        }
+        let query = super::tools::target_query(host)?;
+        let scores = mcp
+            .read(&format!("/__mcp/backup/{group}?{query}&service=true"))
+            .await?;
+        if !scores["alternatives"].is_array() {
+            return Err(invalid("Use a Smart group."));
+        }
+        if summary(&mcp.read("/diagnostics").await?, &CONTEXT) != context
+            || sample.at.elapsed() >= TTL
+            || !self.services_allowed()
+        {
+            return Err(stale());
+        }
+        let mut result = sample.report;
+        super::intelligence::recommend(&mut result, Some(&scores));
+        result["groupId"] = json!(group);
+        result["scope"] = scores["scope"].clone();
+        result["sampleAgeMs"] = json!(sample.at.elapsed().as_millis());
+        Ok(result)
+    }
+    fn services_allowed(&self) -> bool {
+        self.shared
+            .store
+            .grant(&self.grant)
+            .is_some_and(|g| g.services)
+    }
+    async fn scoped_options(
+        &self,
+        mcp: &ChimeraMcp,
+        group: Option<Uuid>,
+        chain: Option<Uuid>,
+    ) -> Result<Value> {
+        if chain.is_some() && (group.is_some() || !self.services_allowed()) {
+            return Err(invalid(
+                "Chain checks need service consent and no manual group.",
+            ));
+        }
+        let base = self.options(mcp, group).await?;
+        let Some(chain) = chain else { return Ok(base) };
+        let name = resolve(&base["chains"], chain)?;
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair(
+                "instanceId",
+                base["instanceId"].as_str().ok_or_else(stale)?,
+            )
+            .append_pair("chain", name)
+            .finish();
+        let scope = self.call(mcp, &query, None).await?;
+        if scope["chain"]["name"] != name
+            || summary(&scope, &CONTEXT) != summary(&base, &CONTEXT)
+        {
+            return Err(stale());
+        }
+        Ok(scope)
+    }
+    pub(super) async fn service(
+        &self,
+        mcp: &ChimeraMcp,
+        service: &str,
+        chain: Option<Uuid>,
+        keys: &[Uuid],
+    ) -> Result<Value> {
+        if !self.services_allowed() {
+            return Err(invalid("Reconnect and approve service checks."));
+        }
+        let options = self.scoped_options(mcp, None, chain).await?;
+        let profile = options["services"]
+            .as_array()
+            .and_then(|v| v.iter().find(|s| s["id"] == service))
+            .ok_or_else(|| invalid("Choose a configured service ID."))?;
+        let mut names = Vec::new();
+        if chain.is_some() {
+            names.push(options["proxies"][0].as_str().ok_or_else(stale)?);
+        }
+        for k in keys {
+            let name = resolve(&options["proxies"], *k)?;
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        if chain.is_some() && names.len() > 2 {
+            return Err(invalid("Only one alternative front is allowed."));
+        }
+        let mut req = summary(&options, &CONTEXT);
+        req["target"] = profile["host"].clone();
+        req["serviceId"] = json!(service);
+        req["requestId"] = json!(Uuid::new_v4());
+        req["chain"] = options["chain"].clone();
+        req["proxies"] = json!(names);
+        let started = Instant::now();
+        let raw = self.call(mcp, "", Some((req.clone(), false))).await?;
+        if summary(&req, &CONTEXT) != summary(&raw, &CONTEXT)
+            || ["requestId", "serviceId", "target", "chain"]
+                .iter()
+                .any(|k| raw[*k] != req[*k])
+        {
+            return Err(stale());
+        }
+        let mut report = service_report(&raw, &names, chain)?;
+        if !self.services_allowed() {
+            return Err(stale());
+        }
+        if chain.is_none() {
+            let context = summary(&options, &CONTEXT);
+            self.shared.services.service_trends(
+                &self.grant,
+                &context,
+                started,
+                &mut report,
+            )?;
+            self.shared.services.save(Evidence {
+                grant: self.grant.clone(),
+                at: started,
+                key: Uuid::new_v4(),
+                context,
+                selector: Value::Null,
+                report: report.clone(),
+            })?;
+        }
+        super::intelligence::recommend(&mut report, None);
+        use super::store::EventKind;
+        self.shared
+            .store
+            .record(
+                if chain.is_some() {
+                    EventKind::Chain
+                } else {
+                    EventKind::Service
+                },
+                report["anyMatched"].as_bool(),
+            )
+            .await;
+        Ok(report)
+    }
     pub(super) async fn list(
         &self,
         mcp: &ChimeraMcp,
         group: Option<Uuid>,
+        chain: Option<Uuid>,
     ) -> Result<Value> {
-        let options = self.options(mcp, group).await?;
+        let options = self.scoped_options(mcp, group, chain).await?;
         let mut result = summary(&options, &CONTEXT);
+        if self.services_allowed() {
+            result["chains"] = ids(&options["chains"]);
+            result["chainId"] = json!(chain);
+            result["chainsTruncated"] = options["chainsTruncated"].clone();
+            result["services"] = json!(
+                options["services"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|s| summary(s, &["id", "allowDirect", "expectedStatus"]))
+                    .collect::<Vec<_>>()
+            );
+        }
         result["groups"] = ids(&options["groups"]);
         result["nodes"] = ids(&options["proxies"]);
         result["groupId"] = json!(group);
@@ -244,7 +485,14 @@ impl Access {
         {
             return Err(stale());
         }
-        let report = analyze(&raw, &names)?;
+        let mut report = analyze(&raw, &names)?;
+        if let Some(advice) =
+            self.shared
+                .repairs
+                .advice(&self.grant, &options["selector"], &report)
+        {
+            report["repairAdvice"] = advice;
+        }
         self.shared.reports.save(Evidence {
             grant: self.grant.clone(),
             at,
@@ -324,12 +572,20 @@ impl Access {
             );
         }
         tokio::time::sleep(Duration::from_secs(5)).await;
-        if let Ok(result) = self.switch(mcp, key, node, true).await
-            && result["status"] == "selection_and_tls_verified"
-        {
-            return Ok(
-                json!({"status":"selection_and_tls_verified","rollbackId":plan["fromId"]}),
+        let mut effect = "inconclusive";
+        if let Ok(result) = self.switch(mcp, key, node, true).await {
+            effect = self.shared.repairs.record(
+                &self.grant,
+                &before.selector,
+                &before.report,
+                node,
+                &result["comparison"],
             );
+            if result["status"] == "selection_and_tls_verified" {
+                return Ok(
+                    json!({"status":"selection_and_tls_verified","rollbackId":plan["fromId"],"effect":effect}),
+                );
+            }
         }
         let rollback = change(
             json!(node),
@@ -337,7 +593,9 @@ impl Access {
             &format!("{next}.{providers}"),
         );
         let restored = send(mcp, http::Method::PUT, path, rollback).await.is_ok();
-        Ok(json!({"status":if restored{"rolled_back"}else{"rollback_unverified"}}))
+        Ok(
+            json!({"status":if restored{"rolled_back"}else{"rollback_unverified"},"effect":effect}),
+        )
     }
 
     pub(super) async fn switch(
@@ -487,7 +745,59 @@ fn analyze(raw: &Value, names: &[&str]) -> Result<Value> {
     Ok(report)
 }
 
-fn verified(report: &Value, node: Uuid) -> bool {
+fn service_step(path: &Value) -> Value {
+    let mut row = step(path);
+    let http = summary(&path["http"], &["status", "statusCode", "elapsedMs"]);
+    let code = http["statusCode"].as_u64();
+    let matched = path["status"] == "verified"
+        && http["status"] == "matched"
+        && code.is_some_and(|n| (200..400).contains(&n));
+    if path["status"] == "verified" && !matched {
+        row["nextStep"] = json!(match code {
+            Some(401 | 403) => "check_service_access",
+            Some(429) => "respect_rate_limit",
+            Some(500..=599) => "check_service_status",
+            _ => "inspect_http_response",
+        });
+    }
+    row["http"] = http;
+    row["matched"] = json!(matched);
+    row
+}
+fn service_report(
+    raw: &Value,
+    names: &[&str],
+    chain: Option<Uuid>,
+) -> Result<Value> {
+    let paths = raw["proxies"]
+        .as_array()
+        .filter(|v| v.len() == names.len())
+        .ok_or_else(unavailable)?;
+    let mut report = summary(raw, &CONTEXT);
+    report["serviceId"] = raw["serviceId"].clone();
+    report["chainId"] = json!(chain);
+    report["dns"] = step(&raw["dns"]);
+    report["direct"] = service_step(&raw["direct"]);
+    report["startedAtMs"] = raw["startedAtMs"].clone();
+    let mut nodes = Vec::new();
+    for (i, name) in names.iter().enumerate() {
+        let mut node = if chain.is_some() {
+            let comparison = raw["chainResults"].get(i).ok_or_else(unavailable)?;
+            let mut full = service_step(&comparison["path"]);
+            full["frontOnly"] = service_step(&paths[i]);
+            full["transportDiagnosis"] = comparison["diagnosis"].clone();
+            full
+        } else {
+            service_step(&paths[i])
+        };
+        node["nodeId"] = json!(id(name));
+        nodes.push(node);
+    }
+    report["anyMatched"] = json!(nodes.iter().any(|n| n["matched"] == true));
+    report["nodes"] = Value::Array(nodes);
+    Ok(report)
+}
+pub(super) fn verified(report: &Value, node: Uuid) -> bool {
     report["nodes"].as_array().is_some_and(|rows| {
         rows.iter()
             .any(|r| r["nodeId"] == node.to_string() && r["status"] == "verified")
@@ -544,6 +854,35 @@ mod tests {
         collections::HashMap,
         sync::atomic::{AtomicBool, Ordering},
     };
+
+    #[test]
+    fn monitor_latency_uses_two_matching_successes_from_the_same_grant() {
+        let history = Reports::default();
+        let now = Instant::now();
+        let context = json!({"networkVersion":2});
+        let row = |ms| json!({"serviceId":"test","nodes":[{"nodeId":"member","matched":true,"elapsedMs":ms}]});
+        for ms in [30, 70] {
+            history
+                .save(Evidence {
+                    grant: "viewer".into(),
+                    context: context.clone(),
+                    selector: Value::Null,
+                    key: Uuid::new_v4(),
+                    at: now - Duration::from_secs(1),
+                    report: row(ms),
+                })
+                .unwrap();
+        }
+        let mut report = row(400);
+        history
+            .service_trends("other", &context, now, &mut report)
+            .unwrap();
+        assert!(report["nodes"][0]["latencyWarning"].is_null());
+        history
+            .service_trends("viewer", &context, now, &mut report)
+            .unwrap();
+        assert_eq!(report["nodes"][0]["latencyWarning"]["baselineUpperMs"], 70);
+    }
 
     fn options(changed: bool) -> Value {
         let (current, rev) = if changed {
@@ -659,6 +998,94 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn service_consent_and_chain() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = |Query(q): Query<HashMap<String, String>>| async move {
+            let mut o = options(false);
+            o["selector"] = Value::Null;
+            o["services"] =
+                json!([{"id":"github","host":"github.com","path":"/private-path"}]);
+            o["chains"] = json!(["private-chain"]);
+            if q.contains_key("chain") {
+                o["chain"] = json!({"name":"private-chain"});
+            }
+            Json(o)
+        };
+        let run = |Json(mut v): Json<Value>| async move {
+            assert_eq!(v["target"], "github.com");
+            assert_eq!(v["serviceId"], "github");
+            assert_eq!(v["proxies"], json!(["private-a", "private-b"]));
+            let ok = json!({"status":"verified","http":{"status":"matched","statusCode":200,"elapsedMs":5},"elapsedMs":21});
+            let denied = json!({"status":"verified","http":{"status":"unexpected","statusCode":403},"elapsedMs":1});
+            v["proxies"] = json!([ok, ok]);
+            v["chainResults"] = json!([{"path":denied,"diagnosis":"reached"},{"path":ok,"diagnosis":"reached"}]);
+            Json(v)
+        };
+        let api = Router::new()
+            .route("/diagnostics", get(|| async { Json(options(false)) }))
+            .route("/__mcp/backup/{group}",get(|Query(args):Query<HashMap<String,String>>|async move{
+assert_eq!(args["target"],"github.com:443");
+assert_eq!(args["service"],"true");
+Json(json!({"scope":"domain","alternatives":[{"id":id("private-b"),"penalty":0,"adjustedDelayMs":19}]}))
+}))
+            .route(PATH, get(settings).post(run));
+        let app = attach(
+            Router::new(),
+            api,
+            dir.path().to_str().unwrap(),
+            Some("fixture".into()),
+            Default::default(),
+            None,
+        )
+        .unwrap();
+        let args = json!({"service_id":"github","chain_id":id("private-chain"),"node_ids":[id("private-b")]});
+        let old = connect(&app, true, true).await;
+        assert!(
+            invoke(&app, &old, "check_service", args.clone())
+                .await
+                .contains("approve service")
+        );
+        let token =
+            super::super::tests::connect_services(&app, true, true, false, true)
+                .await;
+        let data = invoke(&app, &token, "check_service", args).await;
+        assert!(
+            data.contains(&id("private-b").to_string())
+                && data.contains("full_chain_alternative"),
+            "{data}"
+        );
+        assert!(
+            data.contains("check_service_access") && data.contains("frontOnly"),
+            "{data}"
+        );
+        let backup = json!({"service_id":"github","group_id":id("private-smart")});
+        assert!(
+            invoke(&app, &token, "recommend_backup", backup.clone())
+                .await
+                .contains("stale")
+        );
+        let probe = json!({"service_id":"github","node_ids":[id("private-a"),id("private-b")]});
+        assert!(
+            invoke(&app, &token, "check_service", probe)
+                .await
+                .contains("bestMeasured")
+        );
+        let response =
+            invoke(&app, &token, "recommend_backup", backup.clone()).await;
+        assert!(
+            response.contains("service_and_smart") && response.contains("scoreMs"),
+            "{response}"
+        );
+        let other =
+            super::super::tests::connect_services(&app, true, true, false, true)
+                .await;
+        assert!(
+            invoke(&app, &other, "recommend_backup", backup)
+                .await
+                .contains("stale")
+        );
+    }
+    #[tokio::test]
     async fn explicit_consent_comparison_plan_and_verified_readback() {
         let dir = tempfile::tempdir().unwrap();
         let changed = Arc::new(AtomicBool::new(false));
@@ -685,6 +1112,7 @@ mod tests {
             dir.path().to_str().unwrap(),
             Some("fixture".into()),
             Default::default(),
+            None,
         )
         .unwrap();
         let denied = connect(&app, true, false).await;
@@ -758,6 +1186,7 @@ mod tests {
             dir.path().to_str().unwrap(),
             Some("fixture".into()),
             Default::default(),
+            None,
         )
         .unwrap();
         let token =

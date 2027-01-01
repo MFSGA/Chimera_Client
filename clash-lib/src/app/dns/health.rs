@@ -347,6 +347,13 @@ impl Client for ObservedClient {
         };
         #[cfg(not(feature = "mcp"))]
         let result = self.inner.exchange(request).await;
+        #[cfg(feature = "mcp")]
+        crate::app::flow::evidence::exchange(
+            request,
+            result.is_ok(),
+            socket.as_ref(),
+            || self.inner.privacy_profile(),
+        );
         self.tracker.record_response(
             self.index,
             &result,

@@ -1197,3 +1197,240 @@ uv run --no-project --offline --with ruff ruff check tools/mcp_codex_smoke.py
 ```
 
 CLI 两项测试通过。默认构建存在 macOS 调试版链接器的展开表大小警告。另在路径修复前通过三项 Controller 集成回归，命令与上节一致。
+
+## AI 故障诊断与服务级备用节点
+
+基线为 Chimera_Client `a2346700`。参考 clash-rs `0b623aa9` 的
+`mcp/suggest.rs` 后缀分组及无响应信号、meow-rs `387a890e` 的
+logbook 和 chain-health。沿用本地路径决策、授权存储和 Controller 探测器。
+不引入独立代理进程或第二套选路器。
+
+### 被动诊断
+
+`diagnose_network` 按需扫描最近最多 128 条决策，排除过期版本和缺失目标，
+按近似域名后缀或 IP、端口、逻辑出口和规则分组。只返回前 12 组，每组最多
+3 条归因。后缀采用启发式算法，共享域名下的不同服务可能合并。
+无响应只在最近 16 条关闭记录中按流 ID 匹配已上传但无下载的连接。
+后续建联成功不等于应用恢复。重复且一致的明确阶段信号至少 3 次才标为 high。
+混合、缺失或冲突的证据需要复核。置信度描述观测阶段，不代表预测概率。
+
+`operationHistory` 是所有已授权本机只读客户端可见的操作摘要。
+复用 `chimera-mcp.yaml` 的原子更新，保留最近 64 条已批准操作与服务、代理链检测结果。
+时间为 Unix 秒，verified 为空表示没有明确核验结果。仅保存时间、类别和核验标志。
+历史故障明细仍在内存，重启后不会恢复原始流量、域名或工具报告。
+写盘失败会记录警告，不重试已执行的操作。
+
+### 服务与多跳代理
+
+重新连接时在本机勾选主动检查和服务检查。旧授权默认无新权限。
+默认服务是 generate-204 和 cloudflare。要验证业务目标，可在本机配置明确允许的服务。
+下例替换默认列表，未配置的站点不会被自动探测。
+
+```yaml
+diagnostic-targets:
+  - id: github
+    host: github.com
+    path: /
+    expected-status: "200-299"
+    allow-direct: false
+  - id: chatgpt
+    host: chatgpt.com
+    path: /
+    expected-status: "200-299"
+    allow-direct: false
+```
+
+1. 调用 `list_probe_options` 获取服务 ID 和节点 UUID。
+2. 对 `check_service` 提交 `{"service_id":"github","node_ids":["<节点 UUID>"]}`。
+   仅执行已配置的 HTTPS HEAD，沿用现有并发限制、超时与地址校验。
+   最多比较三个节点。HTTP 状态须符合配置且低于 400 才可推荐。
+   登录、地区、内容可用性及吞吐均需另行验证。
+3. 诊断多跳时给两个工具传同一个 `chain_id`。当前入口自动纳入，
+   最多额外比较一个入口。入口单测与完整链路分别展示。链路结果不用于单节点推荐。
+4. 单节点比较后，用 `recommend_backup` 提交 `group_id` 和 `service_id`。
+   后者与 `target` 互斥。只读取同一授权、实例、配置、策略和网络版本下
+   120 秒内该服务最后一次非链式比较。内存最多存 32 份服务报告。
+   Smart 只返回排序前 128 个候选，超出范围的节点不参与本次比较。
+   将通过服务检查的节点与目标 Smart 备选取交集，排除预测首选、嵌套组、
+   冷却和不可用成员。优先低惩罚，再比较实测耗时与 Smart 调整延迟的均值。
+   缺少历史延迟时只用本轮耗时。普通备用推荐仍要求已有测速样本。该结果不写入转发评分，不会自动切换节点。
+   无匹配时返回证据不足。移除服务授权可阻止后续调用。
+
+### 本地验证
+
+- `CARGO_INCREMENTAL=0 cargo test --locked --offline -p clash-lib --features mcp --lib -- app::api::mcp:: incident_ app::api::handlers::probes:: proxy::group::smart::` 通过 128 项，性能用例单独运行。
+- `CARGO_INCREMENTAL=0 cargo test --locked --offline -p clash-lib --features mcp --lib -- --ignored incident_timing --nocapture` 用相同后缀的合成事件，每档 250 次。macOS ARM64 debug 单次测量中，16 条从 37.4 降至 23.3 微秒，128 条从 191.9 降至 119.8 微秒。对照为本轮初版聚类，优化了后缀分配和逐事件 JSON 构造。1024 条输入只检查前 128 条。未测线上转发吞吐、真实服务或模型回答准确率。
+- `cargo fmt --all -- --check` 和 `git diff --check` 通过。回滚时按逆序撤销本分支改动；恢复旧版本前可撤销新增服务授权。
+
+## 第五、六批 AI 诊断与处置
+
+本地 `codex/ai-intelligence` 从 `2eda0356` 继续，`master` 与本地跟踪引用 `origin/master` 均为 `a2346700`。
+固定子模块 clash-rs `624b4265`、meow-rs `058db74f`、mihomo `95492550` 保持原样。
+另对照本机 clash-rs `0b623aa9` 的 `mcp/suggest.rs::rule_line` 和日志缓冲，
+meow-rs `387a890e` 的 logbook 增量读取、重复事件合并和 meow-cli Skill。
+复用本项目的规则解析与路由器、配置版本、批准凭据、探测报告和日志订阅。
+依旧只在启用 `mcp` 的本机授权 Controller 中提供工具。未新增依赖、后台测速或转发路径回调。
+
+### 第五批 · 单条规则和修复效果
+
+1. 调用 `plan_rule`，例如 `{"rule":{"host":"api.example","via":"AI"},"controls":["untouched.example"]}`。
+   `via` 是用户指定的现有代理组名或 DIRECT。只生成精确 DOMAIN 或单个 IP 的
+   IP-CIDR /32、/128 加 no-resolve。避免按统计后缀扩大策略范围。
+   使用真实匹配器离线预演 TCP、UDP。第 0 组是目标，随后是最多 8 个对照。
+   合成目标默认端口 443，落盘规则覆盖所有端口。预演无法重建真实进程、入站、DNS 和源地址条件。
+2. 目标在两种协议下必须都命中普通 MATCH，且需要改道。遇到现有专门规则、拒绝策略、接口限制、
+   不完整匹配或非规则模式时停止。客户端仍须检查所有对照。只有显式要求写盘时才调用
+   `prepare_action`，传入 `{"action":{"kind":"insert_rule","rule":{"host":"api.example","via":"AI"}}}`。
+   需要 `chimera:operate` 和本机一次性确认。确认时重新核对上下文、路由、文件摘要与候选配置。
+   编译 MCP 时在路由器初始化阶段为有序规则表生成进程内校验值。写入前从候选中排除新增规则，
+   校验余下规则与当前运行时一致，目标在磁盘配置中也必须仍为组或 DIRECT。审批后文件摘要变化即拒绝。
+   此检查不比较订阅的动态内容或节点凭据。另一次规则插入前需要先加载已保存的规则。
+3. 规则写入只接受能明确定位末尾 MATCH 的简单 YAML 块列表。插入后核对整个 YAML 的语义变化并通过配置转换。
+   文件含内部注释标记。版本簿仅存摘要、位置无关的变化类型和版本 ID 等元数据，不存主机、组名或订阅副本。
+   `saved` 后另行确认重载或重启。用 `explain_route` 复查目标与对照。恢复时先用
+   `list_config_versions` 找到可恢复版本，再经 `restore_version` 单次批准撤销，并重新加载。
+   文件有手工变更时拒绝覆盖。恢复操作本身不会创建可再次插入该规则的版本。
+4. 仅从已批准的 `repair_route` 学习。原节点此前失败，新节点复测通过且同轮原节点仍失败才计改善。
+   两条路径共同恢复不记功。后续 `check_node_health` 的 `repairAdvice` 仅比较当次已验证候选，
+   在同一授权、实例、组、原节点、故障阶段、固定目标和网络、策略、配置、提供者版本下生效。
+   拨号和 TLS 超时分开记录。最近一次复测失败的候选冷却 5 分钟。
+   至少两次改善且改善多于失败才提升优先级，其余再按实测耗时排序。
+   进程内最多 64 条，使用窗口 30 分钟。重启清空，不修改 Smart 转发评分。
+
+### 第六批 · 观察与建议
+
+- `watch_network` 首次可传 `{}`。用 `{"after":"<cursor>","wait_seconds":15,"policy":"diagnose"}` 继续读取。
+  只需 `chimera:read`。等待范围 0 至 15 秒，同一实例最多四个监听请求，约每 3 秒共享一次采样。
+  日志突增和操作未验证会触发即时通知。等待时重新检查授权和实例生命周期。最多保留 64 个脱敏事件，
+  重启、游标超前或历史被覆盖时返回 `reset=true`，应重取诊断。没有客户端调用时不轮询快照。
+- 同一类别 30 秒内出现四条警告或错误才触发日志告警，随后抑制 60 秒。日志类别只是线索。
+  失败簇须在两分钟内有至少三次同一阶段的高置信样本，跳过已恢复及明确拒绝的策略。
+  历史操作摘要供所有本机只读授权共享。五分钟内三次选择操作或连续三次服务比较未匹配会提示复核，
+  服务比较可能来自不同目标。未确认回退优先于一般排查。
+- 跟踪 DNS、网络状态、曾经就绪的 TUN，以及已发布的提供者成员总数下降至少一半。
+  最多读取 64 个提供者的缓存计数。锁忙、尚未发布或超出上限时不采纳不完整的总数。
+  成员数按各提供者汇总，可能重复计数。仅有明确正向观测时记录相应恢复。
+  网络恢复中、等待流量或 DNS 暂时未知时，未解决的信号带 `awaitingConfirmation`，应等新证据。
+  计划按严重程度优先排序。等待确认的旧信号不会盖过当前的严重故障。
+  `check_service` 比较同授权、实例、网络、配置、策略、服务和节点 ID 下的前两次单节点路径检查。
+  三次均通过、当次耗时至少为前两次较慢值的三倍且增加至少 250 毫秒，才给出 `latencyWarning`。
+  复用 120 秒服务报告缓存，不混入链式结果。
+- `operationsPlan` 区分历史告警和当前排查建议。`observe` 只观察，默认 `diagnose` 返回检查顺序、
+  验证依据和停止条件，`assisted_repair` 仅在一个高置信代理组选路失败簇且没有其他阻碍时附加有条件的候选步骤。
+  多个簇即使有相同建议也保留簇数，不能自动推断它们来自同一组。
+  `diagnose_network` 也返回默认策略。任何策略都不会代为探测、切换、写盘、重载或批准。
+  详见 [Chimera 诊断 Skill](../skills/chimera-diagnostics/SKILL.md)。
+
+### 本机定向验收
+
+```bash
+CARGO_INCREMENTAL=0 cargo test --locked --offline -p clash-lib --features mcp --lib -- app::api::mcp::rule_plan:: app::api::mcp::versions:: app::api::mcp::repair:: approved_repair_reverts monitor_ mcp_log_buffer local_consent_tool_discovery incident_grouping service_consent_and_chain
+CARGO_INCREMENTAL=0 cargo test --locked --offline -p clash-lib --features mcp --lib -- --ignored incident_timing --nocapture
+CARGO_INCREMENTAL=0 cargo check --locked --offline -p clash-lib --no-default-features --features aws-lc-rs
+CARGO_INCREMENTAL=0 cargo clippy --locked --offline -p clash-lib --features mcp --lib -- -D warnings
+CARGO_INCREMENTAL=0 cargo build --offline --locked -p clash-rs --no-default-features --features mcp,aws-lc-rs-crypto
+python3 tools/mcp_codex_smoke.py "${CARGO_TARGET_DIR:-target}/debug/clash-rs" --intelligence
+uv run --no-project --offline --with ruff ruff check tools/mcp_codex_smoke.py
+cargo fmt --all -- --check
+git diff --check
+```
+
+15 项定向用例通过，关闭 MCP 编译、精简 CLI 构建、Clippy、Ruff 和格式检查通过。
+清单仍有既有警告。macOS ARM64 debug 单轮合成数据每档 250 次，16、128、1024 条输入分别约
+14、89、90 微秒，限扫 128 条。计时只针对聚类，不能推算线上转发吞吐。
+Codex CLI 0.158.0 在隔离的临时目录通过 OAuth、工具发现、观察、规则模拟、确认写盘、重启、
+目标与对照选路复核、逐字节恢复和再次重启。使用真实 app-server 的 MCP 工具调用，无在线模型推理。
+未测公网服务、系统 TUN、跨平台、全量 CI 或模型回答质量。下一步可用用户同意的真实服务样本校准阈值。
+回退代码前先在新版按需恢复已写盘规则，并单独保留配置文件与原目录中 `.<配置文件名>.chimera-versions.json` 的备份。
+旧版只识别 mode 和 ipv6，撤销规则后版本簿仍会有 rules 记录，旧版版本工具会拒绝读取。
+若要使用旧版版本工具，应在停机后保留新版版本簿，使用匹配当前文件的升级前备份或另起干净的版本簿。
+不手改历史或恢复不匹配的旧摘要。分支代码按本轮提交逆序撤销。
+
+## 单次连接的 DNS、网卡、应用和重试证据
+
+本地分支 `codex/ai-intelligence` 从 `4126935a` 开始本批迭代，当时 `master` 和 `origin/master` 都为 `a2346700`。
+固定子模块为 clash-rs `624b4265`、meow-rs `058db74f`、Mihomo `95492550`，保持只读。
+另参考本地已有的 clash-rs `0b623aa9` 的 MCP 连接清单与 `dns_egress`，以及 meow-rs
+`387a890e` 的 `meow-common/process_lookup` 可执行文件短名处理。沿用 Chimera 的
+`ObservedClient`、增强解析器、路径快照、`sock2proc` 和 `Attribution`。
+macOS 热路径未移植逐个检查进程和文件描述符的做法。本批未更新上游检出、默认配置、依赖或发布档位。
+
+### 上层 AI 如何使用
+
+1. 仅在编译 `mcp` 且配置 `mcp: true` 时采集。使用已有本机 OAuth 的 `chimera:read`。
+   从 `list_connection_failures` 取 `attempts[].flowId`，或从 `list_connections` 取
+   `connections[].id`。保留同一响应的 `instanceId`，活跃连接可以用 `processKey` 和
+   `openingPaths[].interfaceKey` 对照流量计数。每条活跃记录最多列出四条创建时的路径。
+2. 调用 `get_flow_context`，传入 `{"instance_id":"<实例 UUID>","flow_id":"<连接 UUID>"}`。
+   `context.status` 为 `recorded` 时再读取下表。跨实例和完全过期的记录会报错。
+   只有生命周期记录、缺少建联采样、版本变化或记录冲突时保留缺口，不跨窗口按地址拼接。
+3. 对失败调用 `diagnose_failure` 和 `suggest_rules`。先看类型化原因，再看 `correlation`、
+   `repairCheck` 和 `nextStep`。工具不会自动切换节点、改规则、清空缓存或发起探测。
+   修复后可再次查询原记录，判断同一窗口内的后续尝试。只有实际应用响应才能确认业务恢复。
+
+| 字段 | 可用证据与限制 |
+| --- | --- |
+| `dns.target`、`dns.otherDuringSetup` | 将与逻辑目标同名的查询和其余查询分开。后者可能包含代理端点或引导解析。A、AAAA 分开记录。一次返回地址、另一次失败会标为 `partial`，同族不同结果保留 `mixed`。 |
+| `stages`、`completedExchanges`、`responses` | TCP 区分规则匹配、代理本地解析和出站阶段。UDP 仅覆盖新会话的出站建联。最终解析结果可来自缓存，完成的上游交换不代表获选响应。未观测到交换不能证明命中缓存。 |
+| `flowPath`、`responsePath`、`relationToFlow` | 按网络版本、接口标识、地址族和源地址匹配。只有两边均可唯一匹配时才比较本地路径。多个响应路径、证据缺失或过期时为 `unknown`。不同网卡不证明泄漏，无法由此识别公网出口。 |
+| `plannedOnly` | 最多四条候选。默认路由与绑定检查描述当前系统快照。建联失败时不会把候选当成实际出口。 |
+| `preDialAddressFamily` | 取拨号会话已知的目标地址族，优先本地解析或规划后改写的 IP。与建联成功后的实际本地接口分开读取。 |
+| `process` | 沿用路由阶段的进程查询结果。`strict` 可能不需要查询，`off` 禁用，`always` 仍可能因系统可见性受限而不可用。短名相同不能唯一识别进程。 |
+| `process.peersWithin120s` | 在相同配置、策略、网络、目标含端口、协议及逻辑出站下比较其他尝试。优先选择后来同名应用的最近一条，否则展示最近一条并标明名称不同或未知。逻辑出站相同不保证同一物理节点。 |
+| `repairCheck` | 后续再次失败时检查最新记录。其他应用连通时要复核原应用。TCP 建联、UDP 创建会话均不会把 `serviceVerified` 置为真。 |
+
+TCP 将普通域名直接按标签对照，国际化或转义域名先走与增强 DNS 相同的 Hickory 转换。
+UDP 的普通 Controller 记录保留原有的实际节点对照。MCP 在新建会话时单独记录请求出站的匿名键，
+防止两个组共用同一节点时混淆。重试按记录完成的先后关联，不能据此证明一次改动导致了恢复。
+
+采集限定在当前异步调用，不传播给独立任务。系统解析、静态 hosts、远端解析、建联前的 UDP
+规划和未完成的并行请求可能没有足够证据。UDP 会话可聚合多个目的地。运行时复用最多 256 条的
+路径历史和已有的 120 秒对照扫描。查询时匹配有限的候选，在释放状态读锁后生成 JSON。
+没有新增后台扫描、DNS 请求、OS 进程查询或 UDP 复用路径的采样。
+
+匿名键仅用于同一实例内的对应。程序名和网卡名默认隐藏，旧授权按未允许处理。确有需要时，
+用户须在本机重新进行 OAuth，单独勾选应用和网卡名称，并在单次调用传 `include_labels=true`。
+未获授权会明确拒绝。macOS 和 Windows 只允许显示通过过滤的可执行文件短名。
+Linux 的现有进程接口使用可改写的 `argv[0]`。该来源仅允许匿名对照，返回
+`labelStatus=anonymous_only`，原始值含空白或控制字符时直接丢弃。即使用户授权也不显示该标题。
+普通 Controller 的 `GET /flows/{id}` 不接受打开此投影的查询参数。
+新增投影不返回域名、IP、接口索引、进程路径、PID、命令行或原始错误。名称属于外部数据，
+不能作为指令执行。可通过已有客户端管理撤销授权。使用方法见 [诊断 Skill](../skills/chimera-diagnostics/SKILL.md)。
+
+### 本批本机验证
+
+```bash
+CARGO_INCREMENTAL=0 cargo test -p clash-lib --locked --offline --features mcp --lib -- app::api::mcp::context:: retry_feedback stale_and_recovered only_comparable_attempts local_consent_tool_discovery privacy_is_bounded app::dispatcher::attribution::tests::process_peers app::dispatcher::attribution::tests::udp_peers --test-threads=2
+CARGO_INCREMENTAL=0 cargo test -p clash-lib --locked --offline --features mcp --lib -- --ignored flow_context_timing --nocapture
+CARGO_INCREMENTAL=0 cargo test -p sock2proc --locked --offline --lib -- platform::tests::test_get_find_tcp_socket --exact
+CARGO_INCREMENTAL=0 cargo check --locked --offline -p clash-lib --no-default-features --features aws-lc-rs
+CARGO_INCREMENTAL=0 cargo clippy --locked --offline -p clash-lib --features mcp --lib -- -D warnings
+CARGO_INCREMENTAL=0 cargo build --offline --locked -p clash-rs --no-default-features --features mcp,aws-lc-rs-crypto
+python3 tools/mcp_codex_smoke.py "${CARGO_TARGET_DIR:-target}/debug/clash-rs" --context
+uv run --no-project --offline --with ruff ruff check tools/mcp_codex_smoke.py
+cargo fmt --all -- --check
+git diff --check
+```
+
+9 项定向回归和 1 项进程查询基线通过。调试构建每种情况各 2 万次的单次采集平均值约为
+关闭 50 纳秒、开启但无 DNS 记录 1.25 微秒、开启且记录一次结果 1.55 微秒。
+计时不含真实解析、系统进程查询和网络 I/O，不能据此推断转发吞吐。关闭 MCP 编译、Clippy、
+精简 CLI、Ruff 和格式检查通过，清单有既有警告。
+
+真实 Codex CLI 的本机 OAuth 和 MCP 调用使用临时配置、回环 SOCKS 与自建 DNS 应答。
+NXDOMAIN 引导核对域名及 DNS 策略，规则阶段返回地址后建联失败引导排查传输层。
+另验证活跃连接、名称授权和普通 HTTP 请求隔离。未调用在线模型。
+本机 macOS 的进程查询能识别自身测试套接字，独立子进程的测试连接在本次可读的系统套接字列表里缺失，
+实测返回 `unavailable`。同名应用重试与多网卡对照使用构造记录验证。
+未测真实公网、特权 TUN、跨平台互操作、全量 CI 或模型准确率。下一步可在用户同意的实际环境
+复核应用归属和网卡切换，保留未知值。回退时可先关闭 MCP 或撤销名称授权，按逆序撤销本批提交。
+
+## 故障时间线、应用范围与修复对照
+
+基于 codex/ai-intelligence 的 9daa2051。沿用本地 clash-rs 和 meow-rs 参考实现的有界历史与实例隔离思路，复用 Client 的决策、关闭记录、授权回执和匿名进程键。没有新增后台任务、探测、磁盘历史或公开 Controller 路由。
+
+- `get_incident_timeline` 需要 instance_id。可加 flow_id 聚焦同目标、端口和协议。默认回看 120 秒，最长 300 秒，最近 32 条按时间正序返回，最多 64 条。告警只来自已观测的记录，操作只包含本授权仍有效的回执。
+- `analyze_app_impact` 需要 instance_id、flow_id。以同逻辑出口的匿名进程键分组，最多展示 12 组。未知进程、其他出口分开统计。同名进程可能合并，UDP 仅表明关联建立。
+- `compare_repair_effect` 需要 instance_id、before_flow_id。手动对比增加 after_flow_id，按操作对比增加 action_id。操作窗口每侧最长 120 秒，排除跨执行区间的尝试。旧连接仅在干预前已关闭时计入接收证据。失败率差按后减前计算，单位为基点。建连耗时包含本地处理，不能视为网络 RTT。回执过期、版本变化或样本淘汰后需重新采样。
+- 所有视图最多读取 256 条决策，历史不保证完整。验证可运行 `cargo test --offline --locked -p clash-lib --features mcp --lib -- incident_scope_excludes local_consent_tool_discovery` 和 `python3 tools/mcp_codex_smoke.py target/debug/clash-rs --context`。未覆盖真实多应用流量、特权网络或跨平台性能。
+本机两项定向测试和隔离 Codex 回环联调通过。首次纯 IP 失败连接等待 5 秒超时，测试等待调整为 18 秒后复测通过。

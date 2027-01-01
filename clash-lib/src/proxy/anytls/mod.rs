@@ -122,7 +122,10 @@ impl Handler {
         };
         let pool_context =
             connector.connection_pool_context(sess.iface.as_ref()).await;
-        if let Some(pool) = &pool {
+        // Probes use the same handshake and padding as normal traffic, but
+        // must neither borrow an idle session nor leave one behind.
+        let probing = crate::app::remote_content_manager::probing();
+        if !probing && let Some(pool) = &pool {
             while let Some(session) = pool.take(&route) {
                 let connected = session.context.clone();
                 if pool_context.verify_reused_path(&connected).is_err() {
@@ -165,9 +168,13 @@ impl Handler {
                     pool_context.clone(),
                 )
                 .await?;
-                session
-                    .open_stream(&sess.destination, put_back(&pool))
-                    .await?
+                if probing {
+                    session.open_stream(&sess.destination, drop).await?
+                } else {
+                    session
+                        .open_stream(&sess.destination, put_back(&pool))
+                        .await?
+                }
             }
             None => self.inner_proxy_stream(stream, sess).await?,
         };
@@ -627,6 +634,72 @@ mod tests {
         })
     }
 
+    async fn read_auth(socket: &mut tokio::net::TcpStream) -> io::Result<()> {
+        let mut hash = [0; 32];
+        socket.read_exact(&mut hash).await?;
+        assert_eq!(&hash, Sha256::digest(b"secret").as_slice());
+        let padding = socket.read_u16().await?;
+        assert_eq!(padding, padding::PaddingScheme::default().auth_padding());
+        socket.read_exact(&mut vec![0; padding as usize]).await?;
+        Ok(())
+    }
+
+    async fn reply_to_probe(mut stream: AnyStream) -> io::Result<()> {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        SocksAddr::read_from(&mut stream).await?;
+        let mut lines = BufReader::new(&mut stream).lines();
+        while let Some(line) = lines.next_line().await? {
+            if line.is_empty() {
+                return stream.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").await;
+            }
+        }
+        Err(io::ErrorKind::UnexpectedEof.into())
+    }
+
+    #[tokio::test]
+    async fn url_tests_leave_idle_sessions_untouched() -> anyhow::Result<()> {
+        use crate::app::{
+            dns::SystemResolver, remote_content_manager::ProxyManager,
+        };
+        use std::time::Duration;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let mut handler =
+            make_handler(true, false).with_pool(PoolOptions::default());
+        handler.opts.port = listener.local_addr()?.port();
+        let handler = Arc::new(handler);
+        let pool = handler.pool.as_ref().unwrap().load_full();
+        let route = Route::from(&Session::default());
+        let (idle, mut peer) = session::tests::connected().await?;
+        pool.put(idle.clone(), route.clone());
+        let manager = ProxyManager::new(Arc::new(SystemResolver::new(false)?), None);
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for _ in 0..2 {
+                let probe = manager.url_test(handler.clone(), "http://probe.example/", None);
+                let server = async {
+                    let (mut socket, _) = tokio::select! {
+                        result = listener.accept() => result?,
+                        _ = peer.read_u8() => panic!("probe reused the idle session"),
+                    };
+                    read_auth(&mut socket).await?;
+                    // Wait for the probe's entire TCP session to close.
+                    session::serve("probe", Box::new(socket), |stream| {
+                        tokio::spawn(reply_to_probe(stream));
+                        true
+                    }).await;
+                    io::Result::Ok(())
+                };
+                tokio::try_join!(probe, server)?;
+            }
+            assert_eq!(pool.len(), 1);
+            assert!(Arc::ptr_eq(&pool.take(&route).unwrap(), &idle));
+            anyhow::Ok(())
+        })
+        .await?
+    }
+
     #[tokio::test]
     async fn handler_reuses_one_tcp_connection_for_two_v2_streams()
     -> anyhow::Result<()> {
@@ -641,11 +714,7 @@ mod tests {
             let (mut socket, _) = listener.accept().await?;
             // A second dial would now fail, even if it used the same address.
             drop(listener);
-            let mut hash = [0; 32];
-            socket.read_exact(&mut hash).await?;
-            assert_eq!(&hash, Sha256::digest(b"secret").as_slice());
-            let padding = socket.read_u16().await?;
-            socket.read_exact(&mut vec![0; padding as usize]).await?;
+            read_auth(&mut socket).await?;
             session::tests::serve_echo(Box::new(socket)).await;
             io::Result::Ok(())
         });

@@ -17,9 +17,26 @@ from urllib.parse import urlencode, urlsplit
 
 
 def run(root, stack):
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
+    context_test = "--context" in sys.argv
+    extra, extra_rules, dns_port = "", "", 53535
+    if context_test:
+        # Answer only synthetic .test questions on loopback. Reserve a
+        # non-listening port so a successful lookup still fails to connect.
+        dns = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+        dns.bind(("127.0.0.1", 0))
+        dns.settimeout(5)
+        dns_port = dns.getsockname()[1]
+        closed = stack.enter_context(socket.socket())
+        closed.bind(("127.0.0.1", 0))
+        extra_rules = "  - DOMAIN,empty.test,DIRECT\n  - IP-CIDR,127.0.0.0/8,DIRECT\n"
+    with socket.socket() as controller:
+        controller.bind(("127.0.0.1", 0))
+        port = controller.getsockname()[1]
+        if context_test:
+            with socket.socket() as sock:
+                sock.bind(("127.0.0.1", 0))
+                proxy = sock.getsockname()
+            extra = f"socks-port: {proxy[1]}\nfind-process-mode: always\n"
     base = f"http://127.0.0.1:{port}"
     secret = secrets.token_hex(24)
     config = root / "test.yaml"
@@ -27,12 +44,18 @@ def run(root, stack):
 secret: "{secret}"
 mcp: true
 mode: rule
-ipv6: false
+{extra}ipv6: false
 dns:
   enable: true
   default-nameserver: [127.0.0.1]
-  nameserver: ['udp://127.0.0.1:53535']
-rules: ['MATCH,DIRECT']
+  nameserver: ['udp://127.0.0.1:{dns_port}']
+proxy-groups:
+  - name: AI
+    type: select
+    proxies: [DIRECT]
+rules:
+  - DOMAIN,untouched.example,DIRECT
+{extra_rules}  - MATCH,DIRECT
 """)
     home = root / "codex"
     home.mkdir()
@@ -130,6 +153,7 @@ url = "{base}/mcp"
         request_id=rid.group(1),
         action="approve",
         operate="yes",
+        labels="yes" if context_test else "no",
         secret=secret,
     )
     callback = r.getheader("Location")
@@ -211,6 +235,238 @@ url = "{base}/mcp"
         return call("prepare_action", action=action)
 
     original = config.read_bytes()
+
+    if context_test:
+        for name, expected in (
+            (b"empty.test", "nx_domain"),
+            (b"closed.test", "addresses"),
+        ):
+            with socket.create_connection(proxy, timeout=5) as client:
+                client.sendall(b"\x05\x01\x00")
+                with client.makefile("rb") as incoming:
+                    assert incoming.read(2) == b"\x05\x00"
+                client.sendall(
+                    b"\x05\x01\x00\x03"
+                    + bytes([len(name)])
+                    + name
+                    + closed.getsockname()[1].to_bytes(2, "big")
+                )
+                packet, peer = dns.recvfrom(4096)
+                end = packet.index(b"\0", 12) + 5
+                q = packet[12:end]
+                assert (
+                    q.lower()
+                    == bytes([len(name) - 5])
+                    + name[:-5]
+                    + b"\x04test\x00\x00\x01\x00\x01"
+                )
+                if expected == "nx_domain":
+                    reply = b"\x81\x83\0\1\0\0\0\0\0\0" + q
+                else:
+                    reply = (
+                        b"\x81\x80\0\1\0\1\0\0\0\0"
+                        + q
+                        + b"\xc0\x0c\0\1\0\1\0\0\0\x10\0\4\x7f\0\0\1"
+                    )
+                dns.sendto(packet[:2] + reply, peer)
+                # SOCKS may acknowledge before dialing. Wait for the inbound
+                # to close, then read the retained evidence once.
+                client.settimeout(15)
+                try:
+                    while client.recv(32):
+                        pass
+                except ConnectionResetError:
+                    pass
+            state = call("list_connection_failures")
+            events = state["attempts"]
+            assert len(events) == (1 if expected == "nx_domain" else 2)
+            ids = {"flow_id": events[0]["flowId"], "instance_id": state["instanceId"]}
+            data = call("get_flow_context", **ids)
+            facts = data["context"]
+            # A query parameter cannot opt a public Controller GET into the
+            # private MCP projection, even with a valid Controller token.
+            http_conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            http_conn.request(
+                "GET",
+                f"/flows/{ids['flow_id']}?instanceId={ids['instance_id']}&include_labels=true",
+                headers={"Authorization": f"Bearer {secret}"},
+            )
+            public = http_conn.getresponse()
+            assert public.status == 200 and "context" not in json.loads(public.read())
+            http_conn.request(
+                "GET",
+                "/__mcp/incident-history",
+                headers={"Authorization": f"Bearer {secret}"},
+            )
+            assert http_conn.getresponse().status == 404
+            http_conn.close()
+            impact = call("analyze_app_impact", **ids)
+            assert impact["total"]["dialFailed"] == 1
+            assert impact["total"]["targetDnsWithoutAddresses"] == int(
+                expected == "nx_domain"
+            )
+            assert impact["anchorProcessKey"] == facts["process"].get("key")
+            assert name.decode() not in json.dumps(impact)
+            target = facts["dns"]["target"]
+            assert target["a"] == expected
+            assert target["stages"]["rule" if expected == "addresses" else "outbound"]
+            assert target["completedExchanges"] == 1
+            assert "name" not in facts["process"] and "127.0.0.1" not in json.dumps(
+                data
+            )
+            assert name.decode() not in json.dumps(data)
+            assert facts["flowPath"]["status"] == "unobserved"
+            labeled = call("get_flow_context", **ids, include_labels=True)["context"]
+            if facts["process"]["status"] == "observed":
+                assert labeled["process"]["key"] == facts["process"]["key"]
+                if sys.platform.startswith("linux"):
+                    assert "name" not in labeled["process"]
+                    assert labeled["process"]["labelStatus"] == "anonymous_only"
+                else:
+                    assert "/" not in labeled["process"]["name"]
+            result = call("diagnose_failure", **ids)
+            assert result["repairCheck"]["serviceVerified"] is False
+            assert result["correlation"]["dns"]["target"]["a"] == expected
+            print("result", expected, result["nextStep"], flush=True)
+            assert result["nextStep"] in (
+                ("verify_target_name_and_dns_policy",)
+                if expected == "nx_domain"
+                else (
+                    "check_transport_after_resolution",
+                    "check_destination_availability",
+                )
+            )
+
+        # Negative control. Resetting DNS cannot open this IP-only listener.
+        # Observe a failed attempt, an approved operation and a later retry,
+        # verifying that neither ordering nor a reply is treated as causation.
+        def dial_loopback(client):
+            client.sendall(b"\x05\x01\x00")
+            with client.makefile("rb") as incoming:
+                assert incoming.read(2) == b"\x05\x00"
+            client.sendall(
+                b"\x05\x01\x00\x01\x7f\0\0\1"
+                + closed.getsockname()[1].to_bytes(2, "big")
+                + b"x"
+            )
+
+        with socket.create_connection(proxy, timeout=18) as client:
+            dial_loopback(client)
+            try:
+                while client.recv(32):
+                    pass
+            except ConnectionResetError:
+                pass
+        state = call("list_connection_failures")
+        before = state["attempts"][0]["flowId"]
+        instance = state["instanceId"]
+        focus = {"instance_id": instance, "flow_id": before}
+        change = plan(kind="flush_dns_cache")
+        comparison = {"instance_id": instance, "before_flow_id": before}
+        receipt = {"action_id": change["actionId"], **comparison}
+        assert call("compare_repair_effect", **receipt)["status"] == "not_comparable"
+        assert approve(change)["status"] == "dns_reset"
+        waiting = call("compare_repair_effect", **receipt)
+        assert waiting["status"] == "awaiting_retry" and not waiting["serviceVerified"]
+        # A loopback opening lets an AI start from a live ID, without using
+        # any of the host's actual flows or relying on OS process visibility.
+        closed.listen(1)
+        closed.settimeout(5)
+        with socket.create_connection(proxy, timeout=5) as client:
+            dial_loopback(client)
+            with closed.accept()[0] as peer:
+                peer.settimeout(5)
+                assert peer.recv(1) == b"x"
+                page = call("list_connections", limit=10)
+                (live,) = page["connections"]
+                current = call(
+                    "get_flow_context",
+                    flow_id=live["id"],
+                    instance_id=page["instanceId"],
+                )
+                assert current["lifecycle"]["state"] == "active"
+                assert current["context"]["process"].get("key") == live["processKey"]
+                assert current["context"]["dns"]["target"]["resolution"] == "unobserved"
+                peer.sendall(b"reply")
+                with client.makefile("rb") as incoming:
+                    assert incoming.read(10)[:2] == b"\x05\x00"
+                    assert incoming.read(5) == b"reply"
+                timeline = call("get_incident_timeline", **focus)
+                events = timeline["events"]
+                assert [e["atMs"] for e in events] == sorted(e["atMs"] for e in events)
+                assert [e["flowId"] for e in events if e["type"] == "attempt"] == [
+                    before,
+                    live["id"],
+                ]
+                assert any(e.get("actionId") == change["actionId"] for e in events)
+                assert "127.0.0.1" not in json.dumps(timeline)
+                for args in [receipt, {"after_flow_id": live["id"], **comparison}]:
+                    effect = call("compare_repair_effect", **args)
+                    assert effect["status"] == "observed"
+                    assert effect["before"]["dialFailed"] == 1
+                    assert (
+                        effect["after"]["opened"]
+                        == effect["after"]["tcpWithReceivedData"]
+                        == 1
+                    )
+                    assert effect["deltaDialFailureBasisPoints"] == -10000
+                    assert (
+                        not effect["serviceVerified"] and not effect["causalityProven"]
+                    )
+        assert config.read_bytes() == original
+        return
+
+    if "--intelligence" in sys.argv:
+        first = call("watch_network", policy="observe")
+        assert first["operationsPlan"]["readOnlyChecks"] == [] and not first["reset"]
+        cursor = first["cursor"]
+        current = call("watch_network", after=cursor, wait_seconds=1)
+        assert not current["reset"]
+        snapshot = call("diagnose_network")
+        assert snapshot["operationsPlan"]["execution"] == "advisory_only"
+        assert "operationHistory" in snapshot and "clusters" in snapshot
+
+        target, control = "api.example", "untouched.example"
+        rule = {"host": target, "via": "AI"}
+        preview = call("plan_rule", rule=rule, controls=[control])
+        assert preview["decision"] == "ready" and not preview["applied"]
+        assert [row["changed"] for row in preview["cases"]] == [
+            True,
+            True,
+            False,
+            False,
+        ]
+        protected = call("plan_rule", rule={"host": control, "via": "AI"})
+        assert protected["decision"] == "earlier_rule_wins"
+
+        def first_hop(host, network="tcp"):
+            return call("explain_route", target=host, network=network)["route"]["hops"][
+                0
+            ]["id"]
+
+        baseline = first_hop(target)
+        stable = first_hop(control)
+        change = plan(kind="insert_rule", rule=rule)
+        assert config.read_bytes() == original
+        saved = approve(change)
+        assert saved["status"] == "saved" and saved["reloadRequired"]
+        assert first_hop(target) == baseline
+        restart()
+        assert call("watch_network", after=cursor)["reset"]
+        for network in ("tcp", "udp"):
+            assert first_hop(target, network) == preview["viaId"] != baseline
+            assert first_hop(control, network) == stable
+        version = call("list_config_versions")["versions"][0]
+        assert version["versionId"] == saved["versionId"] and version["restorable"]
+        undo = plan(kind="restore_version", version_id=version["versionId"])
+        assert approve(undo)["status"] == "saved"
+        assert config.read_bytes() == original
+        restart()
+        assert first_hop(target) == baseline and first_hop(control) == stable
+        print(
+            "PASS: advisory monitoring, exact TCP/UDP rule, approval, restart and byte-exact undo"
+        )
+        return
 
     if "--scenario" in sys.argv:
         # The evaluator chooses tools. This harness only simulates the fixture owner
@@ -323,8 +579,14 @@ def expire(*_):
 
 
 if __name__ == "__main__":
-    if not __debug__ or len(sys.argv) < 2 or sys.argv[2:] not in ([], ["--scenario"]):
-        sys.exit("Run without -O: python3 tools/mcp_codex_smoke.py /path/to/clash-rs")
+    if (
+        not __debug__
+        or len(sys.argv) < 2
+        or sys.argv[2:] not in ([], ["--scenario"], ["--intelligence"], ["--context"])
+    ):
+        sys.exit(
+            "Run without -O: python3 tools/mcp_codex_smoke.py /path/to/clash-rs [--scenario | --intelligence | --context]"
+        )
     signal.signal(signal.SIGALRM, expire)
     signal.alarm(300 if "--scenario" in sys.argv else 90)
     with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:

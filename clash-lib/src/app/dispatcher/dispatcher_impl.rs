@@ -3,6 +3,8 @@ mod udp_concurrency_tests;
 mod udp_dispatch;
 
 use super::attribution::{AttemptEvidence, Cause};
+#[cfg(feature = "mcp")]
+use crate::app::flow::evidence::{AttemptContext, Stage};
 use futures::{SinkExt, StreamExt};
 use std::{
     collections::HashMap,
@@ -247,14 +249,17 @@ async fn store_path_decision(
 
 async fn store_attempt(
     status: Option<&Arc<RwLock<crate::app::network::NetworkStatus>>>,
+    #[cfg(feature = "mcp")] context: Option<Box<AttemptContext>>,
     evidence: AttemptEvidence,
     decision: crate::app::flow::PathDecisionRecord,
 ) {
     if let Some(status) = status {
-        status
-            .write()
-            .await
-            .record_attempt(decision, Some(evidence));
+        status.write().await.record_dial(
+            decision,
+            Some(evidence),
+            #[cfg(feature = "mcp")]
+            context,
+        );
     }
 }
 
@@ -346,6 +351,8 @@ pub struct Dispatcher {
     mode: Arc<RwLock<RuntimeModeState>>,
     configured_mode: RunMode,
     find_process_mode: FindProcessMode,
+    #[cfg(feature = "mcp")]
+    pub(crate) capture_dials: bool,
     network_generation: Arc<AtomicU64>,
     traffic_reporter: OnceLock<crate::app::runtime_state::TrafficReporter>,
     network_status: OnceLock<Arc<RwLock<crate::app::network::NetworkStatus>>>,
@@ -437,6 +444,8 @@ impl Dispatcher {
             })),
             configured_mode: mode,
             find_process_mode,
+            #[cfg(feature = "mcp")]
+            capture_dials: false,
             network_generation: Arc::new(AtomicU64::new(0)),
             traffic_reporter: OnceLock::new(),
             network_status: OnceLock::new(),
@@ -864,14 +873,21 @@ impl Dispatcher {
         if find_process_mode == FindProcessMode::Always {
             find_process(&mut sess);
         }
+        #[cfg(feature = "mcp")]
+        let mut capture =
+            AttemptContext::start(self.capture_dials, &sess, find_process_mode);
         let (outbound_name, rule) = match (fixed_outbound, mode) {
             (Some(name), _) => (name, None),
             (None, RunMode::Global) => (PROXY_GLOBAL, None),
             (None, RunMode::Rule) => {
-                self.routing
+                let matching = self
+                    .routing
                     .router
-                    .match_route_with_process(&mut sess, &mut find_process)
-                    .await
+                    .match_route_with_process(&mut sess, &mut find_process);
+                #[cfg(feature = "mcp")]
+                let matching =
+                    AttemptContext::during(&mut capture, Stage::Rule, matching);
+                matching.await
             }
             (None, RunMode::Direct) => (PROXY_DIRECT, None),
         };
@@ -1013,13 +1029,21 @@ impl Dispatcher {
         let connect_resolver =
             Self::resolver_for_outbound(&self.resolver, outbound_name);
         let mut connect_sess = sess.clone();
-        Self::maybe_resolve_proxy_destination_locally(
-            &self.resolver,
-            self.proxy_resolve_local,
-            outbound_name,
-            &mut connect_sess,
-        )
-        .await;
+        if self.proxy_resolve_local && outbound_name != PROXY_DIRECT {
+            let resolving = Self::maybe_resolve_proxy_destination_locally(
+                &self.resolver,
+                self.proxy_resolve_local,
+                outbound_name,
+                &mut connect_sess,
+            );
+            #[cfg(feature = "mcp")]
+            let resolving = AttemptContext::during(
+                &mut capture,
+                Stage::ProxyResolution,
+                resolving,
+            );
+            resolving.await;
+        }
 
         let selected_path = match self
             .plan_direct_path(
@@ -1102,36 +1126,48 @@ impl Dispatcher {
         let mut executed_path_id = None;
         let smart_choice = pinned.feedback.explanation;
         let smart_started = pinned.feedback.start();
-        let connect_result = if let Some((selection, _)) = &selected_path {
-            match pinned
-                .handler
-                .connect_stream_with_path_selection_result(
-                    &connect_sess,
-                    connect_resolver,
-                    selection,
-                )
-                .instrument(info_span!(
-                    "connect_stream",
-                    outbound_name = outbound_name,
-                ))
-                .await
-            {
-                Ok((stream, path_id)) => {
-                    executed_path_id = path_id;
-                    Ok(stream)
+        let dial = async {
+            if let Some((selection, _)) = &selected_path {
+                match pinned
+                    .handler
+                    .connect_stream_with_path_selection_result(
+                        &connect_sess,
+                        connect_resolver,
+                        selection,
+                    )
+                    .instrument(info_span!(
+                        "connect_stream",
+                        outbound_name = outbound_name,
+                    ))
+                    .await
+                {
+                    Ok((stream, path_id)) => {
+                        executed_path_id = path_id;
+                        Ok(stream)
+                    }
+                    Err(error) => Err(error),
                 }
-                Err(error) => Err(error),
+            } else {
+                pinned
+                    .handler
+                    .connect_stream(&connect_sess, connect_resolver)
+                    .instrument(info_span!(
+                        "connect_stream",
+                        outbound_name = outbound_name,
+                    ))
+                    .await
             }
-        } else {
-            pinned
-                .handler
-                .connect_stream(&connect_sess, connect_resolver)
-                .instrument(info_span!(
-                    "connect_stream",
-                    outbound_name = outbound_name,
-                ))
-                .await
         };
+        #[cfg(feature = "mcp")]
+        let (connect_result, dial_context) = AttemptContext::dial(
+            capture,
+            &connect_sess,
+            process_lookup_attempted,
+            dial,
+        )
+        .await;
+        #[cfg(not(feature = "mcp"))]
+        let connect_result = dial.await;
         let smart_elapsed = smart_started.map(|start| start.elapsed());
         if connect_result.is_ok()
             && selected_path.is_some()
@@ -1259,6 +1295,12 @@ impl Dispatcher {
                 };
                 store_attempt(
                     self.network_status.get(),
+                    #[cfg(feature = "mcp")]
+                    AttemptContext::opened(
+                        dial_context,
+                        selected_explain_path.as_ref(),
+                        &tracker_info.network_paths,
+                    ),
                     AttemptEvidence {
                         started: explain_versions_at_start.into(),
                         network: crate::session::Network::Tcp,
@@ -1460,6 +1502,8 @@ impl Dispatcher {
                 };
                 store_attempt(
                     self.network_status.get(),
+                    #[cfg(feature = "mcp")]
+                    dial_context,
                     AttemptEvidence {
                         started: explain_versions_at_start.into(),
                         network: crate::session::Network::Tcp,
@@ -1539,6 +1583,8 @@ impl Dispatcher {
         let routing = self.routing.clone();
         let resolver = self.resolver.clone();
         let find_process_mode = self.find_process_mode;
+        #[cfg(feature = "mcp")]
+        let capture_dials = self.capture_dials;
         let mode = self.mode.clone();
         let manager = self.manager.clone();
         let proxy_resolve_local = self.proxy_resolve_local;
@@ -2304,25 +2350,31 @@ impl Dispatcher {
                             network_status.as_ref(),
                             explain_versions_at_start,
                         );
-                        let connect_result = match path_selection.as_ref() {
-                            Some(selection) => {
-                                handler
+                        let dial = async {
+                            match path_selection.as_ref() {
+                                Some(selection) => handler
                                     .connect_datagram_with_path_selection(
                                         &connect_sess,
                                         connect_resolver,
                                         selection,
                                     )
-                                    .await
-                            }
-                            None => {
-                                handler
-                                    .connect_datagram(
-                                        &connect_sess,
-                                        connect_resolver,
-                                    )
-                                    .await
+                                    .await,
+                                None => handler
+                                    .connect_datagram(&connect_sess, connect_resolver)
+                                    .await,
                             }
                         };
+                        #[cfg(feature = "mcp")]
+                        let (connect_result, dial_context) = AttemptContext::dial(
+                            AttemptContext::start_udp(
+                                capture_dials, &sess, find_process_mode, requested_outbound_name,
+                            ),
+                            &connect_sess,
+                            process_lookup_attempted,
+                            dial,
+                        ).await;
+                        #[cfg(not(feature = "mcp"))]
+                        let connect_result = dial.await;
                         // A GLOBAL switch can retire an in-flight dial even if
                         // the same name is selected again before it completes.
                         if selector_epoch != outbound_handle_guard.selector_epoch()
@@ -2389,6 +2441,8 @@ impl Dispatcher {
                                 };
                                 store_attempt(
                                     network_status.as_ref(),
+                                    #[cfg(feature = "mcp")]
+                                    dial_context,
                                     AttemptEvidence {
                                         started: explain_versions_at_start.into(),
                                         network: crate::session::Network::Udp,
@@ -2766,6 +2820,12 @@ impl Dispatcher {
                             tracker_info.network_paths.first().cloned();
                         store_attempt(
                             network_status.as_ref(),
+                            #[cfg(feature = "mcp")]
+                            AttemptContext::opened(
+                                dial_context,
+                                selected_explain_path.as_ref(),
+                                &tracker_info.network_paths,
+                            ),
                             AttemptEvidence {
                                 started: explain_versions_at_start.into(),
                                 network: crate::session::Network::Udp,
@@ -4393,7 +4453,8 @@ mod tests {
             ),
             crate::app::outbound::manager::OutboundContext {
                 cwd: temp.path().to_string_lossy().to_string(),
-                ..Default::default()
+                #[cfg(feature = "plugin")]
+                plugins: Default::default(),
             },
             None,
             registry,

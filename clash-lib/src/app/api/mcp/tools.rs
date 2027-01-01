@@ -35,6 +35,16 @@ struct Connection {
     instance_id: String,
 }
 
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct FlowQuery {
+    flow_id: String,
+    instance_id: String,
+    /// Only request local app and interface names with explicit user consent.
+    #[serde(default)]
+    include_labels: bool,
+}
+
 type ResultData = Result<CallToolResult, ErrorData>;
 
 pub(super) fn summary(v: &Value, keys: &[&str]) -> Value {
@@ -125,13 +135,15 @@ struct RouteInput {
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct BackupInput {
+    /// Optional configured service ID. Smart only. Run check_service without a chain first. Exclusive with target.
+    service_id: Option<String>,
     /// Group UUID from list_proxies or explain_route.
     group_id: String,
     /// Optional TCP destination for Smart site learning.
     target: Option<String>,
 }
 
-fn target_query(target: &str) -> Result<String, ErrorData> {
+pub(super) fn target_query(target: &str) -> Result<String, ErrorData> {
     let addr = super::providers::destination(target)
         .ok_or_else(|| ErrorData::invalid_params("Invalid host or port", None))?;
     Ok(url::form_urlencoded::Serializer::new(String::new())
@@ -155,7 +167,17 @@ impl Connection {
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
+struct ServiceInput {
+    /// Configured ID from list_probe_options. Never supply a URL.
+    service_id: String,
+    /// Optional chain, with current front and at most one alternative.
+    chain_id: Option<String>,
+    node_ids: Vec<String>,
+}
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct ProbeOptions {
+    chain_id: Option<String>,
     group_id: Option<String>,
 }
 
@@ -191,15 +213,45 @@ fn key(value: &str) -> Result<uuid::Uuid, ErrorData> {
 #[tool_router]
 impl ChimeraMcp {
     pub(super) async fn read(&self, path: &str) -> Result<Value, ErrorData> {
+        self.read_with(path, None).await
+    }
+
+    async fn flow_evidence(
+        &self,
+        input: &Connection,
+        labels: bool,
+    ) -> Result<Value, ErrorData> {
+        self.read_with(&input.path()?, Some(super::context::Request { labels }))
+            .await
+    }
+
+    async fn read_with(
+        &self,
+        path: &str,
+        context: Option<super::context::Request>,
+    ) -> Result<Value, ErrorData> {
+        let builder = if let Some(context) = context {
+            Request::get(path).extension(context)
+        } else if path == "/__mcp/incidents" {
+            Request::get("/diagnostics")
+                .extension(crate::app::api::handlers::diagnostics::GroupEvidence)
+        } else {
+            Request::get(path)
+        };
+        self.read_request(builder).await
+    }
+
+    pub(super) async fn read_request(
+        &self,
+        builder: http::request::Builder,
+    ) -> Result<Value, ErrorData> {
         let failed = || {
             ErrorData::internal_error(
                 "Diagnostic unavailable or response too large",
                 None,
             )
         };
-        let request = Request::get(path)
-            .body(Body::empty())
-            .map_err(|_| failed())?;
+        let request = builder.body(Body::empty()).map_err(|_| failed())?;
         let response = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             self.api.clone().oneshot(request),
@@ -240,12 +292,13 @@ impl ChimeraMcp {
     }
 
     #[tool(
-        description = "Inspect passive network health and recent failures without sending probes.",
+        description = "Read passive network health, ranked recent failure clusters and bounded operation history. Confidence describes evidence for the observed stage, never proof of root cause.",
         annotations(read_only_hint = true)
     )]
-    async fn diagnose_network(&self) -> ResultData {
-        Ok(CallToolResult::structured(summary(
-            &self.read("/diagnostics").await?,
+    async fn diagnose_network(&self, ctx: RequestContext<RoleServer>) -> ResultData {
+        let state = self.read("/__mcp/incidents").await?;
+        let mut report = summary(
+            &state,
             &[
                 "instanceId",
                 "capturedAtMs",
@@ -253,8 +306,85 @@ impl ChimeraMcp {
                 "dnsStatus",
                 "tunStatus",
                 "attempts",
+                "clusters",
+                "configVersion",
+                "policyVersion",
+                "networkVersion",
             ],
-        )))
+        );
+        if let Some(rows) = report["clusters"].as_array_mut() {
+            for row in rows {
+                row["rankedCauses"] = super::intelligence::rank(row);
+            }
+        }
+        super::monitor::Reader::require(&ctx)?
+            .enrich(self, &mut report)
+            .await?;
+        Ok(CallToolResult::structured(report))
+    }
+
+    #[tool(
+        description = "Show recent failed attempts, closures, network changes, alerts and your unexpired operations. Give instance_id and optionally flow_id for all attempts to its target and protocol. Controller events are context only. No probes.",
+        annotations(read_only_hint = true)
+    )]
+    async fn get_incident_timeline(
+        &self,
+        Parameters(input): Parameters<super::history::Timeline>,
+        ctx: RequestContext<RoleServer>,
+    ) -> ResultData {
+        Ok(CallToolResult::structured(
+            super::monitor::Reader::require(&ctx)?
+                .history(self, input.query()?)
+                .await?,
+        ))
+    }
+
+    #[tool(
+        description = "Compare affected applications and responsive peers for one flow. Use instance_id and flow_id from recent failures. Process keys match get_flow_context. Other routes and unknown processes are separate. No probes.",
+        annotations(read_only_hint = true)
+    )]
+    async fn analyze_app_impact(
+        &self,
+        Parameters(input): Parameters<super::history::Impact>,
+        ctx: RequestContext<RoleServer>,
+    ) -> ResultData {
+        Ok(CallToolResult::structured(
+            super::monitor::Reader::require(&ctx)?
+                .history(self, input.query()?)
+                .await?,
+        ))
+    }
+
+    #[tool(
+        description = "Compare recent attempts for the same target, protocol and logical outbound. Give instance_id and before_flow_id with either an approved action_id or a later after_flow_id. No changes or probes. No retry means no evidence.",
+        annotations(read_only_hint = true)
+    )]
+    async fn compare_repair_effect(
+        &self,
+        Parameters(input): Parameters<super::history::RepairCheck>,
+        ctx: RequestContext<RoleServer>,
+    ) -> ResultData {
+        Ok(CallToolResult::structured(
+            super::monitor::Reader::require(&ctx)?
+                .history(self, input.query()?)
+                .await?,
+        ))
+    }
+
+    #[tool(
+        description = "Watch passive, redacted anomalies and get a prioritized advisory plan. Pass the previous cursor as after, wait_seconds 0..15 and policy observe, diagnose or assisted_repair. No probing or changes. On reset refresh diagnosis.",
+        annotations(read_only_hint = true)
+    )]
+    async fn watch_network(
+        &self,
+        Parameters(input): Parameters<super::monitor::Watch>,
+        ctx: RequestContext<RoleServer>,
+    ) -> ResultData {
+        Ok(CallToolResult::structured(
+            super::monitor::Reader::require(&ctx)?
+                .watch(self, input)
+                .await?,
+        ))
     }
 
     #[tool(
@@ -401,7 +531,7 @@ impl ChimeraMcp {
     }
 
     #[tool(
-        description = "Page through active connection IDs, protocols and byte counters. Live membership can change between pages.",
+        description = "Page active connections, byte counts, anonymous application and opening interface keys. Pass id and instanceId to get_flow_context. UDP associations can include multiple destinations.",
         annotations(read_only_hint = true)
     )]
     async fn list_connections(
@@ -516,14 +646,71 @@ impl ChimeraMcp {
     }
 
     #[tool(
-        description = "Explain a recorded failure with its typed evidence, confidence, later recovery and next diagnostic step. Use IDs from list_connection_failures.",
+        description = "Correlate a recorded flow with its local DNS A/AAAA results, response paths, interface, application and other attempts. Use instance and flow UUIDs. Passive only. Names require separate local consent. Unobserved means unknown.",
+        annotations(read_only_hint = true)
+    )]
+    async fn get_flow_context(
+        &self,
+        Parameters(query): Parameters<FlowQuery>,
+        ctx: RequestContext<RoleServer>,
+    ) -> ResultData {
+        let reader = super::monitor::Reader::require(&ctx)?;
+        let check = || {
+            let grant = reader.grant()?;
+            if query.include_labels && !grant.labels {
+                return Err(ErrorData::invalid_request(
+                    "Local app and interface names require separate consent. Omit include_labels for anonymous evidence.",
+                    None,
+                ));
+            }
+            Ok(())
+        };
+        check()?;
+        let input = Connection {
+            flow_id: query.flow_id,
+            instance_id: query.instance_id,
+        };
+        let flow = self.flow_evidence(&input, query.include_labels).await?;
+        check()?;
+        let mut result = summary(
+            &flow,
+            &[
+                "flowId",
+                "instanceId",
+                "networkVersion",
+                "policyVersion",
+                "configVersion",
+                "decision",
+                "attribution",
+                "context",
+            ],
+        );
+        if flow["lifecycle"].is_object() {
+            result["lifecycle"] = summary(
+                &flow["lifecycle"],
+                &[
+                    "protocol",
+                    "state",
+                    "startedAt",
+                    "closedAt",
+                    "endReason",
+                    "upload",
+                    "download",
+                ],
+            );
+        }
+        Ok(CallToolResult::structured(result))
+    }
+
+    #[tool(
+        description = "Explain a recorded failure with typed evidence, DNS and app counterexamples, recovery and next diagnostic step. Use IDs from list_connection_failures. Use get_flow_context for details.",
         annotations(read_only_hint = true)
     )]
     async fn diagnose_failure(
         &self,
         Parameters(input): Parameters<Connection>,
     ) -> ResultData {
-        let flow = self.read(&input.path()?).await?;
+        let flow = self.flow_evidence(&input, false).await?;
         Ok(CallToolResult::structured(super::insight::diagnosis(&flow)))
     }
 
@@ -534,8 +721,22 @@ impl ChimeraMcp {
     async fn recommend_backup(
         &self,
         Parameters(input): Parameters<BackupInput>,
+        ctx: RequestContext<RoleServer>,
     ) -> ResultData {
         let key = provider_key(&input.group_id)?;
+        if let Some(service) = input.service_id {
+            if input.target.is_some() {
+                return Err(ErrorData::invalid_params(
+                    "Choose service_id or target",
+                    None,
+                ));
+            }
+            return Ok(CallToolResult::structured(
+                Access::require(&ctx)?
+                    .service_backup(self, &key.to_string(), &service)
+                    .await?,
+            ));
+        }
         let query = input
             .target
             .as_deref()
@@ -548,7 +749,36 @@ impl ChimeraMcp {
     }
 
     #[tool(
-        description = "List eligible diagnostic node and manual group IDs. Repeat with group_id for its members. Requires chimera:probe. No network check yet.",
+        description = "Check a configured service over one to three nodes or up to two chain fronts. Requires explicit service consent. HEAD only, no login, no switching. Compare HTTP results separately from TLS.",
+        annotations(read_only_hint = false, destructive_hint = false)
+    )]
+    async fn check_service(
+        &self,
+        Parameters(input): Parameters<ServiceInput>,
+        ctx: RequestContext<RoleServer>,
+    ) -> ResultData {
+        let access = Access::require(&ctx)?;
+        if !(1..=3).contains(&input.node_ids.len()) {
+            return Err(ErrorData::invalid_params("Select 1 to 3 nodes", None));
+        }
+        let keys = input
+            .node_ids
+            .iter()
+            .map(|s| key(s))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(CallToolResult::structured(
+            access
+                .service(
+                    self,
+                    &input.service_id,
+                    input.chain_id.as_deref().map(key).transpose()?,
+                    &keys,
+                )
+                .await?,
+        ))
+    }
+    #[tool(
+        description = "List eligible nodes, groups, services and chains. Repeat with group_id or chain_id to see members. For chains the first node is the current front. Requires chimera:probe. No network check yet.",
         annotations(read_only_hint = true)
     )]
     async fn list_probe_options(
@@ -559,13 +789,17 @@ impl ChimeraMcp {
         let access = Access::require(&ctx)?;
         Ok(CallToolResult::structured(
             access
-                .list(self, input.group_id.as_deref().map(key).transpose()?)
+                .list(
+                    self,
+                    input.group_id.as_deref().map(key).transpose()?,
+                    input.chain_id.as_deref().map(key).transpose()?,
+                )
                 .await?,
         ))
     }
 
     #[tool(
-        description = "Run a DNS, direct and proxy TCP/TLS latency comparison against a fixed public service. Exposes the direct public IP. Requires chimera:probe. Not bandwidth or a switch.",
+        description = "Run a DNS, direct and proxy TCP/TLS latency comparison against a fixed public service. Exposes the direct public IP. Requires chimera:probe. repairAdvice uses approved rechecks in the same context. Not bandwidth or a switch.",
         annotations(read_only_hint = false, destructive_hint = false)
     )]
     async fn check_node_health(
@@ -675,6 +909,19 @@ impl ChimeraMcp {
     }
 
     #[tool(
+        description = "Generate and simulate an exact rule offline for a user-supplied host/IP and existing group name or DIRECT. Report current TCP/UDP winners and effects on controls. Never edits or probes. Use insert_rule only after reviewing a ready result.",
+        annotations(read_only_hint = true)
+    )]
+    async fn plan_rule(
+        &self,
+        Parameters(input): Parameters<super::rule_plan::Simulation>,
+    ) -> ResultData {
+        Ok(CallToolResult::structured(
+            super::rule_plan::simulate(self, input).await?,
+        ))
+    }
+
+    #[tool(
         description = "Suggest whether to review a rule for a recorded flow. Uses correlated failures and recovery. Does not edit policy or infer domains.",
         annotations(read_only_hint = true)
     )]
@@ -682,7 +929,7 @@ impl ChimeraMcp {
         &self,
         Parameters(input): Parameters<Connection>,
     ) -> ResultData {
-        let flow = self.read(&input.path()?).await?;
+        let flow = self.flow_evidence(&input, false).await?;
         Ok(CallToolResult::structured(super::insight::rule_advice(
             &flow,
         )))
@@ -761,7 +1008,7 @@ impl ChimeraMcp {
     }
 
     #[tool(
-        description = "List the last 32 local mode and IPv6 file edits. Requires chimera:operate. Use restore_version with a restorable version_id for an approved disk undo.",
+        description = "List the last 32 local mode, IPv6 and exact rule file edits. Requires chimera:operate. Use restore_version with a restorable version_id for an approved disk undo.",
         annotations(read_only_hint = true)
     )]
     async fn list_config_versions(

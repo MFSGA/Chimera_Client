@@ -3,6 +3,8 @@ use std::str::FromStr;
 use crate::{Error, session::Network};
 
 /// todo: support more rule type
+#[cfg_attr(feature = "mcp", derive(educe::Educe))]
+#[cfg_attr(feature = "mcp", educe(Hash))]
 pub enum RuleType {
     WithInterface {
         rule: Box<RuleType>,
@@ -21,6 +23,7 @@ pub enum RuleType {
         target: String,
     },
     DomainRegex {
+        #[cfg_attr(feature = "mcp", educe(Hash(method(hash_pattern))))]
         regex: regex::Regex,
         target: String,
     },
@@ -77,7 +80,23 @@ pub enum RuleType {
     },
 }
 
+#[cfg(feature = "mcp")]
+fn hash_pattern<H: std::hash::Hasher>(pattern: &regex::Regex, state: &mut H) {
+    std::hash::Hash::hash(pattern.as_str(), state);
+}
+
 impl RuleType {
+    /// Process-local comparison of the ordered, parsed rules. Never persisted
+    /// or exposed to clients. File integrity still uses the full file digest.
+    #[cfg(feature = "mcp")]
+    pub(crate) fn revision(rules: &[Self]) -> u64 {
+        use std::{
+            collections::hash_map::RandomState, hash::BuildHasher, sync::LazyLock,
+        };
+        static STATE: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+        STATE.hash_one(rules)
+    }
+
     pub fn new(
         proto: &str,
         payload: &str,
