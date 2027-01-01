@@ -23,7 +23,7 @@ use crate::{
     dns::{
         ClashResolver, Config, ResolverKind, RuleDispatch, ThreadSafeDNSClient,
         ThreadSafeDNSResolver,
-        fakeip::{self, FileStore, ThreadSafeFakeDns},
+        fakeip::{self, FakeIpStore, ThreadSafeFakeDns},
         filters::{
             DomainFilter, FallbackDomainFilter, FallbackIPFilter, GeoIPFilter,
             IPNetFilter, PendingMmdb,
@@ -985,7 +985,7 @@ impl EnhancedResolver {
                         // Keep Fake-IP mappings in the runtime cache so they
                         // survive resolver replacement during config reload.
                         // The persistence flag only controls disk mirroring.
-                        store: FileStore::with_persistence(store, cfg.store_fake_ip),
+                        store: FakeIpStore::with_persistence(store, cfg.store_fake_ip),
                     })?
                     .with_reserved_ips(cfg.tun_reserved_ips.clone())?
                     .with_fake_ip_ttl(cfg.fake_ip_ttl)
@@ -2233,7 +2233,7 @@ mod tests {
             crate::app::dns::fakeip::FakeDns::new(crate::app::dns::fakeip::Opts {
                 ipnet: "198.18.0.0/30".parse().unwrap(),
                 skipped_hostnames: None,
-                store: crate::app::dns::fakeip::FileStore::in_memory(),
+                store: crate::app::dns::fakeip::FakeIpStore::in_memory(),
             })
             .unwrap()
             .with_reuse_after(std::time::Duration::from_millis(50)),
@@ -2258,7 +2258,7 @@ mod tests {
             crate::app::dns::fakeip::FakeDns::new(crate::app::dns::fakeip::Opts {
                 ipnet: "198.18.0.0/30".parse().unwrap(),
                 skipped_hostnames: None,
-                store: crate::app::dns::fakeip::FileStore::in_memory(),
+                store: crate::app::dns::fakeip::FakeIpStore::in_memory(),
             })
             .unwrap(),
         )));
@@ -2286,7 +2286,7 @@ mod tests {
             crate::app::dns::fakeip::FakeDns::new(crate::app::dns::fakeip::Opts {
                 ipnet: "198.18.0.0/30".parse().unwrap(),
                 skipped_hostnames: None,
-                store: crate::app::dns::fakeip::FileStore::in_memory(),
+                store: crate::app::dns::fakeip::FakeIpStore::in_memory(),
             })
             .unwrap(),
         )));
@@ -2337,7 +2337,7 @@ mod tests {
             crate::app::dns::fakeip::FakeDns::new(crate::app::dns::fakeip::Opts {
                 ipnet: "198.18.0.0/30".parse().unwrap(),
                 skipped_hostnames: Some(filter),
-                store: crate::app::dns::fakeip::FileStore::in_memory(),
+                store: crate::app::dns::fakeip::FakeIpStore::in_memory(),
             })
             .unwrap(),
         )));
@@ -2367,7 +2367,7 @@ mod tests {
             crate::app::dns::fakeip::FakeDns::new(crate::app::dns::fakeip::Opts {
                 ipnet: "198.18.0.0/30".parse().unwrap(),
                 skipped_hostnames: Some(filter),
-                store: crate::app::dns::fakeip::FileStore::in_memory(),
+                store: crate::app::dns::fakeip::FakeIpStore::in_memory(),
             })
             .unwrap()
             .with_filter_mode(FakeIpFilterMode::Whitelist),

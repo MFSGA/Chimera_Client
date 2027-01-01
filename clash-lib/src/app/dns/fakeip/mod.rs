@@ -10,38 +10,14 @@ use crate::{Error, common::trie, config::def::FakeIpFilterMode};
 use tokio::sync::RwLock;
 use tracing::info;
 
-mod file_store;
-
-pub use file_store::FileStore;
+pub(crate) use crate::app::profile::fake_ip::{
+    AssignmentResult, FakeIpStore, IpFamily,
+};
 
 pub struct Opts {
     pub ipnet: ipnet::IpNet,
     pub skipped_hostnames: Option<trie::StringTrie<bool>>,
-    pub store: FileStore,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum IpFamily {
-    V4,
-    V6,
-}
-
-impl IpFamily {
-    fn of(ip: net::IpAddr) -> Self {
-        match ip {
-            net::IpAddr::V4(_) => Self::V4,
-            net::IpAddr::V6(_) => Self::V6,
-        }
-    }
-}
-
-/// Result of trying to assign one address in a Fake-IP pool.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AssignmentResult {
-    /// The address was assigned to the requested host.
-    Assigned,
-    /// The address is still occupied; `retry_at` is its next known reuse time.
-    Occupied { retry_at: Option<Instant> },
+    pub store: FakeIpStore,
 }
 
 pub type ThreadSafeFakeDns = Arc<RwLock<FakeDns>>;
@@ -54,7 +30,7 @@ pub struct FakeDns {
     skipped_hostnames: Option<trie::StringTrie<bool>>,
     filter_mode: FakeIpFilterMode,
     ipnet: ipnet::IpNet,
-    store: FileStore,
+    store: FakeIpStore,
     pool_exhaustion: Option<PoolExhaustion>,
     #[cfg(test)]
     assignment_attempts: usize,
@@ -429,13 +405,13 @@ impl FakeDns {
 mod tests {
     use std::{net, sync::Arc, time::Duration};
 
-    use super::{AssignmentResult, FakeDns, FileStore, IpFamily, Opts};
+    use super::{AssignmentResult, FakeDns, FakeIpStore, IpFamily, Opts};
     use crate::{app::profile::ThreadSafeCacheFile, common::trie};
 
     #[tokio::test]
     async fn ephemeral_pool_keeps_bidirectional_mappings() {
         let ipnet = "192.168.0.0/29".parse::<ipnet::IpNet>().unwrap();
-        let store = FileStore::in_memory();
+        let store = FakeIpStore::in_memory();
         let mut pool = FakeDns::new(Opts {
             ipnet,
             skipped_hostnames: None,
@@ -468,7 +444,7 @@ mod tests {
         let opts = || Opts {
             ipnet: "198.18.0.0/30".parse().unwrap(),
             skipped_hostnames: None,
-            store: FileStore::in_memory(),
+            store: FakeIpStore::in_memory(),
         };
 
         let configured = FakeDns::new(opts()).unwrap().with_fake_ip_ttl(29);
@@ -483,7 +459,7 @@ mod tests {
         let mut pool = FakeDns::new(Opts {
             ipnet: "192.168.0.0/29".parse().unwrap(),
             skipped_hostnames: None,
-            store: FileStore::in_memory(),
+            store: FakeIpStore::in_memory(),
         })
         .unwrap();
 
@@ -499,7 +475,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_allocates_every_usable_address_without_gateway_or_broadcast() {
-        let store = FileStore::in_memory();
+        let store = FakeIpStore::in_memory();
         let mut pool = FakeDns::new(Opts {
             ipnet: "192.168.0.0/29".parse().unwrap(),
             skipped_hostnames: None,
@@ -527,7 +503,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_30_pool_allocates_its_single_usable_address() {
-        let store = FileStore::in_memory();
+        let store = FakeIpStore::in_memory();
         let mut pool = FakeDns::new(Opts {
             ipnet: "192.168.0.0/30".parse().unwrap(),
             skipped_hostnames: None,
@@ -546,7 +522,7 @@ mod tests {
         let mut pool = FakeDns::new(Opts {
             ipnet: "192.168.0.0/29".parse().unwrap(),
             skipped_hostnames: None,
-            store: FileStore::in_memory(),
+            store: FakeIpStore::in_memory(),
         })
         .unwrap()
         .with_reserved_ips(
@@ -580,7 +556,7 @@ mod tests {
         let pool = FakeDns::new(Opts {
             ipnet: "192.168.0.0/29".parse().unwrap(),
             skipped_hostnames: None,
-            store: FileStore::new(cache),
+            store: FakeIpStore::new(cache),
         })
         .unwrap()
         .with_reserved_ips(vec!["192.168.0.2".parse().unwrap()])
@@ -607,7 +583,7 @@ mod tests {
             let result = FakeDns::new(Opts {
                 ipnet: ipnet.parse().unwrap(),
                 skipped_hostnames: None,
-                store: FileStore::in_memory(),
+                store: FakeIpStore::in_memory(),
             });
             assert!(result.is_err(), "{ipnet} must be rejected");
         }
@@ -619,7 +595,7 @@ mod tests {
             let result = FakeDns::new_v6(Opts {
                 ipnet: ipnet.parse().unwrap(),
                 skipped_hostnames: None,
-                store: FileStore::in_memory(),
+                store: FakeIpStore::in_memory(),
             });
             assert!(result.is_err(), "{ipnet} must be rejected");
         }
@@ -630,7 +606,7 @@ mod tests {
         let mut pool = FakeDns::new_v6(Opts {
             ipnet: "fd00::/126".parse().unwrap(),
             skipped_hostnames: None,
-            store: FileStore::in_memory(),
+            store: FakeIpStore::in_memory(),
         })
         .unwrap();
 
@@ -659,13 +635,13 @@ mod tests {
         let mut ipv4 = FakeDns::new(Opts {
             ipnet: "198.18.0.0/16".parse().unwrap(),
             skipped_hostnames: None,
-            store: FileStore::new(cache.clone()),
+            store: FakeIpStore::new(cache.clone()),
         })
         .unwrap();
         let mut ipv6 = FakeDns::new_v6(Opts {
             ipnet: "fd00::/96".parse().unwrap(),
             skipped_hostnames: None,
-            store: FileStore::new(cache.clone()),
+            store: FakeIpStore::new(cache.clone()),
         })
         .unwrap();
 
@@ -689,13 +665,13 @@ mod tests {
         let mut restored_ipv4 = FakeDns::new(Opts {
             ipnet: "198.18.0.0/16".parse().unwrap(),
             skipped_hostnames: None,
-            store: FileStore::new(cache.clone()),
+            store: FakeIpStore::new(cache.clone()),
         })
         .unwrap();
         let mut restored_ipv6 = FakeDns::new_v6(Opts {
             ipnet: "fd00::/96".parse().unwrap(),
             skipped_hostnames: None,
-            store: FileStore::new(cache.clone()),
+            store: FakeIpStore::new(cache.clone()),
         })
         .unwrap();
 
@@ -711,7 +687,7 @@ mod tests {
         let mut changed_ipv4_range = FakeDns::new(Opts {
             ipnet: "198.19.0.0/16".parse().unwrap(),
             skipped_hostnames: None,
-            store: FileStore::new(cache.clone()),
+            store: FakeIpStore::new(cache.clone()),
         })
         .unwrap();
         assert_eq!(
@@ -727,7 +703,7 @@ mod tests {
 
     #[tokio::test]
     async fn full_pool_recycles_the_oldest_mapping_and_keeps_newer_mappings() {
-        let store = FileStore::in_memory();
+        let store = FakeIpStore::in_memory();
 
         let ipnet = "192.168.0.0/29".parse::<ipnet::IpNet>().unwrap();
         let mut pool = FakeDns::new(Opts {
@@ -766,7 +742,7 @@ mod tests {
         let mut pool = FakeDns::new(Opts {
             ipnet: "198.18.0.0/30".parse().unwrap(),
             skipped_hostnames: None,
-            store: FileStore::in_memory(),
+            store: FakeIpStore::in_memory(),
         })
         .unwrap()
         .with_reuse_after(Duration::from_millis(40));
@@ -793,7 +769,7 @@ mod tests {
         let mut pool = FakeDns::new(Opts {
             ipnet: "198.18.0.0/29".parse().unwrap(),
             skipped_hostnames: None,
-            store: FileStore::in_memory(),
+            store: FakeIpStore::in_memory(),
         })
         .unwrap()
         .with_reuse_after(Duration::ZERO);
@@ -819,7 +795,7 @@ mod tests {
 
     #[tokio::test]
     async fn full_fake_ip_pool_skips_rescans_until_a_lease_expires() {
-        let store = FileStore::in_memory();
+        let store = FakeIpStore::in_memory();
         let mut pool = FakeDns::new(Opts {
             ipnet: "198.18.0.0/30".parse().unwrap(),
             skipped_hostnames: None,
@@ -861,14 +837,14 @@ mod tests {
         let mut active_pool = FakeDns::new(Opts {
             ipnet,
             skipped_hostnames: None,
-            store: FileStore::with_persistence(cache.clone(), false),
+            store: FakeIpStore::with_persistence(cache.clone(), false),
         })
         .unwrap()
         .with_reuse_after(Duration::from_secs(60));
         let reload_candidate = FakeDns::new(Opts {
             ipnet,
             skipped_hostnames: None,
-            store: FileStore::with_persistence(reload_cache, false),
+            store: FakeIpStore::with_persistence(reload_cache, false),
         })
         .unwrap()
         .with_reuse_after(Duration::from_secs(60));
@@ -900,7 +876,7 @@ mod tests {
         let mut pool = FakeDns::new(Opts {
             ipnet: "198.18.0.0/30".parse().unwrap(),
             skipped_hostnames: None,
-            store: FileStore::in_memory(),
+            store: FakeIpStore::in_memory(),
         })
         .unwrap()
         .with_reuse_after(Duration::from_millis(70));
@@ -926,7 +902,7 @@ mod tests {
         let mut first = FakeDns::new(Opts {
             ipnet: "198.18.0.0/30".parse().unwrap(),
             skipped_hostnames: None,
-            store: FileStore::new(cache.clone()),
+            store: FakeIpStore::new(cache.clone()),
         })
         .unwrap()
         .with_reuse_after(Duration::from_millis(50));
@@ -936,7 +912,7 @@ mod tests {
         let mut reloaded = FakeDns::new(Opts {
             ipnet: "198.18.0.0/30".parse().unwrap(),
             skipped_hostnames: None,
-            store: FileStore::new(cache),
+            store: FakeIpStore::new(cache),
         })
         .unwrap()
         .with_reuse_after(Duration::from_millis(50));
@@ -958,10 +934,10 @@ mod tests {
             path.to_str().unwrap(),
             false,
         );
-        check_shorter_renewal(FileStore::new(cache)).await;
+        check_shorter_renewal(FakeIpStore::new(cache)).await;
     }
 
-    async fn check_shorter_renewal(store: FileStore) {
+    async fn check_shorter_renewal(store: FakeIpStore) {
         let ip = "198.18.0.2".parse().unwrap();
         let short = Duration::from_millis(20);
         assert!(matches!(
@@ -993,7 +969,7 @@ mod tests {
 
     #[tokio::test]
     async fn shorter_renewal_does_not_shorten_existing_ip_lease() {
-        check_shorter_renewal(FileStore::in_memory()).await;
+        check_shorter_renewal(FakeIpStore::in_memory()).await;
     }
 
     #[tokio::test]
@@ -1012,7 +988,7 @@ mod tests {
         let mut pool = FakeDns::new(Opts {
             ipnet: "198.18.0.0/30".parse().unwrap(),
             skipped_hostnames: None,
-            store: FileStore::new(cache),
+            store: FakeIpStore::new(cache),
         })
         .unwrap()
         .with_reuse_after(Duration::from_millis(40));
@@ -1033,7 +1009,7 @@ mod tests {
 
     #[tokio::test]
     async fn reassigning_host_removes_old_ip_mapping() {
-        let store = FileStore::in_memory();
+        let store = FakeIpStore::in_memory();
         let first: net::IpAddr = "198.18.0.2".parse().unwrap();
         let second: net::IpAddr = "198.18.0.3".parse().unwrap();
 
@@ -1053,7 +1029,7 @@ mod tests {
 
     #[tokio::test]
     async fn reassigning_ip_removes_old_host_mapping() {
-        let store = FileStore::in_memory();
+        let store = FakeIpStore::in_memory();
         let ip: net::IpAddr = "198.18.0.2".parse().unwrap();
 
         store.put_by_ip(ip, "old.example").await;
@@ -1076,7 +1052,7 @@ mod tests {
             false,
         );
         let ip: net::IpAddr = "198.18.0.2".parse().unwrap();
-        let store = FileStore::new(cache.clone());
+        let store = FakeIpStore::new(cache.clone());
 
         store.put_by_ip(ip, "old.example").await;
         store.put_by_ip(ip, "new.example").await;
@@ -1098,7 +1074,7 @@ mod tests {
         );
         let old_ip: net::IpAddr = "198.18.0.2".parse().unwrap();
         let new_ip: net::IpAddr = "198.18.0.3".parse().unwrap();
-        let store = FileStore::new(cache.clone());
+        let store = FakeIpStore::new(cache.clone());
 
         store.put_by_ip(old_ip, "example.com").await;
         store.put_by_ip(new_ip, "example.com").await;
@@ -1125,13 +1101,13 @@ mod tests {
         );
         let ip: net::IpAddr = "198.18.0.2".parse().unwrap();
         assert_eq!(
-            cache.get_fake_host_by_ip("198.18.0.2").await.as_deref(),
+            cache.get_fake_ip("198.18.0.2").await.as_deref(),
             Some("stale.example")
         );
         let pool = FakeDns::new(Opts {
             ipnet: "198.18.0.0/16".parse().unwrap(),
             skipped_hostnames: None,
-            store: FileStore::new(cache),
+            store: FakeIpStore::new(cache),
         })
         .unwrap();
 
@@ -1148,7 +1124,7 @@ mod tests {
         );
         let numeric_host_ip: net::IpAddr = "198.18.0.2".parse().unwrap();
         let colliding_cache_key: net::IpAddr = "198.18.0.3".parse().unwrap();
-        let store = FileStore::new(cache);
+        let store = FakeIpStore::new(cache);
 
         store.put_by_ip(numeric_host_ip, "198.18.0.3").await;
         store.put_by_ip(colliding_cache_key, "other.example").await;
@@ -1171,7 +1147,7 @@ mod tests {
         let pool = FakeDns::new(Opts {
             ipnet: "192.168.0.0/30".parse().unwrap(),
             skipped_hostnames: Some(patterns),
-            store: FileStore::in_memory(),
+            store: FakeIpStore::in_memory(),
         })
         .unwrap()
         .with_filter_mode(FakeIpFilterMode::Whitelist);
@@ -1184,7 +1160,7 @@ mod tests {
         let empty = FakeDns::new(Opts {
             ipnet: "192.168.0.0/30".parse().unwrap(),
             skipped_hostnames: None,
-            store: FileStore::in_memory(),
+            store: FakeIpStore::in_memory(),
         })
         .unwrap()
         .with_filter_mode(FakeIpFilterMode::Whitelist);
@@ -1196,7 +1172,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_pool_skip() {
-        let store = FileStore::in_memory();
+        let store = FakeIpStore::in_memory();
 
         let ipnet = "192.168.0.0/30".parse::<ipnet::IpNet>().unwrap();
         let mut tree = trie::StringTrie::new();
@@ -1227,7 +1203,7 @@ mod tests {
         let mut pool = FakeDns::new(Opts {
             ipnet: "192.168.0.0/29".parse().unwrap(),
             skipped_hostnames: None,
-            store: FileStore::new(cache),
+            store: FakeIpStore::new(cache),
         })
         .unwrap();
 
@@ -1248,7 +1224,7 @@ mod tests {
             FakeDns::new(Opts {
                 ipnet: "192.168.0.0/24".parse().unwrap(),
                 skipped_hostnames: None,
-                store: FileStore::with_persistence(cache.clone(), false),
+                store: FakeIpStore::with_persistence(cache.clone(), false),
             })
             .unwrap()
         };
@@ -1269,7 +1245,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_is_fake_ip_excludes_broadcast_and_unallocated() {
-        let store = FileStore::in_memory();
+        let store = FakeIpStore::in_memory();
 
         // Use 198.18.0.0/16 (the default fake-ip-range) to mirror the real
         // production setup described in the bug report, where the TUN gateway

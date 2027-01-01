@@ -1,4 +1,5 @@
-use crate::app::dns::fakeip::AssignmentResult;
+pub(crate) mod fake_ip;
+use fake_ip::{AssignmentResult, IpFamily, host_key as fake_ip_host_key};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -21,10 +22,11 @@ struct Db {
     smart_policy_priority: HashMap<String, String>,
 }
 
-#[derive(Clone, Copy)]
-struct FakeIpWriteMode {
-    persistent: bool,
-    clear_stale: bool,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FakeIpWriteMode {
+    MemoryOnly,
+    Persist,
+    ClearStale,
 }
 
 #[derive(Clone)]
@@ -108,6 +110,11 @@ impl ThreadSafeCacheFile {
         }
     }
 
+    fn invalidate_fake_ip_exhaustion(&self) {
+        self.fake_ip_availability_generation
+            .fetch_add(1, Ordering::AcqRel);
+    }
+
     pub(crate) fn fake_ip_availability_generation(&self) -> u64 {
         self.fake_ip_availability_generation.load(Ordering::Acquire)
     }
@@ -130,16 +137,14 @@ impl ThreadSafeCacheFile {
         self.persisted_fake_ip_state_loaded.load(Ordering::Acquire)
     }
 
-    pub(crate) fn fake_ip_write_mode(
-        &self,
-        requested_persistent: bool,
-    ) -> (bool, bool) {
+    fn fake_ip_write_mode(&self, requested: bool) -> FakeIpWriteMode {
         let active = self.runtime_active.load(Ordering::Acquire);
-        let persistence_enabled = self.fake_ip_persistence_enabled();
-        (
-            active && requested_persistent && persistence_enabled,
-            active && !persistence_enabled,
-        )
+        let enabled = self.fake_ip_persistence_enabled();
+        match (active, enabled, requested) {
+            (true, true, true) => FakeIpWriteMode::Persist,
+            (true, false, _) => FakeIpWriteMode::ClearStale,
+            _ => FakeIpWriteMode::MemoryOnly,
+        }
     }
 
     fn configure_flush(&self, store_fake_ip: bool) {
@@ -211,24 +216,7 @@ impl ThreadSafeCacheFile {
     ) {
         let mut store = self.store.write().await;
         store.set_fake_ip_mapping(ip, host_key, host, ipv6);
-        self.fake_ip_availability_generation
-            .fetch_add(1, Ordering::AcqRel);
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn set_fake_ip_mapping_with_persistence(
-        &self,
-        ip: &str,
-        host_key: &str,
-        host: &str,
-        ipv6: bool,
-        persistent: bool,
-    ) {
-        let (persist, clear_stale) = self.fake_ip_write_mode(persistent);
-        let mut store = self.store.write().await;
-        store.set_fake_ip_mapping_in(ip, host_key, host, ipv6, persist, clear_stale);
-        self.fake_ip_availability_generation
-            .fetch_add(1, Ordering::AcqRel);
+        self.invalidate_fake_ip_exhaustion();
     }
 
     pub async fn set_host_to_ip(&self, host: &str, ip: &str) {
@@ -239,130 +227,24 @@ impl ThreadSafeCacheFile {
         self.store.read().await.get_fake_ip(ip_or_host)
     }
 
-    pub(crate) async fn get_fake_ip_by_host_key(
-        &self,
-        host_key: &str,
-    ) -> Option<String> {
-        self.store
-            .read()
-            .await
-            .fake_ip_host_to_ip
-            .get(host_key)
-            .cloned()
-    }
-
-    pub(crate) async fn unexpired_fake_ip_mappings(
-        &self,
-        include_unloaded_persisted: bool,
-    ) -> Vec<IpAddr> {
-        self.store
-            .read()
-            .await
-            .unexpired_fake_ip_mappings(include_unloaded_persisted)
-    }
-
-    pub(crate) async fn get_fake_ip_by_host_and_renew_lease(
-        &self,
-        host_key: &str,
-        host: &str,
-        ipv6: bool,
-        persistent: bool,
-        lease_duration: Duration,
-    ) -> Option<String> {
-        let (persist, _) = self.fake_ip_write_mode(persistent);
-        self.store
-            .write()
-            .await
-            .get_fake_ip_by_host_and_renew_lease(
-                host_key,
-                host,
-                ipv6,
-                persist,
-                lease_duration,
-            )
-            .map(|ip| ip.to_string())
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn try_assign_fake_ip(
-        &self,
-        ip: &str,
-        host_key: &str,
-        host: &str,
-        ipv6: bool,
-        persistent: bool,
-        lease_duration: Duration,
-    ) -> bool {
-        matches!(
-            self.try_assign_fake_ip_with_retry_at(
-                ip,
-                host_key,
-                host,
-                ipv6,
-                persistent,
-                lease_duration,
-            )
-            .await,
-            AssignmentResult::Assigned
-        )
-    }
-
-    pub(crate) async fn try_assign_fake_ip_with_retry_at(
-        &self,
-        ip: &str,
-        host_key: &str,
-        host: &str,
-        ipv6: bool,
-        persistent: bool,
-        lease_duration: Duration,
-    ) -> AssignmentResult {
-        let (persist, clear_stale) = self.fake_ip_write_mode(persistent);
-        let mut store = self.store.write().await;
-        let result = store.try_assign_fake_ip_with_retry_at(
-            ip,
-            host_key,
-            host,
-            ipv6,
-            FakeIpWriteMode {
-                persistent: persist,
-                clear_stale,
-            },
-            lease_duration,
-        );
-        if matches!(result, AssignmentResult::Assigned) {
-            self.fake_ip_availability_generation
-                .fetch_add(1, Ordering::AcqRel);
-        }
-        result
-    }
-
-    pub(crate) async fn get_fake_host_by_ip(&self, ip: &str) -> Option<String> {
-        self.store.read().await.fake_ip_ip_to_host.get(ip).cloned()
-    }
-
     pub async fn delete_fake_ip_by_host(&self, host: &str) {
         let mut store = self.store.write().await;
         store.delete_fake_ip_by_host(host);
-        self.fake_ip_availability_generation
-            .fetch_add(1, Ordering::AcqRel);
+        self.invalidate_fake_ip_exhaustion();
     }
 
     pub async fn delete_fake_ip_by_host_family(
         &self,
         host: &str,
         ipv6: bool,
-        persistent: bool,
+        _persistent: bool,
     ) {
+        // Even a volatile owner must clear conflicting disk entries. A
+        // candidate must leave the previous owner's disk state alone.
         let active = self.runtime_active.load(Ordering::Acquire);
         let mut store = self.store.write().await;
-        store.delete_fake_ip_by_host_family(
-            host,
-            ipv6,
-            active && persistent && self.fake_ip_persistence_enabled(),
-            active,
-        );
-        self.fake_ip_availability_generation
-            .fetch_add(1, Ordering::AcqRel);
+        store.delete_fake_ip_by_host_family(host, ipv6, active);
+        self.invalidate_fake_ip_exhaustion();
     }
 }
 
@@ -396,39 +278,28 @@ impl CacheFile {
             }
         };
 
+        if !load_persisted_fake_ips {
+            return Self {
+                db,
+                ..Self::default()
+            };
+        }
         let wall_now = wall_clock_millis();
         let monotonic_now = Instant::now();
-        let fake_ip_ip_to_host = if load_persisted_fake_ips {
-            db.ip_to_host.clone()
-        } else {
-            HashMap::new()
-        };
-        let fake_ip_host_to_ip = if load_persisted_fake_ips {
-            db.host_to_ip.clone()
-        } else {
-            HashMap::new()
-        };
-        let fake_ip_leases = if load_persisted_fake_ips {
-            db.fake_ip_lease_until_ms
-                .iter()
-                .map(|(ip, expires_at_ms)| {
-                    let remaining_ms = expires_at_ms.saturating_sub(wall_now);
-                    (
-                        ip.clone(),
-                        monotonic_now
-                            .checked_add(Duration::from_millis(remaining_ms)),
-                    )
-                })
-                .collect()
-        } else {
-            HashMap::new()
-        };
-
+        let fake_ip_leases = db
+            .fake_ip_lease_until_ms
+            .iter()
+            .map(|(ip, deadline)| {
+                let remaining =
+                    Duration::from_millis(deadline.saturating_sub(wall_now));
+                (ip.clone(), monotonic_now.checked_add(remaining))
+            })
+            .collect();
         Self {
-            db,
-            fake_ip_ip_to_host,
-            fake_ip_host_to_ip,
+            fake_ip_ip_to_host: db.ip_to_host.clone(),
+            fake_ip_host_to_ip: db.host_to_ip.clone(),
             fake_ip_leases,
+            db,
         }
     }
 
@@ -449,64 +320,56 @@ impl CacheFile {
         host: &str,
         ipv6: bool,
     ) {
-        self.set_fake_ip_mapping_in(ip, host_key, host, ipv6, true, false);
+        self.set_fake_ip_mapping_in(
+            ip,
+            host_key,
+            host,
+            ipv6,
+            FakeIpWriteMode::Persist,
+        );
     }
 
-    fn fake_ip_maps(&self) -> (&HashMap<String, String>, &HashMap<String, String>) {
-        (&self.fake_ip_ip_to_host, &self.fake_ip_host_to_ip)
+    fn address_for(&self, host: &str, family: IpFamily) -> Option<IpAddr> {
+        let key = fake_ip_host_key(host, family == IpFamily::V6);
+        let ip = self.fake_ip_host_to_ip.get(&key)?.parse().ok()?;
+        (IpFamily::of(ip) == family).then_some(ip)
     }
 
     fn unexpired_fake_ip_mappings(
         &self,
         include_unloaded_persisted: bool,
     ) -> Vec<IpAddr> {
+        // Only a consistent forward/reverse pair can reserve an address.
+        let checked = |ip: &str, host: &str, forward: &HashMap<String, String>| {
+            let address = ip.parse::<IpAddr>().ok()?;
+            let key = fake_ip_host_key(host, address.is_ipv6());
+            (forward.get(&key)? == ip).then_some(address)
+        };
         let now = Instant::now();
-        let mut mappings: Vec<_> = self
-            .fake_ip_ip_to_host
-            .iter()
-            .filter_map(|(ip, host)| {
-                let address = ip.parse::<IpAddr>().ok()?;
-                let host_key = if address.is_ipv6() {
-                    format!("::chimera-fake-ip-v6::{host}")
-                } else {
-                    host.clone()
-                };
-                let mapping_is_consistent = self
-                    .fake_ip_host_to_ip
-                    .get(&host_key)
-                    .is_some_and(|mapped_ip| mapped_ip == ip);
-                let lease_is_active = match self.fake_ip_leases.get(ip).copied() {
-                    Some(Some(expires_at)) => expires_at > now,
-                    Some(None) | None => true,
-                };
-                (mapping_is_consistent && lease_is_active).then_some(address)
-            })
-            .collect();
-
+        let mut live = Vec::new();
+        for (ip, host) in &self.fake_ip_ip_to_host {
+            // Unknown legacy deadlines stay protected.
+            if matches!(self.fake_ip_leases.get(ip), Some(Some(expiry)) if *expiry <= now)
+            {
+                continue;
+            }
+            live.extend(checked(ip, host, &self.fake_ip_host_to_ip));
+        }
         if include_unloaded_persisted {
             let wall_now = wall_clock_millis();
-            mappings.extend(self.db.ip_to_host.iter().filter_map(|(ip, host)| {
-                let address = ip.parse::<IpAddr>().ok()?;
-                let host_key = if address.is_ipv6() {
-                    format!("::chimera-fake-ip-v6::{host}")
-                } else {
-                    host.clone()
-                };
-                let mapping_is_consistent = self
-                    .db
-                    .host_to_ip
-                    .get(&host_key)
-                    .is_some_and(|mapped_ip| mapped_ip == ip);
-                let lease_is_active = self
+            for (ip, host) in &self.db.ip_to_host {
+                if self
                     .db
                     .fake_ip_lease_until_ms
                     .get(ip)
-                    .is_none_or(|expires_at_ms| *expires_at_ms > wall_now);
-                (mapping_is_consistent && lease_is_active).then_some(address)
-            }));
+                    .is_some_and(|end| *end <= wall_now)
+                {
+                    continue;
+                }
+                live.extend(checked(ip, host, &self.db.host_to_ip));
+            }
         }
-
-        mappings
+        live
     }
 
     fn set_fake_ip_mapping_in(
@@ -515,8 +378,7 @@ impl CacheFile {
         host_key: &str,
         host: &str,
         ipv6: bool,
-        persistent: bool,
-        clear_stale: bool,
+        mode: FakeIpWriteMode,
     ) {
         Self::update_fake_ip_mapping(
             ip,
@@ -526,23 +388,23 @@ impl CacheFile {
             &mut self.fake_ip_ip_to_host,
             &mut self.fake_ip_host_to_ip,
         );
-        if persistent {
-            Self::update_fake_ip_mapping(
+        match mode {
+            FakeIpWriteMode::MemoryOnly => (),
+            FakeIpWriteMode::Persist => Self::update_fake_ip_mapping(
                 ip,
                 host_key,
                 host,
                 ipv6,
                 &mut self.db.ip_to_host,
                 &mut self.db.host_to_ip,
-            );
-        } else if clear_stale {
-            Self::remove_fake_ip_mapping_conflicts(
+            ),
+            FakeIpWriteMode::ClearStale => Self::remove_fake_ip_mapping_conflicts(
                 ip,
                 host_key,
                 host,
                 &mut self.db.ip_to_host,
                 &mut self.db.host_to_ip,
-            );
+            ),
         }
     }
 
@@ -564,30 +426,21 @@ impl CacheFile {
     }
 
     fn persist_fake_ip_state(&mut self) {
-        let mappings: Vec<_> = self
-            .fake_ip_host_to_ip
-            .iter()
-            .filter_map(|(host_key, ip)| {
-                let host = self.fake_ip_ip_to_host.get(ip)?;
-                let address = ip.parse::<IpAddr>().ok()?;
-                (address.is_ipv6() == host_key.starts_with("::chimera-fake-ip-v6::"))
-                    .then(|| {
-                        (
-                            ip.clone(),
-                            host_key.clone(),
-                            host.clone(),
-                            address.is_ipv6(),
-                        )
-                    })
-            })
-            .collect();
-
-        for (ip, host_key, host, ipv6) in mappings {
+        for (key, ip) in &self.fake_ip_host_to_ip {
+            let Some(host) = self.fake_ip_ip_to_host.get(ip) else {
+                continue;
+            };
+            let Ok(address) = ip.parse::<IpAddr>() else {
+                continue;
+            };
+            if *key != fake_ip_host_key(host, address.is_ipv6()) {
+                continue;
+            }
             Self::update_fake_ip_mapping(
-                &ip,
-                &host_key,
-                &host,
-                ipv6,
+                ip,
+                key,
+                host,
+                address.is_ipv6(),
                 &mut self.db.ip_to_host,
                 &mut self.db.host_to_ip,
             );
@@ -625,11 +478,7 @@ impl CacheFile {
         if let Some(previous_host) = ip_to_host.remove(ip)
             && previous_host != host
         {
-            let previous_host_key = if ipv6 {
-                format!("::chimera-fake-ip-v6::{previous_host}")
-            } else {
-                previous_host
-            };
+            let previous_host_key = fake_ip_host_key(&previous_host, ipv6);
             if host_to_ip
                 .get(&previous_host_key)
                 .is_some_and(|previous_ip| previous_ip == ip)
@@ -653,15 +502,9 @@ impl CacheFile {
     }
 
     pub fn set_host_to_ip(&mut self, host: &str, ip: &str) {
-        self.set_host_to_ip_in(host, ip, true);
-    }
-
-    fn set_host_to_ip_in(&mut self, host: &str, ip: &str, persistent: bool) {
         self.fake_ip_host_to_ip
-            .insert(host.to_string(), ip.to_string());
-        if persistent {
-            self.db.host_to_ip.insert(host.to_string(), ip.to_string());
-        }
+            .insert(host.to_owned(), ip.to_owned());
+        self.db.host_to_ip.insert(host.to_owned(), ip.to_owned());
     }
 
     pub fn get_fake_ip(&self, ip_or_host: &str) -> Option<String> {
@@ -672,52 +515,22 @@ impl CacheFile {
             .cloned()
     }
 
-    fn get_fake_ip_by_host_and_renew_lease(
+    fn try_assign_fake_ip(
         &mut self,
-        host_key: &str,
+        ip: IpAddr,
         host: &str,
-        ipv6: bool,
-        persistent: bool,
-        lease_duration: Duration,
-    ) -> Option<IpAddr> {
-        let (ip_to_host, host_to_ip) = self.fake_ip_maps();
-        let ip = host_to_ip.get(host_key)?.parse::<IpAddr>().ok()?;
-        if ip.is_ipv6() != ipv6
-            || ip_to_host.get(&ip.to_string()).map(String::as_str) != Some(host)
-        {
-            return None;
-        }
-        self.renew_fake_ip_lease(&ip.to_string(), lease_duration, persistent);
-        Some(ip)
-    }
-
-    fn try_assign_fake_ip_with_retry_at(
-        &mut self,
-        ip: &str,
-        host_key: &str,
-        host: &str,
-        ipv6: bool,
         write_mode: FakeIpWriteMode,
         lease_duration: Duration,
     ) -> AssignmentResult {
-        let parsed_ip = match ip.parse::<IpAddr>() {
-            Ok(parsed_ip) if parsed_ip.is_ipv6() == ipv6 => parsed_ip,
-            _ => return AssignmentResult::Occupied { retry_at: None },
-        };
-        let ip_key = parsed_ip.to_string();
-        let (ip_to_host, host_to_ip) = self.fake_ip_maps();
-        let current_host = ip_to_host.get(&ip_key).cloned();
-        let current_ip = host_to_ip
-            .get(host_key)
-            .and_then(|value| value.parse::<IpAddr>().ok());
-
-        if current_host.as_deref() == Some(host) && current_ip == Some(parsed_ip) {
-            self.renew_fake_ip_lease(&ip_key, lease_duration, write_mode.persistent);
+        let ip_key = ip.to_string();
+        let current_host = self.fake_ip_ip_to_host.get(&ip_key);
+        let current_ip = self.address_for(host, IpFamily::of(ip));
+        if current_host.is_some_and(|h| h == host) && current_ip == Some(ip) {
+            self.renew_fake_ip_lease(&ip_key, lease_duration, write_mode);
             return AssignmentResult::Assigned;
         }
 
-        let ip_is_referenced =
-            current_host.is_some() || current_ip == Some(parsed_ip);
+        let ip_is_referenced = current_host.is_some() || current_ip == Some(ip);
         let now = Instant::now();
         match self.fake_ip_leases.get(&ip_key).copied() {
             Some(None) => {
@@ -729,11 +542,8 @@ impl CacheFile {
                 };
             }
             None if ip_is_referenced => {
-                let retry_at = self.renew_fake_ip_lease(
-                    &ip_key,
-                    lease_duration,
-                    write_mode.persistent,
-                );
+                let retry_at =
+                    self.renew_fake_ip_lease(&ip_key, lease_duration, write_mode);
                 return AssignmentResult::Occupied { retry_at };
             }
             _ => {}
@@ -741,13 +551,12 @@ impl CacheFile {
 
         self.set_fake_ip_mapping_in(
             &ip_key,
-            host_key,
+            &fake_ip_host_key(host, ip.is_ipv6()),
             host,
-            ipv6,
-            write_mode.persistent,
-            write_mode.clear_stale,
+            ip.is_ipv6(),
+            write_mode,
         );
-        self.renew_fake_ip_lease(&ip_key, lease_duration, write_mode.persistent);
+        self.renew_fake_ip_lease(&ip_key, lease_duration, write_mode);
         AssignmentResult::Assigned
     }
 
@@ -755,7 +564,7 @@ impl CacheFile {
         &mut self,
         ip: &str,
         lease_duration: Duration,
-        persistent: bool,
+        mode: FakeIpWriteMode,
     ) -> Option<Instant> {
         let now = Instant::now();
         let requested_monotonic_deadline = now.checked_add(lease_duration);
@@ -768,7 +577,7 @@ impl CacheFile {
         };
         self.fake_ip_leases
             .insert(ip.to_owned(), monotonic_deadline);
-        if persistent {
+        if mode == FakeIpWriteMode::Persist {
             let lease_ms =
                 u64::try_from(lease_duration.as_millis()).unwrap_or(u64::MAX);
             let requested_wall_deadline =
@@ -788,22 +597,17 @@ impl CacheFile {
     }
 
     pub fn delete_fake_ip_by_host(&mut self, host: &str) {
-        self.delete_fake_ip_by_host_family(host, false, true, true);
-        self.delete_fake_ip_by_host_family(host, true, true, true);
+        self.delete_fake_ip_by_host_family(host, false, true);
+        self.delete_fake_ip_by_host_family(host, true, true);
     }
 
     pub fn delete_fake_ip_by_host_family(
         &mut self,
         host: &str,
         ipv6: bool,
-        persistent: bool,
         active: bool,
     ) {
-        let host_key = if ipv6 {
-            format!("::chimera-fake-ip-v6::{host}")
-        } else {
-            host.to_owned()
-        };
+        let host_key = fake_ip_host_key(host, ipv6);
 
         Self::delete_fake_ip_mapping(
             &host_key,
@@ -812,7 +616,7 @@ impl CacheFile {
             &mut self.fake_ip_ip_to_host,
             &mut self.fake_ip_host_to_ip,
         );
-        if persistent || active {
+        if active {
             Self::delete_fake_ip_mapping(
                 &host_key,
                 host,
@@ -837,22 +641,14 @@ impl CacheFile {
             ip_to_host.remove(ip);
         }
 
-        let stale_ips: Vec<_> = ip_to_host
-            .iter()
-            .filter(|(ip, mapped_host)| {
-                mapped_host.as_str() == host
-                    && ip
-                        .parse::<IpAddr>()
-                        .is_ok_and(|address| address.is_ipv6() == ipv6)
-            })
-            .map(|(ip, _)| ip.clone())
-            .collect();
-        for ip in stale_ips {
-            ip_to_host.remove(&ip);
-            if host_to_ip.get(host_key).map(String::as_str) == Some(ip.as_str()) {
-                host_to_ip.remove(host_key);
-            }
-        }
+        // The forward entry has already been removed. Also drop any
+        // orphaned reverse entries for this host in the same family.
+        ip_to_host.retain(|ip, mapped_host| {
+            mapped_host != host
+                || !ip
+                    .parse::<IpAddr>()
+                    .is_ok_and(|address| address.is_ipv6() == ipv6)
+        });
     }
 }
 
@@ -865,7 +661,31 @@ fn wall_clock_millis() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use super::fake_ip::FakeIpStore;
     use super::*;
+
+    #[test]
+    fn enabling_persistence_only_copies_consistent_mapping_pairs() {
+        let mut cache = CacheFile::default();
+        let ip = "198.18.0.2";
+        cache
+            .fake_ip_ip_to_host
+            .insert(ip.into(), "owner.example".into());
+        cache
+            .fake_ip_host_to_ip
+            .insert("stale.example".into(), ip.into());
+        cache.persist_fake_ip_state();
+        assert!(cache.db.host_to_ip.is_empty());
+        assert!(cache.db.ip_to_host.is_empty());
+
+        cache
+            .fake_ip_host_to_ip
+            .insert("owner.example".into(), ip.into());
+        cache.persist_fake_ip_state();
+        assert_eq!(cache.db.ip_to_host[ip], "owner.example");
+        assert_eq!(cache.db.host_to_ip["owner.example"], ip);
+        assert!(!cache.db.host_to_ip.contains_key("stale.example"));
+    }
 
     #[tokio::test(start_paused = true)]
     async fn fake_ip_only_flushes_at_startup_and_after_reload() {
@@ -878,17 +698,16 @@ mod tests {
                 false,
                 !reload,
             );
-            assert!(
-                cache
-                    .try_assign_fake_ip(
-                        "198.18.0.2",
+            let store = FakeIpStore::with_persistence(cache.clone(), !reload);
+            assert_eq!(
+                store
+                    .try_assign(
+                        "198.18.0.2".parse().unwrap(),
                         "a.example",
-                        "a.example",
-                        false,
-                        !reload,
-                        Duration::from_secs(60),
+                        Duration::from_secs(60)
                     )
-                    .await
+                    .await,
+                AssignmentResult::Assigned
             );
             let active = if reload {
                 let candidate = cache.for_reload_candidate(false);
@@ -1004,18 +823,13 @@ mod tests {
             original_path.to_str().expect("cache path must be utf-8"),
             false,
         );
-        let ip = "198.18.0.2";
-        assert!(
-            original
-                .try_assign_fake_ip(
-                    ip,
-                    "first.example",
-                    "first.example",
-                    false,
-                    true,
-                    Duration::from_secs(30),
-                )
-                .await
+        let ip = "198.18.0.2".parse().unwrap();
+        let store = FakeIpStore::new(original.clone());
+        assert_eq!(
+            store
+                .try_assign(ip, "first.example", Duration::from_secs(30))
+                .await,
+            AssignmentResult::Assigned
         );
 
         let serialized = {
@@ -1029,21 +843,18 @@ mod tests {
             false,
         );
 
+        let restored = FakeIpStore::new(restored);
         assert!(
-            !restored
-                .try_assign_fake_ip(
-                    ip,
-                    "second.example",
-                    "second.example",
-                    false,
-                    true,
-                    Duration::from_secs(30),
-                )
-                .await,
+            matches!(
+                restored
+                    .try_assign(ip, "second.example", Duration::from_secs(30))
+                    .await,
+                AssignmentResult::Occupied { retry_at: Some(_) }
+            ),
             "restart must preserve an unexpired fake-IP lease"
         );
         assert_eq!(
-            restored.get_fake_host_by_ip(ip).await.as_deref(),
+            restored.get_by_ip(ip).await.as_deref(),
             Some("first.example")
         );
     }
@@ -1064,15 +875,8 @@ mod tests {
         assert_eq!(cache.get_fake_ip(ip).await.as_deref(), Some("old.example"));
 
         cache.activate_reload_candidate(false).await;
-        cache
-            .set_fake_ip_mapping_with_persistence(
-                ip,
-                "new.example",
-                "new.example",
-                false,
-                false,
-            )
-            .await;
+        let store = FakeIpStore::with_persistence(cache.clone(), false);
+        store.put_by_ip(ip.parse().unwrap(), "new.example").await;
 
         assert_eq!(
             cache.get_fake_ip(ip).await,
@@ -1085,7 +889,7 @@ mod tests {
             "the old persistent owner must not survive an IP reassignment"
         );
         assert_eq!(
-            cache.get_fake_host_by_ip(ip).await.as_deref(),
+            store.get_by_ip(ip.parse().unwrap()).await.as_deref(),
             Some("new.example"),
             "the active volatile mapping must remain available in memory"
         );
@@ -1106,27 +910,23 @@ mod tests {
             false,
         );
 
+        let store = FakeIpStore::with_persistence(cache, false);
+        let ip = "198.18.0.2".parse().unwrap();
         assert_eq!(
-            cache.get_fake_ip_by_host_key("old.example").await,
+            store.get_by_host("old.example", IpFamily::V4).await,
             None,
             "store_fake_ip=false must not expose a persisted mapping after process startup"
         );
         assert_eq!(
-            cache.get_fake_host_by_ip("198.18.0.2").await,
+            store.get_by_ip(ip).await,
             None,
             "the reverse index should follow the same non-persistent setting"
         );
-        assert!(
-            cache
-                .try_assign_fake_ip(
-                    "198.18.0.2",
-                    "new.example",
-                    "new.example",
-                    false,
-                    false,
-                    Duration::from_secs(60),
-                )
+        assert_eq!(
+            store
+                .try_assign(ip, "new.example", Duration::from_secs(60))
                 .await,
+            AssignmentResult::Assigned,
             "an ignored persisted mapping must not leave behind a hidden address-pool lease"
         );
     }
