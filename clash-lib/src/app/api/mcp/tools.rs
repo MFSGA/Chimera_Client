@@ -756,6 +756,19 @@ impl ChimeraMcp {
     }
 
     #[tool(
+        description = "Generate and simulate an exact rule offline for a user-supplied host/IP and existing group name or DIRECT. Report current TCP/UDP winners and effects on controls. Never edits or probes. Use insert_rule only after reviewing a ready result.",
+        annotations(read_only_hint = true)
+    )]
+    async fn plan_rule(
+        &self,
+        Parameters(input): Parameters<super::rule_plan::Simulation>,
+    ) -> ResultData {
+        Ok(CallToolResult::structured(
+            super::rule_plan::simulate(self, input).await?,
+        ))
+    }
+
+    #[tool(
         description = "Suggest whether to review a rule for a recorded flow. Uses correlated failures and recovery. Does not edit policy or infer domains.",
         annotations(read_only_hint = true)
     )]
@@ -842,7 +855,7 @@ impl ChimeraMcp {
     }
 
     #[tool(
-        description = "List the last 32 local mode and IPv6 file edits. Requires chimera:operate. Use restore_version with a restorable version_id for an approved disk undo.",
+        description = "List the last 32 local mode, IPv6 and exact rule file edits. Requires chimera:operate. Use restore_version with a restorable version_id for an approved disk undo.",
         annotations(read_only_hint = true)
     )]
     async fn list_config_versions(

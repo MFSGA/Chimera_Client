@@ -82,6 +82,9 @@ enum Action {
     UpdateConfig {
         ipv6: bool,
     },
+    InsertRule {
+        rule: super::rule_plan::ExactRule,
+    },
     PersistConfig {
         mode: Option<String>,
         ipv6: Option<bool>,
@@ -344,8 +347,11 @@ impl Action {
             UpdateConfig { .. } => {
                 "Change IPv6 resolution in the running controller. The config file stays unchanged."
             }
+            InsertRule { .. } => {
+                "Insert one exact host/IP rule before the final MATCH in the current YAML. Affects all ports, including UDP. DIRECT exposes your network address. Reload or restart separately to apply."
+            }
             PersistConfig { .. } | RestoreVersion { .. } => {
-                "Replace one setting in the current YAML and save a local undo record. Applies on reload or restart. Direct mode exposes your network address."
+                "Replace one setting or undo an approved rule insertion in the current YAML. Applies on reload or restart. Direct mode exposes your network address."
             }
             ReloadConfig => {
                 "Reload the current on-disk configuration, replacing runtime overrides. The controller may disconnect."
@@ -426,6 +432,16 @@ impl Action {
                 let current = mcp.read("/configs").await?;
                 let ipv6 = current["ipv6"].as_bool().ok_or_else(conflict)?;
                 Ok(json!({"ipv6":ipv6}))
+            }
+            InsertRule { rule } => {
+                let placement = rule.placement(mcp).await?;
+                send(
+                    mcp,
+                    Method::POST,
+                    "/__mcp/versions",
+                    json!({"action":self,"placement":placement}),
+                )
+                .await
             }
             PersistConfig { .. } | RestoreVersion { .. } => {
                 send(mcp, Method::POST, "/__mcp/versions", json!({"action":self}))
@@ -561,7 +577,7 @@ impl Action {
                 }
                 Ok(json!({"status":"verified","settings":patch,"restore":before}))
             }
-            PersistConfig { .. } | RestoreVersion { .. } => {
+            InsertRule { .. } | PersistConfig { .. } | RestoreVersion { .. } => {
                 send(
                     mcp,
                     Method::POST,
@@ -686,7 +702,9 @@ async fn confirm(
             UpdateProxyProvider { .. }
             | UpdateRuleProvider { .. }
             | HealthcheckProxyProvider { .. } => K::Provider,
-            UpdateConfig { .. } | PersistConfig { .. } => K::Config,
+            InsertRule { .. } | UpdateConfig { .. } | PersistConfig { .. } => {
+                K::Config
+            }
             RestoreVersion { .. } => K::Restore,
             ReloadConfig => K::Reload,
             CheckEgress { .. } => K::Probe,

@@ -108,7 +108,8 @@ pub(super) fn routes(
     outbound: ThreadSafeOutboundManager,
     router: ThreadSafeRouter,
 ) -> Router {
-    let insight = super::insight::routes(outbound.clone(), router.clone());
+    let insight = super::insight::routes(outbound.clone(), router.clone())
+        .merge(super::rule_plan::routes(outbound.clone(), router.clone()));
     let nodes = outbound.clone();
     let proxies = move |Query(page): Query<Window>| async move {
         let (total, entries) = if let Some(key) = page.provider_id {
