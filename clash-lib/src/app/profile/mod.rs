@@ -11,20 +11,13 @@ use std::{
 };
 use tracing::{error, trace, warn};
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+#[serde(default)]
 struct Db {
-    #[serde(default)]
     selected: HashMap<String, String>,
-    #[serde(default)]
     ip_to_host: HashMap<String, String>,
-    #[serde(default)]
     host_to_ip: HashMap<String, String>,
-    #[serde(default)]
     fake_ip_lease_until_ms: HashMap<String, u64>,
-    // todo: implement smart stats persistence in the future
-    // #[serde(default)]
-    // smart_stats: HashMap<String, crate::proxy::group::smart::state::SmartStateData>,
-    #[serde(default)]
     smart_policy_priority: HashMap<String, String>,
 }
 
@@ -49,10 +42,24 @@ pub struct ThreadSafeCacheFile {
 
 impl ThreadSafeCacheFile {
     pub fn new(path: &str, store_selected: bool) -> Self {
-        Self::new_with_fake_ip_persistence(path, store_selected, true)
+        // This public constructor has always loaded existing mappings even
+        // when background writes are disabled.
+        let cache = Self::load(path, store_selected, true);
+        cache.configure_flush(false);
+        cache
     }
 
     pub(crate) fn new_with_fake_ip_persistence(
+        path: &str,
+        store_selected: bool,
+        store_fake_ip: bool,
+    ) -> Self {
+        let cache = Self::load(path, store_selected, store_fake_ip);
+        cache.configure_flush(store_fake_ip);
+        cache
+    }
+
+    fn load(
         path: &str,
         store_selected: bool,
         load_persisted_fake_ips: bool,
@@ -61,10 +68,10 @@ impl ThreadSafeCacheFile {
             path,
             load_persisted_fake_ips,
         )));
-        let cache = Self {
+        Self {
             store,
             store_selected,
-            flush_enabled: Arc::new(AtomicBool::new(store_selected)),
+            flush_enabled: Arc::new(AtomicBool::new(false)),
             flush_started: Arc::new(AtomicBool::new(false)),
             fake_ip_persistence_enabled: Arc::new(AtomicBool::new(
                 load_persisted_fake_ips,
@@ -75,36 +82,14 @@ impl ThreadSafeCacheFile {
             fake_ip_availability_generation: Arc::new(AtomicU64::new(0)),
             runtime_active: Arc::new(AtomicBool::new(true)),
             path: Arc::new(path.to_string()),
-        };
-        if store_selected {
-            cache.start_background_flush();
         }
-        cache
     }
 
     pub(crate) fn for_reload_candidate(&self, store_selected: bool) -> Self {
         Self {
-            store: self.store.clone(),
             store_selected,
-            flush_enabled: self.flush_enabled.clone(),
-            flush_started: self.flush_started.clone(),
-            fake_ip_persistence_enabled: self.fake_ip_persistence_enabled.clone(),
-            persisted_fake_ip_state_loaded: self
-                .persisted_fake_ip_state_loaded
-                .clone(),
-            fake_ip_availability_generation: self
-                .fake_ip_availability_generation
-                .clone(),
             runtime_active: Arc::new(AtomicBool::new(false)),
-            path: self.path.clone(),
-        }
-    }
-
-    pub(crate) fn activate_store_selected(&self) {
-        self.flush_enabled
-            .store(self.store_selected, Ordering::Release);
-        if self.store_selected {
-            self.start_background_flush();
+            ..self.clone()
         }
     }
 
@@ -112,15 +97,13 @@ impl ThreadSafeCacheFile {
         self.fake_ip_availability_generation.load(Ordering::Acquire)
     }
 
-    pub(crate) async fn activate_fake_ip_persistence(&self, enabled: bool) {
-        if enabled {
+    pub(crate) async fn activate_reload_candidate(&self, store_fake_ip: bool) {
+        if store_fake_ip {
             self.store.write().await.persist_fake_ip_state();
         }
         self.fake_ip_persistence_enabled
-            .store(enabled, Ordering::Release);
-    }
-
-    pub(crate) fn activate_reload_candidate(&self) {
+            .store(store_fake_ip, Ordering::Release);
+        self.configure_flush(store_fake_ip);
         self.runtime_active.store(true, Ordering::Release);
     }
 
@@ -144,8 +127,10 @@ impl ThreadSafeCacheFile {
         )
     }
 
-    fn start_background_flush(&self) {
-        if self.flush_started.swap(true, Ordering::AcqRel) {
+    fn configure_flush(&self, store_fake_ip: bool) {
+        let enabled = self.store_selected || store_fake_ip;
+        self.flush_enabled.store(enabled, Ordering::Release);
+        if !enabled || self.flush_started.swap(true, Ordering::AcqRel) {
             return;
         }
         let store_weak = Arc::downgrade(&self.store);
@@ -389,26 +374,12 @@ impl CacheFile {
                         "failed to parse cache file: {}, initializing a new one",
                         e
                     );
-                    Db {
-                        selected: HashMap::new(),
-                        ip_to_host: HashMap::new(),
-                        host_to_ip: HashMap::new(),
-                        fake_ip_lease_until_ms: HashMap::new(),
-                        // smart_stats: HashMap::new(),
-                        smart_policy_priority: HashMap::new(),
-                    }
+                    Db::default()
                 }
             },
             Err(e) => {
                 warn!("failed to read cache file: {}, initializing a new one", e);
-                Db {
-                    selected: HashMap::new(),
-                    ip_to_host: HashMap::new(),
-                    host_to_ip: HashMap::new(),
-                    fake_ip_lease_until_ms: HashMap::new(),
-                    // smart_stats: HashMap::new(),
-                    smart_policy_priority: HashMap::new(),
-                }
+                Db::default()
             }
         };
 
@@ -895,6 +866,67 @@ fn wall_clock_millis() -> u64 {
 mod tests {
     use super::*;
 
+    #[tokio::test(start_paused = true)]
+    async fn fake_ip_only_flushes_at_startup_and_after_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cases = Vec::new();
+        for reload in [false, true] {
+            let path = dir.path().join(if reload { "reload" } else { "startup" });
+            let cache = ThreadSafeCacheFile::new_with_fake_ip_persistence(
+                path.to_str().unwrap(),
+                false,
+                !reload,
+            );
+            assert!(
+                cache
+                    .try_assign_fake_ip(
+                        "198.18.0.2",
+                        "a.example",
+                        "a.example",
+                        false,
+                        !reload,
+                        Duration::from_secs(60),
+                    )
+                    .await
+            );
+            let active = if reload {
+                let candidate = cache.for_reload_candidate(false);
+                assert!(!cache.flush_started.load(Ordering::Acquire));
+                candidate.activate_reload_candidate(true).await;
+                candidate
+            } else {
+                cache
+            };
+            active.set_selected("group", "node").await;
+            cases.push((path, active));
+        }
+
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(11)).await;
+        tokio::time::resume();
+        for (path, active) in cases {
+            // The timer is virtual, but the filesystem write is asynchronous.
+            let db: Db = tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    if let Ok(bytes) = tokio::fs::read(&path).await
+                        && !bytes.is_empty()
+                        && let Ok(db) = serde_yaml::from_slice::<Db>(&bytes)
+                    {
+                        break db;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("Fake-IP persistence must not depend on store-selected");
+            assert!(db.selected.is_empty());
+            assert_eq!(db.ip_to_host["198.18.0.2"], "a.example");
+            assert_eq!(db.host_to_ip["a.example"], "198.18.0.2");
+            assert!(db.fake_ip_lease_until_ms["198.18.0.2"] > wall_clock_millis());
+            drop(active);
+        }
+    }
+
     #[tokio::test]
     async fn background_flush_does_not_keep_cache_alive() {
         let temp = tempfile::tempdir().expect("failed to create temp dir");
@@ -919,7 +951,7 @@ mod tests {
         let path = temp.path().join("cache.yaml");
         let cache = ThreadSafeCacheFile::new(path.to_str().unwrap(), true);
         let candidate = cache.for_reload_candidate(false);
-        candidate.activate_store_selected();
+        candidate.activate_reload_candidate(false).await;
         let task_flag = Arc::downgrade(&cache.flush_enabled);
         drop(cache);
         drop(candidate);
@@ -954,7 +986,7 @@ mod tests {
             "an uncommitted candidate must not change shared selected-proxy state"
         );
 
-        candidate.activate_reload_candidate();
+        candidate.activate_reload_candidate(false).await;
         candidate.set_selected("proxy-group", "active-node").await;
         assert_eq!(
             candidate.get_selected("proxy-group").await.as_deref(),
@@ -1030,7 +1062,7 @@ mod tests {
             .await;
         assert_eq!(cache.get_fake_ip(ip).await.as_deref(), Some("old.example"));
 
-        cache.activate_fake_ip_persistence(false).await;
+        cache.activate_reload_candidate(false).await;
         cache
             .set_fake_ip_mapping_with_persistence(
                 ip,

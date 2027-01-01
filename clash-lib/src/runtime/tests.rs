@@ -144,10 +144,8 @@ async fn fake_ip_mapping_survives_reload_candidate_with_default_ephemeral_store(
 
     candidate
         .cache_store
-        .activate_fake_ip_persistence(candidate.store_fake_ip)
+        .activate_reload_candidate(candidate.store_fake_ip)
         .await;
-    candidate.cache_store.activate_store_selected();
-    candidate.cache_store.activate_reload_candidate();
     assert_eq!(
         candidate
             .cache_store
@@ -319,10 +317,7 @@ async fn candidate_keeps_unloaded_legacy_fake_ip_inside_current_pool() {
     .expect("a compatible legacy mapping should allow persistence to be enabled");
     assert!(!candidate.cache_store.fake_ip_persistence_enabled());
 
-    candidate
-        .cache_store
-        .activate_fake_ip_persistence(true)
-        .await;
+    candidate.cache_store.activate_reload_candidate(true).await;
     assert!(candidate.cache_store.fake_ip_persistence_enabled());
     assert_eq!(
         candidate
@@ -364,11 +359,8 @@ async fn non_fake_ip_reload_does_not_mark_unloaded_cache_as_validated() {
     .expect("enabling persistence without Fake-IP should not affect normal DNS");
     persistence_candidate
         .cache_store
-        .activate_fake_ip_persistence(true)
+        .activate_reload_candidate(true)
         .await;
-    persistence_candidate
-        .cache_store
-        .activate_reload_candidate();
     assert!(
         persistence_candidate
             .cache_store

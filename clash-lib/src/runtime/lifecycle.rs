@@ -797,12 +797,10 @@ async fn start_with_shutdown_token(
                     }
                     new_components
                         .cache_store
-                        .activate_fake_ip_persistence(
+                        .activate_reload_candidate(
                             new_components.store_fake_ip,
                         )
                         .await;
-                    new_components.cache_store.activate_store_selected();
-                    new_components.cache_store.activate_reload_candidate();
 
                     let mut g = global_state.lock().await;
                     g.dns_listener = new_components.dns_listener.clone();
