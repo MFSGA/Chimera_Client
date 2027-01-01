@@ -113,6 +113,11 @@ impl TunRuntime {
         self.live_status().is_some_and(|status| status.enable)
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.stopped.is_cancelled()
+    }
+
     pub(crate) fn snapshot(&self) -> TunStatus {
         self.live_status().cloned().unwrap_or_default()
     }

@@ -407,23 +407,68 @@ impl RuntimeComponents {
 
     pub(super) async fn start_initial(
         &self,
+        api: &app::api::ApiRunner,
         status: &tokio::sync::RwLock<app::network::NetworkStatus>,
         samples: Option<
             &mut tokio::sync::watch::Receiver<Option<app::network::NetworkSample>>,
         >,
+        shutdown: &tokio_util::sync::CancellationToken,
     ) -> Result<app::network::NetworkObserver> {
+        // Bind and validate first. Serving PATCH /configs now could start an
+        // inbound via restart() before the initial pool retirement.
+        api.pause_publication();
+        api.run_async();
+        if let Err(error) = api.wait_ready().await {
+            status.write().await.set_component(
+                app::runtime_state::RuntimeComponent::Api,
+                app::runtime_state::RuntimeComponentPhase::Failed,
+                Some(error.to_string()),
+            );
+            self.clear_network_config().await;
+            return Err(error);
+        }
+
         // The first observation also retires generation-zero pools. Finish it
         // before any inbound can dial, and keep its observer for later polls.
         // An offline or failed sample still allows the runtime to start.
         let mut observer = app::network::NetworkObserver::default();
-        if let Some(samples) = samples
-            && samples.changed().await.is_ok()
-        {
-            self.apply_pending_network_sample(&mut observer, status, samples)
-                .await;
+        let observe = async {
+            if let Some(samples) = samples
+                && samples.changed().await.is_ok()
+            {
+                self.apply_pending_network_sample(&mut observer, status, samples)
+                    .await;
+            }
+        };
+        let cancelled =
+            || crate::Error::Operation("runtime startup cancelled".into());
+        tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => {
+                // No runner owns routes yet. Only release process-local state.
+                self.clear_network_config().await;
+                return Err(cancelled());
+            }
+            _ = observe => {}
         }
+
+        // Once started, let listener setup finish before any teardown. In
+        // particular, do not race TUN route installation with route cleanup.
         self.start_all();
-        self.wait_initial_ready(status).await?;
+        if let Err(error) = self.wait_initial_ready(status).await {
+            self.stop_all_and_join(true).await;
+            return Err(error);
+        }
+        if shutdown.is_cancelled() {
+            self.stop_all_and_join(true).await;
+            return Err(cancelled());
+        }
+        refresh_runtime_health(self, api, status).await;
+        status
+            .write()
+            .await
+            .lifecycle(app::runtime_state::Lifecycle::Running, "listenersReady");
+        api.publish();
         Ok(observer)
     }
 
@@ -556,7 +601,14 @@ impl RuntimeComponents {
         self.network_config.activate().await
     }
 
-    pub(super) async fn stop_all_and_join(&self, _clear_network: bool) {
+    async fn clear_network_config(&self) {
+        #[cfg(feature = "tun")]
+        if self.network_config.uses_global_state() {
+            clear_net_config().await;
+        }
+    }
+
+    pub(super) async fn stop_all_and_join(&self, clear_network: bool) {
         self.stop_all();
 
         tracing::debug!("todo: validate");
@@ -569,9 +621,9 @@ impl RuntimeComponents {
             if let Err(err) = self.tun_runner.join().await {
                 warn!("failed waiting for tun runner shutdown: {}", err);
             }
-            if _clear_network && self.network_config.uses_global_state() {
-                clear_net_config().await;
-            }
+        }
+        if clear_network {
+            self.clear_network_config().await;
         }
 
         if let Err(err) = self.inbound_manager.join().await {

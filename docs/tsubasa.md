@@ -46,6 +46,9 @@ The runtime also checks address and duration syntax, packet windows and MTU.
 On Linux, macOS and Windows the runtime processes the first network sample
 before opening proxy listeners. Clients can send traffic as soon as the
 listener is ready. A failed sample or offline state still allows startup.
+The controller can bind earlier for validation. It serves requests only
+after startup completes, so a pending port change cannot start a proxy
+listener while the first sample is still in flight.
 
 Chimera resolves the server, applies socket protection, interface and Linux
 routing mark, and shares one dial for a given binding. A network reset closes

@@ -334,30 +334,6 @@ async fn start_with_shutdown_token(
         shutdown_token.child_token(),
     );
 
-    // api_listener is not part of components because it requires components to be
-    // initialized before it can be initialized. start it manually.
-    api_listener.run_async();
-    if let Err(err) = api_listener.wait_ready().await {
-        network_status.write().await.set_component(
-            app::runtime_state::RuntimeComponent::Api,
-            app::runtime_state::RuntimeComponentPhase::Failed,
-            Some(err.to_string()),
-        );
-        api_listener.shutdown();
-        let _ = api_listener.join().await;
-        components.stop_all_and_join(true).await;
-        network_status.write().await.lifecycle(
-            app::runtime_state::Lifecycle::Failed,
-            "listenerStartupFailed",
-        );
-        return Err(err);
-    }
-
-    {
-        let mut g = global_state.lock().await;
-        g.dns_listener = components.dns_listener.clone();
-    }
-
     let sampler_token = shutdown_token.child_token();
     let network_sampler = app::network::AUTOMATIC_SUPPORTED.then(|| {
         let tun_exclusion = observed_tun_exclusion.clone();
@@ -376,14 +352,14 @@ async fn start_with_shutdown_token(
     let sampler_started = network_sampler.is_some();
 
     let _stop_sampler = sampler_token.drop_guard();
-    let startup = tokio::select! {
-        biased;
-        _ = shutdown_token.cancelled() => Err(Error::Operation("runtime startup cancelled".into())),
-        result = components.start_initial(
+    let startup = components
+        .start_initial(
+            api_listener.as_ref(),
             &network_status,
             sampler_started.then_some(&mut network_samples),
-        ) => result,
-    };
+            &shutdown_token,
+        )
+        .await;
     let mut network_observer = match startup {
         Ok(observer) => observer,
         Err(err) => {
@@ -393,7 +369,6 @@ async fn start_with_shutdown_token(
             }
             api_listener.shutdown();
             let _ = api_listener.join().await;
-            components.stop_all_and_join(true).await;
             network_status.write().await.lifecycle(
                 app::runtime_state::Lifecycle::Failed,
                 "listenerStartupFailed",
@@ -402,12 +377,6 @@ async fn start_with_shutdown_token(
         }
     };
 
-    refresh_runtime_health(&components, api_listener.as_ref(), &network_status)
-        .await;
-    network_status
-        .write()
-        .await
-        .lifecycle(app::runtime_state::Lifecycle::Running, "listenersReady");
     if let Some(startup_tx) = startup_tx {
         startup_tx.send(InstanceStartupEvent::Ready).map_err(|_| {
             Error::Operation(

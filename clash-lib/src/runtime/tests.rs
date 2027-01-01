@@ -849,12 +849,38 @@ async fn unchanged_snapshot_does_not_clear_failed_manual_recovery() {
     );
 }
 
+fn cold_start_controller(
+    components: &super::components::RuntimeComponents,
+    status: &std::sync::Arc<tokio::sync::RwLock<crate::app::network::NetworkStatus>>,
+    cwd: &std::path::Path,
+    config: crate::config::internal::config::Controller,
+    shutdown: &tokio_util::sync::CancellationToken,
+) -> std::sync::Arc<crate::app::api::ApiRunner> {
+    let state = crate::GlobalState {
+        log_level: crate::config::def::LogLevel::Info,
+        dns_listener: components.dns_listener.clone(),
+        reload_tx: tokio::sync::mpsc::channel(1).0,
+        network_reset_tx: tokio::sync::mpsc::channel(1).0,
+        network_status: status.clone(),
+        cwd: cwd.to_string_lossy().into_owned(),
+        config_path: None,
+    };
+    components.api_listener(
+        config,
+        tokio::sync::broadcast::channel(1).0,
+        std::sync::Arc::new(tokio::sync::Mutex::new(state)),
+        cwd,
+        shutdown.child_token(),
+    )
+}
+
 #[tokio::test]
 async fn cold_start_applies_first_network_sample_before_accepting_flows() {
     use crate::app::{
         network::{NetworkPath, NetworkSample, NetworkSnapshot, NetworkStatus},
-        runtime_state::{Lifecycle, NetworkPhase},
+        runtime_state::NetworkPhase,
     };
+    use crate::runner::Runner;
     use std::{sync::Arc, time::Duration};
 
     initialize();
@@ -875,6 +901,14 @@ async fn cold_start_applies_first_network_sample_before_accepting_flows() {
     let status = Arc::new(tokio::sync::RwLock::new(NetworkStatus::default()));
     let manager = &components.dispatcher.routing.outbound_manager;
     manager.attach_network_status(status.clone()).await;
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let api = cold_start_controller(
+        &components,
+        &status,
+        cwd.path(),
+        Default::default(),
+        &shutdown,
+    );
     let snapshot = NetworkSnapshot {
         ipv4: Some(NetworkPath {
             interface: "test".into(),
@@ -886,7 +920,8 @@ async fn cold_start_applies_first_network_sample_before_accepting_flows() {
     };
     let (tx, mut samples) = tokio::sync::watch::channel(None);
     let mut observer = {
-        let startup = components.start_initial(&status, Some(&mut samples));
+        let startup =
+            components.start_initial(&api, &status, Some(&mut samples), &shutdown);
         tokio::pin!(startup);
         assert!(
             tokio::time::timeout(Duration::from_millis(50), &mut startup)
@@ -908,11 +943,9 @@ async fn cold_start_applies_first_network_sample_before_accepting_flows() {
     assert!(observer.is_stable(&snapshot));
     assert!(!samples.has_changed().unwrap());
     assert_eq!(status.read().await.phase(), NetworkPhase::AwaitingTraffic);
-    assert!(
-        status
-            .write()
-            .await
-            .lifecycle(Lifecycle::Running, "testReady")
+    assert_eq!(
+        serde_json::to_value(&*status.read().await).unwrap()["application"]["phase"],
+        "running"
     );
     let client = tokio::net::TcpStream::connect(addr).await.unwrap();
     assert!(
@@ -940,7 +973,114 @@ async fn cold_start_applies_first_network_sample_before_accepting_flows() {
         assert_eq!(state["lastSampleSequence"], sequence);
     }
     drop(client);
+    api.shutdown();
+    api.join().await.unwrap();
     components.stop_all_and_join(true).await;
+}
+
+#[tokio::test]
+async fn cold_start_defers_controller_patch_and_can_cancel_before_listeners() {
+    use crate::{
+        app::network::{NetworkSample, NetworkSnapshot, NetworkStatus},
+        runner::Runner,
+    };
+    use std::{net::TcpListener, sync::Arc, time::Duration};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpStream,
+        time::timeout,
+    };
+
+    initialize();
+    for cancel in [true, false] {
+        let cwd = tempfile::tempdir().unwrap();
+        let reserve = || TcpListener::bind("127.0.0.1:0").unwrap();
+        let (api_port, original, replacement) = (reserve(), reserve(), reserve());
+        let addr = api_port.local_addr().unwrap();
+        let new_addr = replacement.local_addr().unwrap();
+        let config = crate::Config::Str(format!(
+            "bind-address: 127.0.0.1\nsocks-port: {}\nexternal-controller: {addr}\nmode: direct\nmmdb: null\n",
+            original.local_addr().unwrap().port()
+        )).try_parse().unwrap();
+        let controller = config.general.controller.clone();
+        let components =
+            super::create_components(cwd.path().to_path_buf(), config, false)
+                .await
+                .unwrap();
+        let status = Arc::new(tokio::sync::RwLock::new(NetworkStatus::default()));
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let api = cold_start_controller(
+            &components,
+            &status,
+            cwd.path(),
+            controller,
+            &shutdown,
+        );
+        let (tx, mut samples) = tokio::sync::watch::channel(None);
+        drop((api_port, original, replacement));
+        let startup =
+            components.start_initial(&api, &status, Some(&mut samples), &shutdown);
+        let patch = async {
+            let mut stream = loop {
+                match TcpStream::connect(addr).await {
+                    Ok(stream) => break stream,
+                    Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+                        tokio::task::yield_now().await
+                    }
+                    Err(e) => panic!("controller connect failed: {e}"),
+                }
+            };
+            let body = format!(r#"{{"socks-port":{}}}"#, new_addr.port());
+            let request = format!(
+                "PATCH /configs HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(request.as_bytes()).await.unwrap();
+            let mut response = String::new();
+            assert!(
+                timeout(
+                    Duration::from_millis(50),
+                    stream.read_to_string(&mut response)
+                )
+                .await
+                .is_err()
+            );
+            assert!(response.is_empty());
+            assert!(TcpStream::connect(new_addr).await.is_err());
+            if cancel {
+                shutdown.cancel();
+            } else {
+                tx.send_replace(Some(NetworkSample {
+                    sequence: 1,
+                    sampled_at: tokio::time::Instant::now(),
+                    result: Ok(NetworkSnapshot::default()),
+                }));
+                stream.read_to_string(&mut response).await.unwrap();
+                assert!(response.starts_with("HTTP/1.1 202"), "{response}");
+                TcpStream::connect(new_addr).await.unwrap();
+            }
+        };
+        let (started, ()) = timeout(Duration::from_secs(5), async {
+            tokio::join!(startup, patch)
+        })
+        .await
+        .expect("startup or pending PATCH hung");
+        api.shutdown();
+        api.join().await.unwrap();
+        if cancel {
+            assert!(
+                matches!(started,Err(crate::Error::Operation(ref message)) if message=="runtime startup cancelled")
+            );
+            #[cfg(feature = "tun")]
+            assert!(
+                !components.tun_runner.runtime.is_stopped(),
+                "unstarted TUN runner was shut down"
+            );
+        } else {
+            started.unwrap();
+            components.stop_all_and_join(true).await;
+        }
+    }
 }
 
 #[tokio::test]
@@ -949,6 +1089,7 @@ async fn cold_start_tolerates_failed_offline_and_unsupported_observation() {
         network::{NetworkSample, NetworkSnapshot, NetworkStatus},
         runtime_state::NetworkPhase,
     };
+    use crate::runner::Runner;
 
     initialize();
     for (result, expected) in [
@@ -967,7 +1108,16 @@ async fn cold_start_tolerates_failed_offline_and_unsupported_observation() {
             super::create_components(cwd.path().to_path_buf(), config, false)
                 .await
                 .unwrap();
-        let status = tokio::sync::RwLock::new(NetworkStatus::default());
+        let status =
+            std::sync::Arc::new(tokio::sync::RwLock::new(NetworkStatus::default()));
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let api = cold_start_controller(
+            &components,
+            &status,
+            cwd.path(),
+            Default::default(),
+            &shutdown,
+        );
         let (tx, mut samples) = tokio::sync::watch::channel(None);
         let input = result.map(|result| {
             tx.send_replace(Some(NetworkSample {
@@ -979,12 +1129,14 @@ async fn cold_start_tolerates_failed_offline_and_unsupported_observation() {
         });
         tokio::time::timeout(
             std::time::Duration::from_secs(3),
-            components.start_initial(&status, input),
+            components.start_initial(&api, &status, input, &shutdown),
         )
         .await
         .expect("startup must not wait for connectivity")
         .unwrap();
         assert_eq!(status.read().await.phase(), expected);
+        api.shutdown();
+        api.join().await.unwrap();
         components.stop_all_and_join(true).await;
     }
 }
