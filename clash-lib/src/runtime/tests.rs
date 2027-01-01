@@ -850,6 +850,146 @@ async fn unchanged_snapshot_does_not_clear_failed_manual_recovery() {
 }
 
 #[tokio::test]
+async fn cold_start_applies_first_network_sample_before_accepting_flows() {
+    use crate::app::{
+        network::{NetworkPath, NetworkSample, NetworkSnapshot, NetworkStatus},
+        runtime_state::{Lifecycle, NetworkPhase},
+    };
+    use std::{sync::Arc, time::Duration};
+
+    initialize();
+    let cwd = tempfile::tempdir().unwrap();
+    // A listener started before sampling would try to bind this reserved port.
+    let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = reserved.local_addr().unwrap();
+    let config = crate::Config::Str(format!(
+        "socks-port: {}\nbind-address: 127.0.0.1\nmode: direct\nmmdb: null\n",
+        addr.port()
+    ))
+    .try_parse()
+    .unwrap();
+    let components =
+        super::create_components(cwd.path().to_path_buf(), config, false)
+            .await
+            .unwrap();
+    let status = Arc::new(tokio::sync::RwLock::new(NetworkStatus::default()));
+    let manager = &components.dispatcher.routing.outbound_manager;
+    manager.attach_network_status(status.clone()).await;
+    let snapshot = NetworkSnapshot {
+        ipv4: Some(NetworkPath {
+            interface: "test".into(),
+            index: 1,
+            gateway: "192.0.2.1".into(),
+            addresses: vec!["192.0.2.2".into()],
+        }),
+        ..Default::default()
+    };
+    let (tx, mut samples) = tokio::sync::watch::channel(None);
+    let mut observer = {
+        let startup = components.start_initial(&status, Some(&mut samples));
+        tokio::pin!(startup);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut startup)
+                .await
+                .is_err(),
+            "listeners became ready before the first network observation"
+        );
+        drop(reserved);
+        tx.send_replace(Some(NetworkSample {
+            sequence: 1,
+            sampled_at: tokio::time::Instant::now(),
+            result: Ok(snapshot.clone()),
+        }));
+        tokio::time::timeout(Duration::from_secs(3), startup)
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    assert!(observer.is_stable(&snapshot));
+    assert!(!samples.has_changed().unwrap());
+    assert_eq!(status.read().await.phase(), NetworkPhase::AwaitingTraffic);
+    assert!(
+        status
+            .write()
+            .await
+            .lifecycle(Lifecycle::Running, "testReady")
+    );
+    let client = tokio::net::TcpStream::connect(addr).await.unwrap();
+    assert!(
+        manager
+            .get_outbound_for_new_flow("DIRECT")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    for (sequence, expected_generation) in [(2, 1), (3, 2)] {
+        let mut next = snapshot.clone();
+        if sequence == 3 {
+            next.ipv4.as_mut().unwrap().interface = "other".into();
+        }
+        tx.send_replace(Some(NetworkSample {
+            sequence,
+            sampled_at: tokio::time::Instant::now(),
+            result: Ok(next),
+        }));
+        components
+            .apply_pending_network_sample(&mut observer, &status, &mut samples)
+            .await;
+        let state = serde_json::to_value(&*status.read().await).unwrap();
+        assert_eq!(state["generation"], expected_generation);
+        assert_eq!(state["lastSampleSequence"], sequence);
+    }
+    drop(client);
+    components.stop_all_and_join(true).await;
+}
+
+#[tokio::test]
+async fn cold_start_tolerates_failed_offline_and_unsupported_observation() {
+    use crate::app::{
+        network::{NetworkSample, NetworkSnapshot, NetworkStatus},
+        runtime_state::NetworkPhase,
+    };
+
+    initialize();
+    for (result, expected) in [
+        (Some(Err("sample timeout".into())), NetworkPhase::Degraded),
+        (
+            Some(Ok(NetworkSnapshot::default())),
+            NetworkPhase::WaitingForNetwork,
+        ),
+        (None, NetworkStatus::default().phase()),
+    ] {
+        let cwd = tempfile::tempdir().unwrap();
+        let config = crate::Config::Str("mode: direct\nmmdb: null\n".into())
+            .try_parse()
+            .unwrap();
+        let components =
+            super::create_components(cwd.path().to_path_buf(), config, false)
+                .await
+                .unwrap();
+        let status = tokio::sync::RwLock::new(NetworkStatus::default());
+        let (tx, mut samples) = tokio::sync::watch::channel(None);
+        let input = result.map(|result| {
+            tx.send_replace(Some(NetworkSample {
+                sequence: 1,
+                sampled_at: tokio::time::Instant::now(),
+                result,
+            }));
+            &mut samples
+        });
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            components.start_initial(&status, input),
+        )
+        .await
+        .expect("startup must not wait for connectivity")
+        .unwrap();
+        assert_eq!(status.read().await.phase(), expected);
+        components.stop_all_and_join(true).await;
+    }
+}
+
+#[tokio::test]
 async fn automatic_network_observations_recover_and_deduplicate_without_reset_api() {
     initialize();
     let cwd = tempfile::tempdir().unwrap();

@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use tokio::sync::{Mutex, broadcast};
-use tracing::warn;
+use tracing::{debug, warn};
 
 use super::network::{NetworkRecoveryRequest, recover_to_latest_environment};
 #[cfg(feature = "tun")]
@@ -173,6 +173,42 @@ pub(super) async fn refresh_runtime_health(
 }
 
 impl RuntimeComponents {
+    pub(super) async fn apply_pending_network_sample(
+        &self,
+        observer: &mut app::network::NetworkObserver,
+        status: &tokio::sync::RwLock<app::network::NetworkStatus>,
+        samples: &mut tokio::sync::watch::Receiver<
+            Option<app::network::NetworkSample>,
+        >,
+    ) {
+        let Some(sample) = samples.borrow_and_update().clone() else {
+            return;
+        };
+        match &sample.result {
+            Ok(snapshot) => {
+                self.apply_network_observation(
+                    observer,
+                    status,
+                    snapshot.clone(),
+                    Some(&sample),
+                    samples,
+                )
+                .await;
+            }
+            Err(error) => {
+                if let Some(smart) = &self.smart {
+                    smart.interrupt().await;
+                }
+                status.write().await.observation_failed_sample(&sample);
+                debug!(
+                    error,
+                    sample_sequence = sample.sequence,
+                    "network observation failed"
+                );
+            }
+        }
+    }
+
     pub(super) async fn apply_network_observation(
         &self,
         observer: &mut app::network::NetworkObserver,
@@ -367,6 +403,28 @@ impl RuntimeComponents {
         #[cfg(feature = "tun")]
         let listener = listener.with_tun_runtime(self.tun_runner.runtime.clone());
         Arc::new(listener)
+    }
+
+    pub(super) async fn start_initial(
+        &self,
+        status: &tokio::sync::RwLock<app::network::NetworkStatus>,
+        samples: Option<
+            &mut tokio::sync::watch::Receiver<Option<app::network::NetworkSample>>,
+        >,
+    ) -> Result<app::network::NetworkObserver> {
+        // The first observation also retires generation-zero pools. Finish it
+        // before any inbound can dial, and keep its observer for later polls.
+        // An offline or failed sample still allows the runtime to start.
+        let mut observer = app::network::NetworkObserver::default();
+        if let Some(samples) = samples
+            && samples.changed().await.is_ok()
+        {
+            self.apply_pending_network_sample(&mut observer, status, samples)
+                .await;
+        }
+        self.start_all();
+        self.wait_initial_ready(status).await?;
+        Ok(observer)
     }
 
     pub(super) fn start_all(&self) {

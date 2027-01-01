@@ -1194,7 +1194,12 @@ impl RuntimeStatus {
         cause: RecoveryCause,
         snapshot: Option<&NetworkSnapshot>,
     ) -> Option<OperationToken> {
-        if self.application.phase != Lifecycle::Running {
+        // Startup may establish the automatic baseline (including a newer
+        // sample superseding it), but must not accept manual operations.
+        let initial_observation = self.application.phase == Lifecycle::Starting
+            && matches!(cause, RecoveryCause::NetworkChanged | RecoveryCause::Retry)
+            && snapshot.is_some();
+        if self.application.phase != Lifecycle::Running && !initial_observation {
             return None;
         }
         if self
@@ -1233,19 +1238,24 @@ impl RuntimeStatus {
         self.transition_inner(NetworkPhase::Recovering, "recoveryStarted", true);
         Some(token)
     }
+    // Superseding an operation is allowed after the observed network advances.
+    // Only completion additionally requires the current network token.
+    fn has_pending_recovery(&self, token: OperationToken) -> bool {
+        matches!(
+            self.application.phase,
+            Lifecycle::Starting | Lifecycle::Running
+        ) && self
+            .last_operation
+            .as_ref()
+            .is_some_and(|op| op.token == token && op.finished_at_ms.is_none())
+    }
     pub fn complete(
         &mut self,
         token: OperationToken,
         report: RecoveryReport,
         retry_delay: Option<Duration>,
     ) -> bool {
-        if self.application.phase != Lifecycle::Running
-            || token != self.token()
-            || self
-                .last_operation
-                .as_ref()
-                .is_none_or(|op| op.token != token || op.finished_at_ms.is_some())
-        {
+        if token != self.token() || !self.has_pending_recovery(token) {
             self.rejected_stale_results =
                 self.rejected_stale_results.saturating_add(1);
             return false;
@@ -1290,12 +1300,7 @@ impl RuntimeStatus {
         token: OperationToken,
         report: RecoveryReport,
     ) -> bool {
-        if self.application.phase != Lifecycle::Running
-            || self
-                .last_operation
-                .as_ref()
-                .is_none_or(|op| op.token != token || op.finished_at_ms.is_some())
-        {
+        if !self.has_pending_recovery(token) {
             return false;
         }
         if let Some(op) = self.last_operation.as_mut() {
@@ -1754,6 +1759,30 @@ mod tests {
             observation_error: None,
             offline: false,
         }
+    }
+    #[test]
+    fn cold_start_accepts_only_automatic_samples_and_rejects_late_completion() {
+        let mut state = RuntimeStatus::default();
+        let snapshot = NetworkSnapshot::default();
+        assert!(
+            state
+                .begin(RecoveryCause::ManualReset, Some(&snapshot))
+                .is_none()
+        );
+        assert!(state.begin(RecoveryCause::NetworkChanged, None).is_none());
+        let old = state
+            .begin(RecoveryCause::NetworkChanged, Some(&snapshot))
+            .unwrap();
+        assert!(state.supersede(old, report()));
+        let current = state.begin(RecoveryCause::Retry, Some(&snapshot)).unwrap();
+        assert!(!state.complete(old, report(), None));
+        assert!(state.lifecycle(Lifecycle::Stopping, "shutdownRequested"));
+        assert!(!state.complete(current, report(), None));
+        assert!(
+            state
+                .begin(RecoveryCause::NetworkChanged, Some(&snapshot))
+                .is_none()
+        );
     }
     #[test]
     fn component_failure_survives_traffic_evidence() {

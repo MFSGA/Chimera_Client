@@ -43,6 +43,10 @@ The runtime also checks address and duration syntax, packet windows and MTU.
 | `mtu`, `window`, `policy`, `calibrate` | Native sizing with automatic policy. MTU is 508–2048 bytes. |
 | `cc` | Request inline datagrams when enabled. Reliable streams always use pacing. |
 
+On Linux, macOS and Windows the runtime processes the first network sample
+before opening proxy listeners. Clients can send traffic as soon as the
+listener is ready. A failed sample or offline state still allows startup.
+
 Chimera resolves the server, applies socket protection, interface and Linux
 routing mark, and shares one dial for a given binding. A network reset closes
 the pooled session. Future requests redial. Up to two nodes at a time can
@@ -61,7 +65,10 @@ TCP and UDP loopback exchanges through the Go, Rust and Mihomo listeners.
 Run the focused checks with
 `cargo test --locked -p clash-lib --no-default-features --features tsubasa --lib tsubasa`.
 They exercise the example, stream half-close, UDP target checks, session
-reuse and network reset. Remove the proxy and omit the feature to roll back.
+reuse and network reset. Run
+`cargo test --locked -p clash-lib --lib --features tsubasa cold_start_`
+to check startup ordering and recovery. Remove the proxy and omit the feature
+to roll back.
 
 The release archive includes the notice and terms in `LICENSE`. The transport is
 distributed under [PolyForm Noncommercial 1.0.0](https://github.com/MFSGA/tsubasa-rs/blob/720ea7e055bdac9accbdda7e7e3bf5fcde8d1162/LICENSE).

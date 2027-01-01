@@ -5,7 +5,7 @@ use std::{
 
 use futures::FutureExt;
 use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
-use tracing::{debug, error, info, warn};
+use tracing::{error, info, warn};
 
 #[cfg(feature = "tun")]
 use super::components::{
@@ -358,17 +358,49 @@ async fn start_with_shutdown_token(
         g.dns_listener = components.dns_listener.clone();
     }
 
-    components.start_all();
-    if let Err(err) = components.wait_initial_ready(&network_status).await {
-        api_listener.shutdown();
-        let _ = api_listener.join().await;
-        components.stop_all_and_join(true).await;
-        network_status.write().await.lifecycle(
-            app::runtime_state::Lifecycle::Failed,
-            "listenerStartupFailed",
-        );
-        return Err(err);
-    }
+    let sampler_token = shutdown_token.child_token();
+    let network_sampler = app::network::AUTOMATIC_SUPPORTED.then(|| {
+        let tun_exclusion = observed_tun_exclusion.clone();
+        tokio::spawn(app::network::run_sampler(
+            sampler_token.clone(),
+            network_samples_tx,
+            move || {
+                let tun_exclusion = tun_exclusion.clone();
+                async move {
+                    let exclusion = tun_exclusion.read().await.clone();
+                    app::network::snapshot_with_tun(exclusion).await
+                }
+            },
+        ))
+    });
+    let sampler_started = network_sampler.is_some();
+
+    let _stop_sampler = sampler_token.drop_guard();
+    let startup = tokio::select! {
+        biased;
+        _ = shutdown_token.cancelled() => Err(Error::Operation("runtime startup cancelled".into())),
+        result = components.start_initial(
+            &network_status,
+            sampler_started.then_some(&mut network_samples),
+        ) => result,
+    };
+    let mut network_observer = match startup {
+        Ok(observer) => observer,
+        Err(err) => {
+            shutdown_token.cancel();
+            if let Some(sampler) = network_sampler {
+                let _ = sampler.await;
+            }
+            api_listener.shutdown();
+            let _ = api_listener.join().await;
+            components.stop_all_and_join(true).await;
+            network_status.write().await.lifecycle(
+                app::runtime_state::Lifecycle::Failed,
+                "listenerStartupFailed",
+            );
+            return Err(err);
+        }
+    };
 
     refresh_runtime_health(&components, api_listener.as_ref(), &network_status)
         .await;
@@ -384,23 +416,6 @@ async fn start_with_shutdown_token(
             )
         })?;
     }
-    let network_sampler = app::network::AUTOMATIC_SUPPORTED.then(|| {
-        let sampler_token = shutdown_token.child_token();
-        let tun_exclusion = observed_tun_exclusion.clone();
-        tokio::spawn(app::network::run_sampler(
-            sampler_token,
-            network_samples_tx,
-            move || {
-                let tun_exclusion = tun_exclusion.clone();
-                async move {
-                    let exclusion = tun_exclusion.read().await.clone();
-                    app::network::snapshot_with_tun(exclusion).await
-                }
-            },
-        ))
-    });
-    let sampler_started = network_sampler.is_some();
-
     let cwd_clone = cwd.clone();
 
     let reload_token = shutdown_token.clone();
@@ -412,7 +427,6 @@ async fn start_with_shutdown_token(
         let mut active_components = components;
         let mut active_api_listener = api_listener;
         let mut active_controller_cfg = controller_cfg;
-        let mut network_observer = app::network::NetworkObserver::default();
         let mut sampler_running = sampler_started;
         let mut health_interval =
             tokio::time::interval(std::time::Duration::from_secs(2));
@@ -893,28 +907,11 @@ async fn start_with_shutdown_token(
                         network_status.write().await.observation_failed("network sampler stopped");
                         continue;
                     }
-                    let sample = network_samples.borrow_and_update().clone();
-                    if let Some(sample) = sample {
-                        match sample.result.clone() {
-                            Ok(snapshot) => {
-                                active_components.apply_network_observation(
-                                    &mut network_observer,
-                                    &network_status,
-                                    snapshot,
-                                    Some(&sample),
-                                    &mut network_samples,
-                                ).await;
-                            }
-                            Err(error) => {
-                                if let Some(smart) = &active_components.smart {
-                                    smart.interrupt().await;
-                                }
-                                let mut status = network_status.write().await;
-                                status.observation_failed_sample(&sample);
-                                debug!(error, sample_sequence = sample.sequence, "network observation failed");
-                            }
-                        }
-                    }
+                    active_components.apply_pending_network_sample(
+                        &mut network_observer,
+                        &network_status,
+                        &mut network_samples,
+                    ).await;
                 }
             }
             }

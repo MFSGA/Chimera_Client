@@ -21,6 +21,21 @@
 | LESSON-20261025-001 | 2026-10-25 | CI / 发布 | [Release run 40272290504](https://github.com/MFSGA/Chimera_Client/actions/runs/40272290504) | 已修工作流；新发布尚未触发 |
 | LESSON-20261224-001 | 2026-12-24 | Shadowsocks 首包 | [Linux 吞吐 51714635324](https://github.com/MFSGA/Chimera_Client/actions/runs/51714635324) | 本地回归通过，待 Linux 实测 |
 | LESSON-20261225-001 | 2026-12-25 | macOS 入站启动 | [0.32.0 的重复启动分支](https://github.com/MFSGA/Chimera_Client/blob/9de420faa20df7bcaae160709f87481da7295ae9/clash-lib/src/runtime/components.rs#L383-L389) | 本地回归通过 |
+| LESSON-20270101-001 | 2027-01-01 | 冷启动与连接池 | [启动时序回归](clash-lib/src/runtime/tests.rs) | 已修复并实机复测 |
+
+### LESSON-20270101-001  首次网络采样会淘汰正在拨号的旧池
+
+在客户端 `9e2e3c7b`（Rust 1.100.1、macOS arm64、CLI 默认特性）上，
+用局域网内的 Linux 服务端做 5 轮测试。每轮同时启动 4 个新客户端，按
+1 毫秒间隔探测本地 SOCKS 端口，监听就绪立即发起 Tsubasa TCP 请求。
+旧版 20 次首连均遇到 `network changed`，同一进程重连可以成功。
+固定参考版本为 clash-rs `624b4265`、Mihomo `95492550`、meow-rs `058db74f`。
+
+旧版先开放入站，首次网络观察随后淘汰第 0 代连接池。此时已开始的拨号会被
+旧池检查拒绝。现在入站启动前先处理首次采样，并将同一个观察器交给轮询任务。
+相同条件下 20 次首连全部成功。保留真实切网和手动重置的退役检查。
+回归命令为 `cargo test --locked -p clash-lib --lib --features tsubasa cold_start_`。
+测试需覆盖首份采样前端口未开放、相同采样不重复重置和路径变化仍触发恢复。
 
 ### LESSON-20261225-001  macOS 未启用 tun 时重复绑定入站
 
