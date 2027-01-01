@@ -646,7 +646,7 @@ impl ChimeraMcp {
     }
 
     #[tool(
-        description = "Run a DNS, direct and proxy TCP/TLS latency comparison against a fixed public service. Exposes the direct public IP. Requires chimera:probe. Not bandwidth or a switch.",
+        description = "Run a DNS, direct and proxy TCP/TLS latency comparison against a fixed public service. Exposes the direct public IP. Requires chimera:probe. repairAdvice uses approved rechecks in the same context. Not bandwidth or a switch.",
         annotations(read_only_hint = false, destructive_hint = false)
     )]
     async fn check_node_health(

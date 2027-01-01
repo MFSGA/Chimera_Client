@@ -416,7 +416,14 @@ impl Access {
         {
             return Err(stale());
         }
-        let report = analyze(&raw, &names)?;
+        let mut report = analyze(&raw, &names)?;
+        if let Some(advice) =
+            self.shared
+                .repairs
+                .advice(&self.grant, &options["selector"], &report)
+        {
+            report["repairAdvice"] = advice;
+        }
         self.shared.reports.save(Evidence {
             grant: self.grant.clone(),
             at,
@@ -496,12 +503,20 @@ impl Access {
             );
         }
         tokio::time::sleep(Duration::from_secs(5)).await;
-        if let Ok(result) = self.switch(mcp, key, node, true).await
-            && result["status"] == "selection_and_tls_verified"
-        {
-            return Ok(
-                json!({"status":"selection_and_tls_verified","rollbackId":plan["fromId"]}),
+        let mut effect = "inconclusive";
+        if let Ok(result) = self.switch(mcp, key, node, true).await {
+            effect = self.shared.repairs.record(
+                &self.grant,
+                &before.selector,
+                &before.report,
+                node,
+                &result["comparison"],
             );
+            if result["status"] == "selection_and_tls_verified" {
+                return Ok(
+                    json!({"status":"selection_and_tls_verified","rollbackId":plan["fromId"],"effect":effect}),
+                );
+            }
         }
         let rollback = change(
             json!(node),
@@ -509,7 +524,9 @@ impl Access {
             &format!("{next}.{providers}"),
         );
         let restored = send(mcp, http::Method::PUT, path, rollback).await.is_ok();
-        Ok(json!({"status":if restored{"rolled_back"}else{"rollback_unverified"}}))
+        Ok(
+            json!({"status":if restored{"rolled_back"}else{"rollback_unverified"},"effect":effect}),
+        )
     }
 
     pub(super) async fn switch(
@@ -711,7 +728,7 @@ fn service_report(
     report["nodes"] = Value::Array(nodes);
     Ok(report)
 }
-fn verified(report: &Value, node: Uuid) -> bool {
+pub(super) fn verified(report: &Value, node: Uuid) -> bool {
     report["nodes"].as_array().is_some_and(|rows| {
         rows.iter()
             .any(|r| r["nodeId"] == node.to_string() && r["status"] == "verified")

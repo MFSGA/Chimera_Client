@@ -714,8 +714,10 @@ async fn confirm(
             .record(
                 kind,
                 match result["status"].as_str() {
-                    Some("verified") => Some(true),
-                    Some("unverified") => Some(false),
+                    Some("verified" | "selection_and_tls_verified") => Some(true),
+                    Some("unverified" | "rolled_back" | "rollback_unverified") => {
+                        Some(false)
+                    }
                     _ => None,
                 },
             )
