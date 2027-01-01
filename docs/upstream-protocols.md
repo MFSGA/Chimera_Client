@@ -102,3 +102,30 @@ H2 测试覆盖 HTTP 403，WASM 测试覆盖启动取消、超时及重试。
 `docker_test` 测试代码已编译。当前环境缺少 Docker，下一步在带 Docker 的 Linux
 环境运行 VMess WS、gRPC、H2 以及 SSH 和 ShadowQUIC 的互操作测试。
 动态 Cronet、真实 tailnet、Tor 网络、Linux 路由标记的实际选路、特权 TUN、跨平台构建与完整 workspace 回归仍待验证。
+
+## 后续迭代 · AnyTLS 探测隔离
+
+本轮从本地 `master` 与 `origin/master` 的共同基线 `a2346700` 开始。
+仓库固定的参考提交为 `ref/ 624b4265`、`ref-mihomo/ 95492550`、`ref-meow/ 058db74f`。
+Rust 参考在 `6855dccd` 通过 `Session.ephemeral` 标记临时探测。本地沿用
+`ProxyManager::record_probe` 的任务标记。启用连接池时，每次探测都新建会话，
+沿用原有握手、动态填充和流关闭流程，结束后释放。普通请求继续按网络路径复用连接。
+
+`url_tests_leave_idle_sessions_untouched` 在旧实现上报 `probe reused the idle session`。
+修复后，两次 URL 探测分别收到 HTTP 204，服务端观察到两条 TCP 连接依次关闭，
+池中仍为原来的业务会话。关闭 `plugin` 时，Dispatcher 测试初始化 `OutboundContext`
+触发 Clippy 的 `needless_update`，已按字段的 feature 条件初始化 `plugins`。
+
+```bash
+export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_BUILD_JOBS=5
+cargo test --locked -p clash-lib --no-default-features --features anytls,ring,onion --lib --message-format=short -- proxy::anytls:: proxy::converters::anytls::
+cargo test --locked -p clash-lib --no-default-features --features anytls,ring --lib --test anytls_integration_tests --message-format=short -- proxy::anytls:: proxy::converters::anytls:: integration_test_anytls app::dispatcher::dispatcher_impl::tests:: --test-threads=1
+cargo clippy --locked -p clash-lib --no-default-features --features anytls,ring --lib --tests --message-format=short -- -D warnings
+cargo fmt --all -- --check
+git diff --check
+```
+
+在上述 macOS 环境下，含 `onion` 的组合通过 64 个 AnyTLS 相关测试。
+单项组合通过 104 个库测试（含 40 个 Dispatcher 测试）和 3 个回环集成测试，
+覆盖 TCP、UDP 及同一客户端的多目标隔离。Clippy、格式和差异检查通过。
+下一步可用第三方 AnyTLS 服务端验证探测与业务流量并发时的连接生命周期。
