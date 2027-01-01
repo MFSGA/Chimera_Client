@@ -675,6 +675,33 @@ async fn confirm(
         let result = apply(&app,&ticket).await.unwrap_or_else(|_| {
             json!({"status":"unverified","nextStep":"refresh_state_before_retry"})
         });
+        use super::store::EventKind as K;
+        use Action::*;
+        let kind = match &ticket.action {
+            SetMode { .. } => K::Mode,
+            CloseConnection { .. } | CloseAllConnections => K::Close,
+            SelectProxy { .. } => K::Switch,
+            RepairRoute { .. } => K::Repair,
+            DnsQuery { .. } | FlushDnsCache => K::Dns,
+            UpdateProxyProvider { .. }
+            | UpdateRuleProvider { .. }
+            | HealthcheckProxyProvider { .. } => K::Provider,
+            UpdateConfig { .. } | PersistConfig { .. } => K::Config,
+            RestoreVersion { .. } => K::Restore,
+            ReloadConfig => K::Reload,
+            CheckEgress { .. } => K::Probe,
+        };
+        app.shared
+            .store
+            .record(
+                kind,
+                match result["status"].as_str() {
+                    Some("verified") => Some(true),
+                    Some("unverified") => Some(false),
+                    _ => None,
+                },
+            )
+            .await;
         if let Ok(mut entries) = app.shared.actions.entries.lock()
             && let Some(t) = entries.get_mut(&key)
         {

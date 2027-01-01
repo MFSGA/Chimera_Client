@@ -226,6 +226,7 @@ pub async fn require_token(
         return unauthorized(Some("invalid_token"));
     }
     shared.store.touch(&claims.gid);
+    req.extensions_mut().insert(shared.store.clone());
     if !matches!(
         claims.scope.as_str(),
         SCOPE_READ | WITH_PROBE | WITH_OPERATE | BOTH
