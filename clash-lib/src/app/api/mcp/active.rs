@@ -65,6 +65,54 @@ impl Reports {
         rows.push_back(e);
         Ok(())
     }
+    // Reuse recent authorized comparisons. Never start a measurement for a trend.
+    fn service_trends(
+        &self,
+        grant: &str,
+        context: &Value,
+        started: Instant,
+        report: &mut Value,
+    ) -> Result<()> {
+        let rows = self.0.lock().map_err(|_| unavailable())?;
+        let service = report["serviceId"].clone();
+        for node in report["nodes"].as_array_mut().into_iter().flatten() {
+            let mut previous = rows
+                .iter()
+                .rev()
+                .filter(|s| {
+                    s.at < started
+                        && s.at.elapsed() < TTL
+                        && s.grant == grant
+                        && s.context == *context
+                        && s.report["serviceId"] == service
+                })
+                .filter_map(|s| {
+                    s.report["nodes"]
+                        .as_array()?
+                        .iter()
+                        .find(|n| n["nodeId"] == node["nodeId"])
+                });
+            let (Some(a), Some(b)) = (previous.next(), previous.next()) else {
+                continue;
+            };
+            if [a, b, &*node].iter().any(|n| n["matched"] != true) {
+                continue;
+            }
+            let (Some(x), Some(y), Some(ms)) = (
+                a["elapsedMs"].as_u64(),
+                b["elapsedMs"].as_u64(),
+                node["elapsedMs"].as_u64(),
+            ) else {
+                continue;
+            };
+            let slower = x.max(y);
+            if ms >= slower.saturating_mul(3) && ms.saturating_sub(slower) >= 250 {
+                node["latencyWarning"] = json!({"baselineUpperMs":slower,"previousSamples":2,
+                    "scope":"same_service_and_node_id","nextStep":"confirm_with_fresh_measurement"});
+            }
+        }
+        Ok(())
+    }
     fn find(&self, grant: &str, key: Uuid) -> Result<Evidence> {
         self.0
             .lock()
@@ -324,12 +372,22 @@ impl Access {
             return Err(stale());
         }
         let mut report = service_report(&raw, &names, chain)?;
+        if !self.services_allowed() {
+            return Err(stale());
+        }
         if chain.is_none() {
+            let context = summary(&options, &CONTEXT);
+            self.shared.services.service_trends(
+                &self.grant,
+                &context,
+                started,
+                &mut report,
+            )?;
             self.shared.services.save(Evidence {
                 grant: self.grant.clone(),
                 at: started,
                 key: Uuid::new_v4(),
-                context: summary(&options, &CONTEXT),
+                context,
                 selector: Value::Null,
                 report: report.clone(),
             })?;
@@ -786,6 +844,35 @@ mod tests {
         sync::atomic::{AtomicBool, Ordering},
     };
 
+    #[test]
+    fn monitor_latency_uses_two_matching_successes_from_the_same_grant() {
+        let history = Reports::default();
+        let now = Instant::now();
+        let context = json!({"networkVersion":2});
+        let row = |ms| json!({"serviceId":"test","nodes":[{"nodeId":"member","matched":true,"elapsedMs":ms}]});
+        for ms in [30, 70] {
+            history
+                .save(Evidence {
+                    grant: "viewer".into(),
+                    context: context.clone(),
+                    selector: Value::Null,
+                    key: Uuid::new_v4(),
+                    at: now - Duration::from_secs(1),
+                    report: row(ms),
+                })
+                .unwrap();
+        }
+        let mut report = row(400);
+        history
+            .service_trends("other", &context, now, &mut report)
+            .unwrap();
+        assert!(report["nodes"][0]["latencyWarning"].is_null());
+        history
+            .service_trends("viewer", &context, now, &mut report)
+            .unwrap();
+        assert_eq!(report["nodes"][0]["latencyWarning"]["baselineUpperMs"], 70);
+    }
+
     fn options(changed: bool) -> Value {
         let (current, rev) = if changed {
             ("private-b", "8.3")
@@ -937,6 +1024,7 @@ Json(json!({"scope":"domain","alternatives":[{"id":id("private-b"),"penalty":0,"
             dir.path().to_str().unwrap(),
             Some("fixture".into()),
             Default::default(),
+            None,
         )
         .unwrap();
         let args = json!({"service_id":"github","chain_id":id("private-chain"),"node_ids":[id("private-b")]});
@@ -1013,6 +1101,7 @@ Json(json!({"scope":"domain","alternatives":[{"id":id("private-b"),"penalty":0,"
             dir.path().to_str().unwrap(),
             Some("fixture".into()),
             Default::default(),
+            None,
         )
         .unwrap();
         let denied = connect(&app, true, false).await;
@@ -1086,6 +1175,7 @@ Json(json!({"scope":"domain","alternatives":[{"id":id("private-b"),"penalty":0,"
             dir.path().to_str().unwrap(),
             Some("fixture".into()),
             Default::default(),
+            None,
         )
         .unwrap();
         let token =

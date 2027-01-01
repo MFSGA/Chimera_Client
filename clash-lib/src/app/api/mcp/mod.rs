@@ -5,9 +5,11 @@ mod active;
 mod insight;
 pub(crate) mod intelligence;
 pub(super) mod inventory;
-pub(super) mod logs;
+mod logs;
+mod monitor;
 mod oauth;
 pub(super) mod operations;
+mod playbook;
 pub(super) mod privacy;
 mod providers;
 mod repair;
@@ -43,6 +45,7 @@ pub struct McpShared {
     pending: oauth::Pending,
     reports: active::Reports,
     repairs: repair::Memory,
+    monitor: Arc<monitor::Monitor>,
     services: active::Reports,
     actions: actions::Queue,
     cancel: CancellationToken,
@@ -54,6 +57,7 @@ pub fn attach(
     cwd: &str,
     secret: Option<String>,
     cancel: CancellationToken,
+    source: Option<&tokio::sync::broadcast::Sender<crate::app::logging::LogEvent>>,
 ) -> std::io::Result<Router> {
     let secret = secret
         .filter(|s| !s.trim().is_empty())
@@ -63,6 +67,7 @@ pub fn attach(
         pending: Default::default(),
         reports: Default::default(),
         repairs: Default::default(),
+        monitor: Default::default(),
         services: Default::default(),
         actions: Default::default(),
         cancel: cancel.clone(),
@@ -73,6 +78,14 @@ pub fn attach(
         .route("/mcp/clients/{id}", axum::routing::delete(revoke_client))
         .with_state(shared.clone())
         .route_layer(super::middlewares::auth::AuthMiddlewareLayer::new(secret));
+    let api = match source {
+        Some(logs) => api.merge(logs::routes(
+            logs,
+            cancel.child_token(),
+            shared.monitor.clone(),
+        )),
+        None => api,
+    };
     let approvals = actions::routes(shared.clone(), api.clone());
     let service = mcp_service(
         ChimeraMcp { api },
@@ -238,6 +251,7 @@ mod tests {
                 dir.path().to_str().unwrap(),
                 Some("fixture".into()),
                 CancellationToken::new(),
+                None,
             )
             .unwrap();
             let token = connect(&app, probe, probe).await;
@@ -420,6 +434,7 @@ mod tests {
             dir.path().to_str().unwrap(),
             Some("fixture".into()),
             CancellationToken::new(),
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -454,6 +469,8 @@ mod tests {
             "plan_node_switch",
             "verify_node_switch",
             "get_recent_logs",
+            "watch_network",
+            "plan_rule",
             "check_leaks",
             "suggest_rules",
         ] {
@@ -609,6 +626,7 @@ mod tests {
             dir.path().to_str().unwrap(),
             Some("fixture".into()),
             CancellationToken::new(),
+            None,
         )
         .unwrap();
         let token = connect_scoped(&app, false, false, true).await;

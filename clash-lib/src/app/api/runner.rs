@@ -648,13 +648,11 @@ impl Runner for ApiRunner {
                 let router_clone = if controller_cfg.mcp {
                     match super::mcp::attach(
                         router_clone,
-                        mcp_api.merge(super::mcp::logs::routes(
-                            &log_source,
-                            cancellation_token.child_token(),
-                        )),
+                        mcp_api,
                         &cwd,
                         controller_cfg.secret.clone(),
                         cancellation_token.child_token(),
+                        Some(&log_source),
                     ) {
                         Ok(routes) => routes,
                         Err(e) => {

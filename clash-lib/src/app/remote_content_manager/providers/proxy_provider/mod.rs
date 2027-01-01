@@ -24,6 +24,12 @@ pub struct ProxyProviderContentSnapshot {
 pub trait ProxyProvider: Provider {
     async fn proxies(&self) -> Vec<AnyOutboundHandler>;
 
+    /// Count published members without touching health checks or cloning nodes.
+    #[cfg(feature = "mcp")]
+    fn cached_member_count(&self) -> Option<usize> {
+        None
+    }
+
     /// Providers without an atomic content revision fail closed when used by
     /// strict DNS bootstrap preflight. Existing provider behavior is unchanged.
     async fn strict_content_snapshot(&self) -> Option<ProxyProviderContentSnapshot> {

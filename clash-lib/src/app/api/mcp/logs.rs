@@ -28,9 +28,9 @@ struct Buffer {
 }
 
 impl Buffer {
-    fn push(&mut self, event: LogEvent) {
+    fn push(&mut self, event: LogEvent) -> Option<&'static str> {
         if !matches!(event.level, LogLevel::Warning | LogLevel::Error) {
-            return;
+            return None;
         }
         let prefix = event
             .msg
@@ -57,12 +57,14 @@ impl Buffer {
             level: event.level,
             category,
         });
+        Some(category)
     }
 }
 
 pub(in crate::app::api) fn routes(
     source: &Sender<LogEvent>,
     cancel: CancellationToken,
+    monitor: Arc<super::monitor::Monitor>,
 ) -> Router {
     let buf = Arc::new(Mutex::new(Buffer::default()));
     let weak = Arc::downgrade(&buf);
@@ -76,7 +78,12 @@ pub(in crate::app::api) fn routes(
             let Some(buffer) = weak.upgrade() else { break };
             let mut state = buffer.lock().unwrap_or_else(|e| e.into_inner());
             match event {
-                Ok(event) => state.push(event),
+                Ok(event) => {
+                    if let Some(category) = state.push(event) {
+                        drop(state);
+                        monitor.warning(category);
+                    }
+                }
                 Err(RecvError::Lagged(n)) => {
                     state.skipped = state.skipped.saturating_add(n)
                 }

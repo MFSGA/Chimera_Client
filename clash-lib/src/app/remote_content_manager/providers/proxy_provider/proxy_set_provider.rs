@@ -449,6 +449,13 @@ impl ProxyProvider for ProxySetProvider {
         self.inner.read().await.proxies.to_vec()
     }
 
+    #[cfg(feature = "mcp")]
+    fn cached_member_count(&self) -> Option<usize> {
+        let _admission = self.publication_gate.try_read().ok()?;
+        let inner = self.inner.try_read().ok()?;
+        (inner.revision != 0).then_some(inner.proxies.len())
+    }
+
     async fn strict_content_snapshot(&self) -> Option<ProxyProviderContentSnapshot> {
         let _admission = self.publication_gate.read().await;
         let inner = self.inner.read().await;

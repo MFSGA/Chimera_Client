@@ -709,6 +709,7 @@ async fn confirm(
             ReloadConfig => K::Reload,
             CheckEgress { .. } => K::Probe,
         };
+        app.shared.monitor.action(&result);
         app.shared
             .store
             .record(

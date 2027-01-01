@@ -32,7 +32,13 @@ dns:
   enable: true
   default-nameserver: [127.0.0.1]
   nameserver: ['udp://127.0.0.1:53535']
-rules: ['MATCH,DIRECT']
+proxy-groups:
+  - name: AI
+    type: select
+    proxies: [DIRECT]
+rules:
+  - DOMAIN,untouched.example,DIRECT
+  - MATCH,DIRECT
 """)
     home = root / "codex"
     home.mkdir()
@@ -212,6 +218,58 @@ url = "{base}/mcp"
 
     original = config.read_bytes()
 
+    if "--intelligence" in sys.argv:
+        first = call("watch_network", policy="observe")
+        assert first["operationsPlan"]["readOnlyChecks"] == [] and not first["reset"]
+        cursor = first["cursor"]
+        current = call("watch_network", after=cursor, wait_seconds=1)
+        assert not current["reset"]
+        snapshot = call("diagnose_network")
+        assert snapshot["operationsPlan"]["execution"] == "advisory_only"
+        assert "operationHistory" in snapshot and "clusters" in snapshot
+
+        target, control = "api.example", "untouched.example"
+        rule = {"host": target, "via": "AI"}
+        preview = call("plan_rule", rule=rule, controls=[control])
+        assert preview["decision"] == "ready" and not preview["applied"]
+        assert [row["changed"] for row in preview["cases"]] == [
+            True,
+            True,
+            False,
+            False,
+        ]
+        protected = call("plan_rule", rule={"host": control, "via": "AI"})
+        assert protected["decision"] == "earlier_rule_wins"
+
+        def first_hop(host, network="tcp"):
+            return call("explain_route", target=host, network=network)["route"]["hops"][
+                0
+            ]["id"]
+
+        baseline = first_hop(target)
+        stable = first_hop(control)
+        change = plan(kind="insert_rule", rule=rule)
+        assert config.read_bytes() == original
+        saved = approve(change)
+        assert saved["status"] == "saved" and saved["reloadRequired"]
+        assert first_hop(target) == baseline
+        restart()
+        assert call("watch_network", after=cursor)["reset"]
+        for network in ("tcp", "udp"):
+            assert first_hop(target, network) == preview["viaId"] != baseline
+            assert first_hop(control, network) == stable
+        version = call("list_config_versions")["versions"][0]
+        assert version["versionId"] == saved["versionId"] and version["restorable"]
+        undo = plan(kind="restore_version", version_id=version["versionId"])
+        assert approve(undo)["status"] == "saved"
+        assert config.read_bytes() == original
+        restart()
+        assert first_hop(target) == baseline and first_hop(control) == stable
+        print(
+            "PASS: advisory monitoring, exact TCP/UDP rule, approval, restart and byte-exact undo"
+        )
+        return
+
     if "--scenario" in sys.argv:
         # The evaluator chooses tools. This harness only simulates the fixture owner
         # for the exact disk operations in the scenario, never a real controller.
@@ -323,8 +381,14 @@ def expire(*_):
 
 
 if __name__ == "__main__":
-    if not __debug__ or len(sys.argv) < 2 or sys.argv[2:] not in ([], ["--scenario"]):
-        sys.exit("Run without -O: python3 tools/mcp_codex_smoke.py /path/to/clash-rs")
+    if (
+        not __debug__
+        or len(sys.argv) < 2
+        or sys.argv[2:] not in ([], ["--scenario"], ["--intelligence"])
+    ):
+        sys.exit(
+            "Run without -O: python3 tools/mcp_codex_smoke.py /path/to/clash-rs [--scenario | --intelligence]"
+        )
     signal.signal(signal.SIGALRM, expire)
     signal.alarm(300 if "--scenario" in sys.argv else 90)
     with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:

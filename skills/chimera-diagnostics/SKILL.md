@@ -1,6 +1,6 @@
 ---
 name: chimera-diagnostics
-description: Diagnose routing, DNS, node health and failures on a running local Chimera Client through its MCP tools. Use for connection explanations, same-group comparisons, manual switch plans and verification.
+description: Diagnose a local Chimera Client through MCP. Use for passive alerts, incident triage, service comparisons, exact rule previews, consented repairs and verification.
 ---
 
 # Chimera Client 诊断
@@ -20,6 +20,22 @@ description: Diagnose routing, DNS, node health and failures on a running local 
 3. 调用 `check_service`，传入 `service_id` 和最多三个 `node_ids`。对比 DNS、TLS 与 HTTP。403 表示本次请求被拒，429 应停止重试。不要断言登录成功、地区限制或账户状态。若需链路诊断，先给 `list_probe_options` 传 `chain_id`，再用相同链 ID 比较当前入口和至多一个替代入口。区分 `frontOnly` 与完整路径，一条路径失败不足以确定某一跳故障。
 4. 对 Smart 组，使用非链式检测结果，两分钟内以同一授权调用 `recommend_backup`，传 `group_id` 和 `service_id`。只推荐 `backup` 返回的候选。说明与预测首选的区别、实测 HTTP 状态、历史惩罚和证据时效。缺少候选时明确说明证据不足。此结果不能作为切换授权。
 
+若 `check_service` 的节点附带 `latencyWarning`，说明这次耗时相较最近两次可比成功样本偏高。报告对照耗时和本次耗时，不能把一次波动归因于服务商或自动安排复测。
+
+## 观察与处置顺序
+
+1. 用户要求观察时先调用 `watch_network`。只看告警用 `{"policy":"observe"}`，需要排查顺序用 `diagnose`，用户在考虑修复时可用 `assisted_repair`。三种策略都只提供建议。
+2. 按用户给定的时间范围继续观察，将上次的 `cursor` 作为 `after`，例如 `{"after":"<cursor>","wait_seconds":15}`。空页只代表没有新告警。若 `reset` 为真，重新调用 `diagnose_network`，不要拼接两段历史。工具缺失时用单次被动诊断并说明限制。
+3. 把 `alerts` 中的历史事件与 `operationsPlan.findings` 中的当前信号分开。优先核实未确认的回退、系统网络、TUN 和 DNS。标有 `awaitingConfirmation` 时继续核对新观测，不能把等待当作已经恢复。多个失败簇即使提示同一步骤也不能合并推断为单组问题。日志突增只能作为线索。订阅成员数下降时先用 `list_proxy_providers` 复核。多次服务检查不匹配可能涉及不同目标。
+4. 先遵循 `readOnlyChecks`，再结合用户问题核实原始证据。发现恢复、权限不足、证据矛盾或版本变化时停止推进修复。`proposedActions` 不授予权限，严禁按数组自动执行。回答中标明观察时间、依据、仍然未知的部分和最小下一步。
+
+## 单条规则预演与恢复
+
+1. 先检查 `suggest_rules` 和 `explain_route`。由用户指定精确域名或 IP，以及已有组名或 DIRECT。不要推断域名后缀、扩大网段、绕开拒绝策略或把节点 UUID 当作组名。
+2. 用 `plan_rule` 预演，例如 `{"rule":{"host":"api.example","via":"AI"},"controls":["untouched.example"]}`。样本 0 是目标，后续按对照输入排序。核对 TCP 和 UDP 的首条命中与变化，说明新规则影响所有端口。若判定非 `ready`、任一对照意外改变或预览不完整，停止操作。
+3. 用户明确要求持久化后，才用 `prepare_action` 提交 `{"action":{"kind":"insert_rule","rule":{"host":"api.example","via":"AI"}}}`。展示插入位置、规则原文和影响。DIRECT 会向目标暴露本机出口。由用户在本机逐次审批。
+4. 写盘后记录 `versionId`。另经确认重载或重启后，复查目标和对照的 TCP、UDP 选路。若涉及动态订阅或规则集，复核组成员和提供者状态，名称相同不代表内容未变。路由预览无法证明真实服务可用。运行时与磁盘规则不一致时停止，先核对是否有用户手改或尚未加载的写盘记录。若需撤销，按下文的磁盘版本流程恢复，再检查一次。
+
 ## 按需检查和切换
 
 仅在用户要求主动检查且允许直连对照时使用 `chimera:probe`。探测包含直接连接，会向选定公共站点暴露出口 IP。没有授权时保留被动诊断结果。
@@ -34,6 +50,7 @@ description: Diagnose routing, DNS, node health and failures on a running local 
 只有用户要求执行时才申请 `chimera:operate`。用 `prepare_action` 提交单个 action，例如 `{"action":{"kind":"set_mode","mode":"configured"}}`。提示用户本人核对本机 Controller 地址、具体影响和参数，在两分钟内打开 approvalUrl 确认。不要代用户提交表单、索取 secret 或把批准链接交给第三方。用 `action_status` 和 action_id 查询结果。超时、断开或结果未知时先读取当前状态。
 
 - 切换或修复还需 probe 授权。用上述报告和节点 ID 申请 select_proxy 或 repair_route。后者会复测并在失败时尝试回退。rollback_unverified 时请用户核对实际节点。
+- 若 `check_node_health` 返回 `repairAdvice`，说明推荐的当次测量值、历史改善次数、失败次数与冷却状态。候选为空时保留原选择。仅 `effect=alternative_verified_control_failed` 表示新节点在复测中通过且旧路径仍失败。两条路径都恢复时不能把恢复归功于切换，更不能用固定目标的 TLS 成功断言用户的业务已恢复。
 - check_egress 会让 Cloudflare 看到直连与代理出口。仅在用户同意后使用。结果仅代表该站点。
 - dns_query、订阅刷新及健康检查可能外联。关闭连接和重置 DNS 无法撤销。执行前说明影响范围。
 - validate_config 仅接受脱敏片段。update_config 仅影响运行时解析器的 IPv6 开关。reload_config 读取当前文件，重载后重新连接核验。
