@@ -57,8 +57,10 @@ pub(crate) fn clusters<'a>(
         at: i64,
         later: bool,
         count: usize,
+        recent: usize,
         signals: Vec<(Option<crate::app::dispatcher::attribution::Cause>, usize)>,
     }
+    let now = chrono::Utc::now().timestamp_millis();
     let mut groups = HashMap::new();
     let mut rows = Vec::new();
     for e in entries.take(128).filter(|e| e.current(versions)) {
@@ -87,12 +89,16 @@ pub(crate) fn clusters<'a>(
                 at: d.recorded_at_ms,
                 later: *recovered,
                 count: 0,
+                recent: 0,
                 signals: Vec::new(),
             });
             rows.len() - 1
         });
         let item = &mut rows[i];
         item.count += 1;
+        item.recent += usize::from(
+            (0..=120_000).contains(&now.saturating_sub(d.recorded_at_ms)),
+        );
         if let Some((_, n)) = item.signals.iter_mut().find(|(c, _)| *c == cause) {
             *n += 1
         } else {
@@ -106,7 +112,7 @@ pub(crate) fn clusters<'a>(
             let label=cause.map(|c|json!(c)).unwrap_or_else(||json!("noResponse"));
             signals[label.as_str().unwrap_or("unknown")]=json!(n);
         }
-        json!({"sampleFlowId":row.flow,"lastAtMs":row.at,"laterOpened":row.later,"count":row.count,"signals":signals})
+        json!({"sampleFlowId":row.flow,"lastAtMs":row.at,"laterOpened":row.later,"count":row.count,"recentCount":row.recent,"signals":signals})
     }).collect())
 }
 

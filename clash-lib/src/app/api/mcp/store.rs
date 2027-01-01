@@ -94,9 +94,9 @@ pub(super) enum EventKind {
 }
 #[derive(Serialize, Deserialize, Clone, Copy)]
 pub(super) struct Event {
-    at: i64,
-    kind: EventKind,
-    verified: Option<bool>,
+    pub(super) at: i64,
+    pub(super) kind: EventKind,
+    pub(super) verified: Option<bool>,
 }
 impl Store {
     pub(super) fn events(&self) -> Vec<Event> {

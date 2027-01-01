@@ -281,14 +281,26 @@ impl ChimeraMcp {
                 row["rankedCauses"] = super::intelligence::rank(row);
             }
         }
-        if let Some(store) = ctx
-            .extensions
-            .get::<http::request::Parts>()
-            .and_then(|p| p.extensions.get::<std::sync::Arc<super::store::Store>>())
-        {
-            report["operationHistory"] = json!(store.events());
-        }
+        super::monitor::Reader::require(&ctx)?
+            .enrich(self, &mut report)
+            .await?;
         Ok(CallToolResult::structured(report))
+    }
+
+    #[tool(
+        description = "Watch passive, redacted anomalies and get a prioritized advisory plan. Pass the previous cursor as after, wait_seconds 0..15 and policy observe, diagnose or assisted_repair. No probing or changes. On reset refresh diagnosis.",
+        annotations(read_only_hint = true)
+    )]
+    async fn watch_network(
+        &self,
+        Parameters(input): Parameters<super::monitor::Watch>,
+        ctx: RequestContext<RoleServer>,
+    ) -> ResultData {
+        Ok(CallToolResult::structured(
+            super::monitor::Reader::require(&ctx)?
+                .watch(self, input)
+                .await?,
+        ))
     }
 
     #[tool(

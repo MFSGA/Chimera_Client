@@ -110,6 +110,8 @@ pub(super) fn routes(
 ) -> Router {
     let insight = super::insight::routes(outbound.clone(), router.clone())
         .merge(super::rule_plan::routes(outbound.clone(), router.clone()));
+    let inventory = outbound.clone();
+    let members = move || async move { Json(inventory.cached_provider_members()) };
     let nodes = outbound.clone();
     let proxies = move |Query(page): Query<Window>| async move {
         let (total, entries) = if let Some(key) = page.provider_id {
@@ -173,6 +175,7 @@ pub(super) fn routes(
         Ok::<_, StatusCode>(Json(explain(provider, target)))
     };
     insight
+        .route("/__mcp/provider-members", get(members))
         .route("/__mcp/proxies", get(proxies))
         .route("/__mcp/proxy-providers", get(proxy_providers))
         .route("/__mcp/rule-providers", get(rule_providers))
