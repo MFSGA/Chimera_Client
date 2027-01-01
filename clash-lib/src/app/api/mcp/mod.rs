@@ -3,6 +3,7 @@
 mod actions;
 mod active;
 pub(super) mod context;
+pub(super) mod history;
 mod insight;
 pub(crate) mod intelligence;
 pub(super) mod inventory;
@@ -472,6 +473,9 @@ mod tests {
             "plan_node_switch",
             "verify_node_switch",
             "get_recent_logs",
+            "get_incident_timeline",
+            "analyze_app_impact",
+            "compare_repair_effect",
             "watch_network",
             "plan_rule",
             "check_leaks",

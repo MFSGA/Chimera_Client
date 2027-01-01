@@ -103,6 +103,9 @@ pub(crate) struct DnsFacts {
 #[derive(Clone, educe::Educe)]
 #[educe(Debug)]
 pub(crate) struct AttemptContext {
+    /// TCP routing start or UDP association dial start. Used only with
+    /// monotonic timestamps, including the approval execution interval.
+    pub started_at: tokio::time::Instant,
     pub inbound: Type,
     pub process_status: &'static str,
     pub lookup_mode: FindProcessMode,
@@ -167,6 +170,7 @@ impl AttemptContext {
     ) -> Option<Box<Self>> {
         enabled.then(|| {
             Box::new(Self {
+                started_at: tokio::time::Instant::now(),
                 inbound: session.typ,
                 process_status: "not_requested",
                 lookup_mode: mode,
@@ -250,15 +254,19 @@ impl AttemptContext {
 
     // UDP's public decision records the effective node. Keep a private
     // identity for the requested logical outbound only on association setup.
+    pub(crate) fn group_key(requested: &str) -> u64 {
+        static GROUP_KEY: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+        GROUP_KEY.hash_one(requested)
+    }
+
     pub(crate) fn start_udp(
         enabled: bool,
         session: &Session,
         mode: FindProcessMode,
         requested: &str,
     ) -> Option<Box<Self>> {
-        static GROUP_KEY: LazyLock<RandomState> = LazyLock::new(RandomState::new);
         let mut facts = Self::start(enabled, session, mode)?;
-        facts.udp_group = Some(GROUP_KEY.hash_one(requested));
+        facts.udp_group = Some(Self::group_key(requested));
         Some(facts)
     }
 

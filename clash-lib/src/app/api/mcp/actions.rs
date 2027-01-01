@@ -107,6 +107,21 @@ struct Ticket {
     before: Value,
     at: Instant,
     result: Value,
+    group: Option<u64>,
+    executed: Option<(Instant, Instant, super::store::EventKind)>,
+}
+
+/// Minimal copy of a completed receipt, kept within its original grant and TTL.
+/// Never include arguments, approval URLs, destinations, node IDs or secrets.
+#[derive(Clone, Copy)]
+pub(super) struct Execution {
+    pub id: Uuid,
+    pub started: Instant,
+    pub finished: Instant,
+    pub kind: super::store::EventKind,
+    pub status: &'static str,
+    pub versions: (u64, u64, u64),
+    pub group: Option<u64>,
 }
 
 #[derive(Default)]
@@ -116,6 +131,52 @@ pub(super) struct Queue {
 }
 
 impl Queue {
+    pub(super) fn executions(&self, grant: &str, instance: Uuid) -> Vec<Execution> {
+        let Ok(entries) = self.entries.lock() else {
+            return Vec::new();
+        };
+        entries
+            .iter()
+            .filter_map(|(id, t)| {
+                let (started, finished, kind) = t.executed?;
+                if t.grant != grant
+                    || t.at.elapsed() >= TTL
+                    || t.context["instanceId"].as_str()?.parse::<Uuid>().ok()?
+                        != instance
+                {
+                    return None;
+                }
+                let status = match t.result["status"].as_str() {
+                    Some("verified") => "verified",
+                    Some("selection_verified") => "selection_verified",
+                    Some("selection_and_tls_verified") => {
+                        "selection_and_tls_verified"
+                    }
+                    Some("rolled_back") => "rolled_back",
+                    Some("rollback_unverified") => "rollback_unverified",
+                    Some("dns_reset") => "dns_reset",
+                    Some("saved") => "saved",
+                    Some("completed") => "completed",
+                    Some("accepted") => "accepted",
+                    _ => "unverified",
+                };
+                Some(Execution {
+                    id: *id,
+                    started,
+                    finished,
+                    kind,
+                    status,
+                    versions: (
+                        t.context["configVersion"].as_u64()?,
+                        t.context["policyVersion"].as_u64()?,
+                        t.context["networkVersion"].as_u64()?,
+                    ),
+                    group: t.group,
+                })
+            })
+            .collect()
+    }
+
     fn lookup(&self, key: Uuid) -> Option<Ticket> {
         let mut entries = self.entries.lock().ok()?;
         entries.retain(|_, t| t.at.elapsed() < TTL);
@@ -232,7 +293,17 @@ impl Operator {
         let key = Uuid::new_v4();
         let description = action.description();
         let result = json!({"actionId":key,"approvalUrl":format!("{}/mcp/actions/{key}",self.base),"status":"pending","expiresInSeconds":120,"effect":description,"before":before});
+        let group = match &action {
+            Action::SelectProxy { report_id, .. }
+            | Action::RepairRoute { report_id, .. } => self
+                .shared
+                .reports
+                .group_key(&self.grant, parse(report_id)?),
+            _ => None,
+        };
         let ticket = Ticket {
+            group,
+            executed: None,
             grant: self.grant.clone(),
             base: self.base.clone(),
             action,
@@ -688,9 +759,13 @@ async fn confirm(
     }
     // Do not abandon a switch between mutation and rollback on browser disconnect.
     let task = tokio::spawn(async move {
+        // Exclude every dial overlapping validation, mutation, verification
+        // or rollback. The proposal timestamp is not an execution boundary.
+        let started = Instant::now();
         let result = apply(&app,&ticket).await.unwrap_or_else(|_| {
             json!({"status":"unverified","nextStep":"refresh_state_before_retry"})
         });
+        let finished = Instant::now();
         use super::store::EventKind as K;
         use Action::*;
         let kind = match &ticket.action {
@@ -726,6 +801,7 @@ async fn confirm(
         if let Ok(mut entries) = app.shared.actions.entries.lock()
             && let Some(t) = entries.get_mut(&key)
         {
+            t.executed = Some((started, finished, kind));
             t.result = result.clone();
         }
         result

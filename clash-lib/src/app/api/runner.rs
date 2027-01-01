@@ -598,6 +598,11 @@ impl Runner for ApiRunner {
                 .clone()
                 .with_state(app_state.clone())
                 .merge(inventory)
+                .merge(super::mcp::history::routes(
+                    instance_id,
+                    app_state.statistics_manager.clone(),
+                    global_state.clone(),
+                ))
                 .merge(operations)
                 .merge(super::mcp::versions::routes(
                     global_state.clone(),

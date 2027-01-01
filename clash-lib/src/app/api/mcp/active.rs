@@ -113,6 +113,17 @@ impl Reports {
         }
         Ok(())
     }
+    /// Bind a switch receipt to the requested group without retaining its name.
+    pub(super) fn group_key(&self, grant: &str, key: Uuid) -> Option<u64> {
+        let rows = self.0.lock().ok()?;
+        let row = rows
+            .iter()
+            .find(|e| e.grant == grant && e.key == key && e.at.elapsed() < TTL)?;
+        Some(crate::app::flow::evidence::AttemptContext::group_key(
+            row.selector["group"].as_str()?,
+        ))
+    }
+
     fn find(&self, grant: &str, key: Uuid) -> Result<Evidence> {
         self.0
             .lock()

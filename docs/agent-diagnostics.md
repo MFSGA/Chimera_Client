@@ -1424,3 +1424,13 @@ NXDOMAIN 引导核对域名及 DNS 策略，规则阶段返回地址后建联失
 实测返回 `unavailable`。同名应用重试与多网卡对照使用构造记录验证。
 未测真实公网、特权 TUN、跨平台互操作、全量 CI 或模型准确率。下一步可在用户同意的实际环境
 复核应用归属和网卡切换，保留未知值。回退时可先关闭 MCP 或撤销名称授权，按逆序撤销本批提交。
+
+## 故障时间线、应用范围与修复对照
+
+基于 codex/ai-intelligence 的 9daa2051。沿用本地 clash-rs 和 meow-rs 参考实现的有界历史与实例隔离思路，复用 Client 的决策、关闭记录、授权回执和匿名进程键。没有新增后台任务、探测、磁盘历史或公开 Controller 路由。
+
+- `get_incident_timeline` 需要 instance_id。可加 flow_id 聚焦同目标、端口和协议。默认回看 120 秒，最长 300 秒，最近 32 条按时间正序返回，最多 64 条。告警只来自已观测的记录，操作只包含本授权仍有效的回执。
+- `analyze_app_impact` 需要 instance_id、flow_id。以同逻辑出口的匿名进程键分组，最多展示 12 组。未知进程、其他出口分开统计。同名进程可能合并，UDP 仅表明关联建立。
+- `compare_repair_effect` 需要 instance_id、before_flow_id。手动对比增加 after_flow_id，按操作对比增加 action_id。操作窗口每侧最长 120 秒，排除跨执行区间的尝试。旧连接仅在干预前已关闭时计入接收证据。失败率差按后减前计算，单位为基点。建连耗时包含本地处理，不能视为网络 RTT。回执过期、版本变化或样本淘汰后需重新采样。
+- 所有视图最多读取 256 条决策，历史不保证完整。验证可运行 `cargo test --offline --locked -p clash-lib --features mcp --lib -- incident_scope_excludes local_consent_tool_discovery` 和 `python3 tools/mcp_codex_smoke.py target/debug/clash-rs --context`。未覆盖真实多应用流量、特权网络或跨平台性能。
+本机两项定向测试和隔离 Codex 回环联调通过。首次纯 IP 失败连接等待 5 秒超时，测试等待调整为 18 秒后复测通过。
