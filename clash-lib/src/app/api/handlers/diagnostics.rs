@@ -18,7 +18,7 @@ use crate::{
         api::AppState,
         dispatcher::{
             FlowLifecycle, RecentClosure, StatisticsManager,
-            attribution::{Attribution, Cause},
+            attribution::{Attribution, Cause, Comparison},
         },
         dns::{DnsHealthStatus, ThreadSafeDNSResolver},
         flow::{PathDecisionRecord, PathExecutionOutcome},
@@ -281,12 +281,18 @@ struct FlowDetail {
     lifecycle: Option<FlowLifecycle>,
     decision: Option<Decision>,
     attribution: Attribution,
+    #[cfg(feature = "mcp")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    context: Option<serde_json::Value>,
 }
 
 async fn flow_detail(
     State(state): State<Diagnostics>,
     Path(id): Path<String>,
     Query(query): Query<InstanceQuery>,
+    #[cfg(feature = "mcp")] request: Option<
+        axum::Extension<crate::app::api::mcp::context::Request>,
+    >,
 ) -> impl IntoResponse {
     let headers = [(CACHE_CONTROL, "no-store")];
     let Ok(flow_id) = Uuid::parse_str(&id) else {
@@ -298,6 +304,8 @@ async fn flow_detail(
     // The two retention windows are independent. A failed attempt may never
     // have entered statistics, while a long-lived tracker can outlast Explain.
     let lifecycle = state.statistics.flow_lifecycle(flow_id).await;
+    #[cfg(feature = "mcp")]
+    let context;
     let status = state.global.lock().await.network_status.clone();
     let (
         (config_version, policy_version, network_version, _),
@@ -309,8 +317,25 @@ async fn flow_detail(
             .recent_path_decisions()
             .find(|entry| entry.decision.flow_id == flow_id);
         let versions = status.decision_versions();
-        let attribution =
-            Attribution::describe(&status, versions, attempt, lifecycle.as_ref());
+        let comparison = Comparison::Recorded;
+        #[cfg(feature = "mcp")]
+        let comparison = if request.is_some() {
+            Comparison::Logical
+        } else {
+            comparison
+        };
+        let attribution = Attribution::describe(
+            &status,
+            versions,
+            attempt,
+            lifecycle.as_ref(),
+            comparison,
+        );
+        #[cfg(feature = "mcp")]
+        {
+            context = request
+                .map(|request| request.snapshot(&status, attempt, &attribution));
+        }
         let decision = attempt.map(Decision::from);
         (versions, decision, attribution)
     };
@@ -328,6 +353,8 @@ async fn flow_detail(
             lifecycle,
             decision,
             attribution,
+            #[cfg(feature = "mcp")]
+            context: context.map(|facts| facts.report(state.instance_id)),
         }),
     )
         .into_response()
@@ -346,6 +373,7 @@ mod tests {
                 StoredPathDecision {
                     decision,
                     evidence: None,
+                    context: None,
                     stored_at: tokio::time::Instant::now(),
                 }
             })
@@ -409,6 +437,8 @@ mod tests {
         let mut entry = StoredPathDecision {
             decision: record(),
             evidence: None,
+            #[cfg(feature = "mcp")]
+            context: None,
             stored_at: tokio::time::Instant::now(),
         };
         entry.decision.outcome = PathExecutionOutcome::Connected;

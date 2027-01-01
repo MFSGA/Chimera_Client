@@ -3,6 +3,9 @@
 //! These types describe a connection and possible paths. They do not resolve
 //! names, select routes, bind sockets, or infer link types from interface names.
 
+#[cfg(feature = "mcp")]
+pub(crate) mod evidence;
+
 use std::net::{IpAddr, SocketAddr};
 
 use serde::{Deserialize, Serialize};

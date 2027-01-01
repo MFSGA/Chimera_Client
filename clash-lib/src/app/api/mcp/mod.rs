@@ -2,6 +2,7 @@
 //! Opt-in MCP with separate consent for fixed-target probes. Only merged into the authenticated TCP controller.
 mod actions;
 mod active;
+pub(super) mod context;
 mod insight;
 pub(crate) mod intelligence;
 pub(super) mod inventory;
@@ -165,6 +166,7 @@ async fn list_clients(State(shared): State<Arc<McpShared>>) -> impl IntoResponse
                 "clientId": g.client_id,
                 "clientName": g.client_name,
                 "scope": g.scope,
+                "labels": g.labels,
                 "createdAt": g.created_at,
                 "lastUsed": g.last_used,
             })
@@ -461,6 +463,7 @@ mod tests {
             "list_rule_providers",
             "match_rule_provider",
             "explain_route",
+            "get_flow_context",
             "diagnose_failure",
             "recommend_backup",
             "list_probe_options",
@@ -491,6 +494,16 @@ mod tests {
                 "explain_route",
                 json!({"target":"example.test","network":"bad"}),
                 "Expected tcp",
+            ),
+            (
+                "get_flow_context",
+                json!({"instance_id":uuid::Uuid::nil(),"flow_id":uuid::Uuid::nil(),"include_labels":true}),
+                "require separate consent",
+            ),
+            (
+                "get_flow_context",
+                json!({"instance_id":uuid::Uuid::nil(),"flow_id":uuid::Uuid::nil()}),
+                "dnsTimeout",
             ),
             (
                 "diagnose_failure",

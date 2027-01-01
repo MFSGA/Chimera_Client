@@ -22,6 +22,7 @@ pub(in crate::app::api) fn routes(
     outbound: crate::app::outbound::manager::ThreadSafeOutboundManager,
     router: ThreadSafeRouter,
     stats: Arc<StatisticsManager>,
+    instance: uuid::Uuid,
 ) -> Router {
     let providers = super::providers::routes(outbound, router.clone());
     let audit = router.clone();
@@ -41,15 +42,25 @@ pub(in crate::app::api) fn routes(
                     crate::session::Network::Tcp => "tcp",
                     crate::session::Network::Udp => "udp",
                 };
+                // Active trackers may outlive the decision ring. Keep their
+                // opening metadata distinguishable from current reachability.
+                let app = info.session_holder.process_name.as_deref()
+                    .and_then(crate::app::flow::evidence::basename)
+                    .map(|name|super::context::application_key(instance,name));
+                let paths = info.network_paths.iter().take(4).map(|p|json!({
+                    "interfaceKey":super::context::interface_key(instance,&p.interface),
+                    "networkVersion":p.network_generation,"family":p.family
+                })).collect::<Vec<_>>();
                 json!({
-                    "id": info.uuid,
+                    "id": info.uuid,"processKey":app,"inbound":info.session_holder.typ,
+                    "openingPaths":paths,"pathsTruncated":info.network_paths.len()>4,
                     "network": network,
                     "upload": info.upload_total.load(Ordering::Relaxed),
                     "download": info.download_total.load(Ordering::Relaxed)
                 })
             })
             .collect();
-        Json(json!({"total":total,"connections":connections}))
+        Json(json!({"instanceId":instance,"total":total,"connections":connections}))
     };
     providers
         .route(

@@ -1091,7 +1091,17 @@ impl EnhancedResolver {
         m.add_query(q);
         m.metadata.recursion_desired = true;
 
-        let result = self.exchange(&m).await?;
+        let result = self.exchange(&m).await;
+        #[cfg(feature = "mcp")]
+        if !matches!(&result, Ok(reply) if reply.metadata.response_code==op::ResponseCode::NoError)
+        {
+            crate::app::flow::evidence::lookup(
+                &m,
+                result.as_ref().ok().map(|r| r.metadata.response_code),
+                false,
+            );
+        }
+        let result = result?;
         match result.metadata.response_code {
             op::ResponseCode::NoError => {}
             op::ResponseCode::NXDomain => {
@@ -1108,6 +1118,12 @@ impl EnhancedResolver {
         // Mixed or malformed answers must not pass the wrong address family
         // to the family-specific resolve_v4 / resolve_v6 callers.
         let ip_list = Self::ip_list_of_message_for_type(&result, record_type);
+        #[cfg(feature = "mcp")]
+        crate::app::flow::evidence::lookup(
+            &m,
+            Some(result.metadata.response_code),
+            !ip_list.is_empty(),
+        );
         if ip_list.is_empty() {
             return Err(anyhow!("DNS NODATA for hostname: {host} ({record_type})"));
         }
