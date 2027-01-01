@@ -826,8 +826,7 @@ async fn s04bb_bound_wire_refuses_missing_encrypted_pin_before_dial() {
     let profiles = CompiledDnsPolicy {
         profiles: std::collections::HashMap::from([(
             "trusted".into(),
-            crate::app::dns::Config::parse_nameserver(&["tls://dns.example".into()])
-                .unwrap(),
+            vec![crate::app::dns::test_support::dot_server("dns.example")],
         )]),
         rules: Vec::new(),
     };
@@ -1032,8 +1031,7 @@ async fn s04bc_selected_dynamic_leaf_cycle_fails_before_cache_or_dial() {
     let profiles = CompiledDnsPolicy {
         profiles: std::collections::HashMap::from([(
             "trusted".into(),
-            crate::app::dns::Config::parse_nameserver(&["tls://dns.example".into()])
-                .unwrap(),
+            vec![crate::app::dns::test_support::dot_server("dns.example")],
         )]),
         rules: Vec::new(),
     };

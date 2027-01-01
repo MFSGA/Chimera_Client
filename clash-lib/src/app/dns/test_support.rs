@@ -3,6 +3,21 @@ use std::{io, net::SocketAddr};
 use anyhow::Context;
 use tokio::net::{TcpListener, UdpSocket};
 
+use super::config::{DNSNetMode, NameServer};
+
+// Strict egress checks run before dialing, even in builds where the config
+// parser correctly rejects encrypted upstreams without a crypto backend.
+pub(crate) fn dot_server(host: &str) -> NameServer {
+    NameServer {
+        net: DNSNetMode::DoT,
+        host: url::Host::parse(host).unwrap(),
+        port: 853,
+        interface: None,
+        proxy: None,
+        doh_path: None,
+    }
+}
+
 const LOOPBACK_SOCKET_BIND_ATTEMPTS: usize = 64;
 
 pub(crate) async fn reserve_loopback_tcp_udp_sockets()

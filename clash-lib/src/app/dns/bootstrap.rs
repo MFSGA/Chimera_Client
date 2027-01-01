@@ -334,12 +334,9 @@ mod tests {
             empty
                 .transport()
                 .unwrap()
-                .validate_server(
-                    &crate::app::dns::Config::parse_nameserver(&[
-                        "tls://dns.example".into()
-                    ])
-                    .unwrap()[0]
-                )
+                .validate_server(&crate::app::dns::test_support::dot_server(
+                    "dns.example"
+                ))
                 .is_err()
         );
     }

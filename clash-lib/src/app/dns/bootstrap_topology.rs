@@ -352,10 +352,14 @@ proxy-groups:
   - {name: outer, type: select, proxies: [numeric, named]}
 "#;
         assert!(
-            check(yaml, "outer", "tls://dns.example")
-                .unwrap_err()
-                .to_string()
-                .contains("cycle")
+            validate_configured_strict_egress(
+                &serde_yaml::from_str(yaml).unwrap(),
+                "outer",
+                &[crate::app::dns::test_support::dot_server("dns.example")],
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("cycle")
         );
         assert!(
             check(yaml, "outer", "udp://192.0.2.53")

@@ -1006,11 +1006,7 @@ async fn s03b_hostname_bootstrap_and_unimplemented_wire_fail_closed() {
     // S03c no longer treats DoT as entirely unsupported; an IP
     // hostname is rejected because it cannot provide a safe DNS TLS
     // identity under the strict DoT/DoH policy.
-    let unsafe_ip_tls = crate::app::dns::Config::parse_nameserver(&[
-        "tls://127.0.0.1:853".to_owned(),
-    ])
-    .unwrap()
-    .remove(0);
+    let unsafe_ip_tls = crate::app::dns::test_support::dot_server("127.0.0.1");
     let result = DnsStrictWireTransport
         .exchange(
             &unsafe_ip_tls,
@@ -1019,10 +1015,12 @@ async fn s03b_hostname_bootstrap_and_unimplemented_wire_fail_closed() {
         )
         .await
         .unwrap_err();
-    assert!(
-        result.to_string().contains("IP-hostname bypass forbidden"),
-        "{result}"
-    );
+    let expected = if cfg!(any(feature = "aws-lc-rs", feature = "ring")) {
+        "IP-hostname bypass forbidden"
+    } else {
+        "needs the aws-lc-rs or ring feature"
+    };
+    assert!(result.to_string().contains(expected), "{result}");
 }
 
 #[tokio::test]
@@ -1139,11 +1137,7 @@ async fn s03b_mixed_unsupported_encrypted_profile_is_rejected_before_udp_dial() 
         egress: DnsEgress::Proxy("DNS-OUT".into()),
         servers: vec![
             server("127.0.0.1:55335".parse().unwrap(), "udp"),
-            crate::app::dns::Config::parse_nameserver(&[
-                "tls://127.0.0.1:853".to_string()
-            ])
-            .unwrap()
-            .remove(0),
+            crate::app::dns::test_support::dot_server("127.0.0.1"),
         ],
         outbound,
     };
