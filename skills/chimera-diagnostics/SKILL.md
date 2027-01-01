@@ -13,6 +13,13 @@ description: Diagnose routing, DNS, node health and failures on a running local 
 - 用 `explain_route` 预览指定目标。遇到 `ip_required` 仅在已有可信解析结果时提供 `resolved_ip`。实际连接和离线预测分开报告。用 `check_leaks` 只能发现待核查项，不能证明公网出口或 DNS 未泄漏。
 - 用 `list_proxies` 和 `recommend_backup` 判断同组备选。健康缓存可能过期，同名节点共用记录。不要把未测样本当成故障。
 
+## 集中失败与服务实测
+
+1. 先调用 `diagnose_network`，按 `clusters` 查看近期失败和 `rankedCauses`。使用 `sampleFlowId` 与同一份报告的 `instanceId` 查询单条证据。后缀分组可能包含不同服务。只有目标能与用户问题对应时，才把分组归因到具体服务。操作历史仅表示时间顺序，不能证明因果关系。
+2. 用户同意后，用 `list_probe_options` 查询已配置服务。缺少服务列表时检查本机 OAuth 中的主动检测和服务检测授权。不要代替用户授权或拼接任意 URL。列表为空时说明缺少目标，通用测速不能证明目标可用。
+3. 调用 `check_service`，传入 `service_id` 和最多三个 `node_ids`。对比 DNS、TLS 与 HTTP。403 表示本次请求被拒，429 应停止重试。不要断言登录成功、地区限制或账户状态。若需链路诊断，先给 `list_probe_options` 传 `chain_id`，再用相同链 ID 比较当前入口和至多一个替代入口。区分 `frontOnly` 与完整路径，一条路径失败不足以确定某一跳故障。
+4. 对 Smart 组，使用非链式检测结果，两分钟内以同一授权调用 `recommend_backup`，传 `group_id` 和 `service_id`。只推荐 `backup` 返回的候选。说明与预测首选的区别、实测 HTTP 状态、历史惩罚和证据时效。缺少候选时明确说明证据不足。此结果不能作为切换授权。
+
 ## 按需检查和切换
 
 仅在用户要求主动检查且允许直连对照时使用 `chimera:probe`。探测包含直接连接，会向选定公共站点暴露出口 IP。没有授权时保留被动诊断结果。

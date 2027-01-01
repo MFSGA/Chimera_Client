@@ -191,6 +191,60 @@ impl Access {
         Ok(options)
     }
 
+    pub(super) async fn service_backup(
+        &self,
+        mcp: &ChimeraMcp,
+        group: &str,
+        service: &str,
+    ) -> Result<Value> {
+        if !self.services_allowed() {
+            return Err(invalid("Approve service checks first."));
+        }
+        let opts = self.options(mcp, None).await?;
+        let context = summary(&opts, &CONTEXT);
+        let host = opts["services"]
+            .as_array()
+            .and_then(|items| items.iter().find(|p| p["id"] == service))
+            .and_then(|p| p["host"].as_str())
+            .ok_or_else(stale)?;
+        let sample = self
+            .shared
+            .services
+            .0
+            .lock()
+            .map_err(|_| unavailable())?
+            .iter()
+            .rev()
+            .find(|s| {
+                s.grant == self.grant
+                    && s.context == context
+                    && s.report["serviceId"] == service
+            })
+            .cloned()
+            .ok_or_else(stale)?;
+        if sample.at.elapsed() >= TTL {
+            return Err(stale());
+        }
+        let query = super::tools::target_query(host)?;
+        let scores = mcp
+            .read(&format!("/__mcp/backup/{group}?{query}&service=true"))
+            .await?;
+        if !scores["alternatives"].is_array() {
+            return Err(invalid("Use a Smart group."));
+        }
+        if summary(&mcp.read("/diagnostics").await?, &CONTEXT) != context
+            || sample.at.elapsed() >= TTL
+            || !self.services_allowed()
+        {
+            return Err(stale());
+        }
+        let mut result = sample.report;
+        super::intelligence::recommend(&mut result, Some(&scores));
+        result["groupId"] = json!(group);
+        result["scope"] = scores["scope"].clone();
+        result["sampleAgeMs"] = json!(sample.at.elapsed().as_millis());
+        Ok(result)
+    }
     fn services_allowed(&self) -> bool {
         self.shared
             .store
@@ -260,6 +314,7 @@ impl Access {
         req["requestId"] = json!(Uuid::new_v4());
         req["chain"] = options["chain"].clone();
         req["proxies"] = json!(names);
+        let started = Instant::now();
         let raw = self.call(mcp, "", Some((req.clone(), false))).await?;
         if summary(&req, &CONTEXT) != summary(&raw, &CONTEXT)
             || ["requestId", "serviceId", "target", "chain"]
@@ -268,7 +323,18 @@ impl Access {
         {
             return Err(stale());
         }
-        let report = service_report(&raw, &names, chain)?;
+        let mut report = service_report(&raw, &names, chain)?;
+        if chain.is_none() {
+            self.shared.services.save(Evidence {
+                grant: self.grant.clone(),
+                at: started,
+                key: Uuid::new_v4(),
+                context: summary(&options, &CONTEXT),
+                selector: Value::Null,
+                report: report.clone(),
+            })?;
+        }
+        super::intelligence::recommend(&mut report, None);
         use super::store::EventKind;
         self.shared
             .store
@@ -842,6 +908,11 @@ mod tests {
         };
         let api = Router::new()
             .route("/diagnostics", get(|| async { Json(options(false)) }))
+            .route("/__mcp/backup/{group}",get(|Query(args):Query<HashMap<String,String>>|async move{
+assert_eq!(args["target"],"github.com:443");
+assert_eq!(args["service"],"true");
+Json(json!({"scope":"domain","alternatives":[{"id":id("private-b"),"penalty":0,"adjustedDelayMs":19}]}))
+}))
             .route(PATH, get(settings).post(run));
         let app = attach(
             Router::new(),
@@ -863,8 +934,39 @@ mod tests {
                 .await;
         let data = invoke(&app, &token, "check_service", args).await;
         assert!(
+            data.contains(&id("private-b").to_string())
+                && data.contains("full_chain_alternative"),
+            "{data}"
+        );
+        assert!(
             data.contains("check_service_access") && data.contains("frontOnly"),
             "{data}"
+        );
+        let backup = json!({"service_id":"github","group_id":id("private-smart")});
+        assert!(
+            invoke(&app, &token, "recommend_backup", backup.clone())
+                .await
+                .contains("stale")
+        );
+        let probe = json!({"service_id":"github","node_ids":[id("private-a"),id("private-b")]});
+        assert!(
+            invoke(&app, &token, "check_service", probe)
+                .await
+                .contains("bestMeasured")
+        );
+        let response =
+            invoke(&app, &token, "recommend_backup", backup.clone()).await;
+        assert!(
+            response.contains("service_and_smart") && response.contains("scoreMs"),
+            "{response}"
+        );
+        let other =
+            super::super::tests::connect_services(&app, true, true, false, true)
+                .await;
+        assert!(
+            invoke(&app, &other, "recommend_backup", backup)
+                .await
+                .contains("stale")
         );
     }
     #[tokio::test]

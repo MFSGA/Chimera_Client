@@ -125,13 +125,15 @@ struct RouteInput {
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct BackupInput {
+    /// Optional configured service ID. Smart only. Run check_service without a chain first. Exclusive with target.
+    service_id: Option<String>,
     /// Group UUID from list_proxies or explain_route.
     group_id: String,
     /// Optional TCP destination for Smart site learning.
     target: Option<String>,
 }
 
-fn target_query(target: &str) -> Result<String, ErrorData> {
+pub(super) fn target_query(target: &str) -> Result<String, ErrorData> {
     let addr = super::providers::destination(target)
         .ok_or_else(|| ErrorData::invalid_params("Invalid host or port", None))?;
     Ok(url::form_urlencoded::Serializer::new(String::new())
@@ -566,8 +568,22 @@ impl ChimeraMcp {
     async fn recommend_backup(
         &self,
         Parameters(input): Parameters<BackupInput>,
+        ctx: RequestContext<RoleServer>,
     ) -> ResultData {
         let key = provider_key(&input.group_id)?;
+        if let Some(service) = input.service_id {
+            if input.target.is_some() {
+                return Err(ErrorData::invalid_params(
+                    "Choose service_id or target",
+                    None,
+                ));
+            }
+            return Ok(CallToolResult::structured(
+                Access::require(&ctx)?
+                    .service_backup(self, &key.to_string(), &service)
+                    .await?,
+            ));
+        }
         let query = input
             .target
             .as_deref()
