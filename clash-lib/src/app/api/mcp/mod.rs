@@ -10,6 +10,7 @@ mod oauth;
 pub(super) mod operations;
 pub(super) mod privacy;
 mod providers;
+mod repair;
 mod rule_plan;
 mod store;
 mod tools;
@@ -41,6 +42,7 @@ pub struct McpShared {
     store: Arc<store::Store>,
     pending: oauth::Pending,
     reports: active::Reports,
+    repairs: repair::Memory,
     services: active::Reports,
     actions: actions::Queue,
     cancel: CancellationToken,
@@ -60,6 +62,7 @@ pub fn attach(
         store: shared_store(&Path::new(cwd).join(STATE_FILE))?,
         pending: Default::default(),
         reports: Default::default(),
+        repairs: Default::default(),
         services: Default::default(),
         actions: Default::default(),
         cancel: cancel.clone(),
