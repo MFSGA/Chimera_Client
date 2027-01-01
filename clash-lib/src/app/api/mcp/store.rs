@@ -15,6 +15,8 @@ pub const SCOPE_READ: &str = "chimera:read";
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Grant {
+    #[serde(default)]
+    pub services: bool,
     pub client_id: String,
     pub client_name: String,
     pub scope: String,
@@ -307,6 +309,7 @@ mod tests {
         assert!(!path.exists());
         let gid = store
             .insert_grant(Grant {
+                services: false,
                 client_id: "https://example.com/client.json".into(),
                 client_name: "Example".into(),
                 scope: SCOPE_READ.into(),

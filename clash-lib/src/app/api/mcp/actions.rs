@@ -394,7 +394,7 @@ impl Action {
                     ));
                 }
                 let key = parse(node_id)?;
-                let options = access.list(mcp, None).await?;
+                let options = access.list(mcp, None, None).await?;
                 if !options["nodes"]
                     .as_array()
                     .is_some_and(|nodes| nodes.contains(&json!(key)))

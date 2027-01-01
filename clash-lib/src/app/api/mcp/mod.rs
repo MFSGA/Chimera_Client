@@ -295,6 +295,15 @@ mod tests {
         allow_probe: bool,
         operate: bool,
     ) -> String {
+        connect_services(app, request_probe, allow_probe, operate, false).await
+    }
+    pub(super) async fn connect_services(
+        app: &Router,
+        request_probe: bool,
+        allow_probe: bool,
+        operate: bool,
+        services: bool,
+    ) -> String {
         let callback = "http://127.0.0.1:12345/cb";
         let (status, _, data) = send(
             app,
@@ -335,6 +344,11 @@ mod tests {
             .next()
             .unwrap();
         let consent = format!("request_id={id}&action=approve&secret=fixture");
+        let consent = if services {
+            format!("{consent}&services=yes")
+        } else {
+            consent
+        };
         let consent = format!("{consent}&operate=yes");
         let consent = if allow_probe {
             format!("{consent}&probe=yes")
