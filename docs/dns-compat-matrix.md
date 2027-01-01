@@ -25,6 +25,44 @@
 
 # DNS 兼容契约矩阵（S00 / 开发基线）
 
+## 2027-01-02 DNS 解析与 Fake-IP 缓存精简
+
+以 `55d34a28` 为改动前基线，参考 `ref/` 的 `624b4265`。配置键、默认 TTL、`cache.db` 的 YAML 字段和 Controller 接口不变，无需迁移，也没有新增依赖。
+
+### DNS
+
+- [增强解析器](../clash-lib/src/app/dns/resolver/enhanced.rs) 的单地址查询共用 `resolve_one`。先检查 IP 字面量和静态 hosts。静态记录的地址族不匹配时，该地址族返回空。双栈查询返回先拿到的可用地址，两边都失败时保留各自的错误。普通 `resolve_all` 仍会等待已启用的地址族，排序并去重。
+- [系统解析器](../clash-lib/src/app/dns/resolver/system.rs) 共用 IPv6 策略和热重载状态检查。GNU 静态链接使用 Hickory，其他构建使用 Tokio 的系统查询。未发布或已退出的解析器不能返回旧结果。
+
+### Fake-IP
+
+```mermaid
+flowchart TD
+    Q["增强解析器查询单个 A 记录"] --> L{"字面量或 hosts 命中"}
+    L -->|是| H["按地址族返回"]
+    L -->|否| F{"允许分配 Fake-IP"}
+    F -->|否| D["按策略查询上游 DNS"]
+    F -->|是| P["FakeDns.lookup"]
+    P --> C["FakeIpStore 校验映射并续租"]
+    C -->|命中| R["返回 Fake-IP"]
+    C -->|未命中| A["检查满池状态，最多扫描一轮"]
+    A -->|有空位或租约已过期| W["更新双向索引和租约"]
+    W --> R
+    A -->|无可用地址| E["返回分配错误"]
+```
+
+[地址池](../clash-lib/src/app/dns/fakeip/mod.rs) 和测试共用 [FakeIpStore](../clash-lib/src/app/profile/fake_ip.rs)。与参考实现的循环分配不同，Chimera 会保留有效租约及 TUN 预留地址。命中会续租，较短的 TTL 不会缩短已有保护期。满池时按最近到期时间和共享缓存的变更计数决定何时重试。未到期的地址不会分给其他域名。客户端在 TTL 过后继续使用旧地址，仍可能遇到已变更的映射。
+
+### 热重载与持久化
+
+[缓存](../clash-lib/src/app/profile/mod.rs) 在同一进程内跨重载共享映射和租约。候选配置在[重载提交](../clash-lib/src/runtime/lifecycle.rs)时启用写盘设置。单独开启 `profile.store-fake-ip` 也能保存映射和租约，无需额外开启 `profile.store-selected`。启用持久化时只复制正反向一致的映射。写盘周期仍为约 10 秒，异常退出可能丢失最近的更改。
+
+### 验证与回退
+
+- Linux x86_64 下运行 `cargo test --locked -p clash-lib --lib`，并覆盖最小特性、`tun,ring` 组合及 GNU 静态构建。另外运行 `dns_config_tests`、`dns_policy_s01_tests`、`dns_policy_s02_tests`、`dns_legacy_golden_tests` 和 `api_reload_tests`。通过隔离网络命名空间的真实 TUN 验证 UDP/TCP 应答、直连、SOCKS5 分流和网络重置。
+- 两个独立进程验证节点选择和 Fake-IP 的四种开关组合及两种重载场景。离线填满默认 /16 池后，先续租第一个地址，再验证新域名取得已过期的第二个地址。回归用例 `fake_ip_only_flushes_at_startup_and_after_reload` 和 `enabling_persistence_only_copies_consistent_mapping_pairs` 在各自修复前都能复现问题。未验证物理网卡切换或其他操作系统。
+- 回退时可使用 `55d34a28` 的构建，保留原配置和缓存文件。旧版单独开启 Fake-IP 时存在无法定时写盘的问题。切换前应保留原地址池和预留范围，避免仍在使用的映射失效。
+
 ## 2026-11-10 — 网络重置不得隐式启用 DNS 正缓存（P0 回归）
 
 - 固定 Mihomo gitlink `63bd52ec794b7051569b76ede2f6cdbf4c091fda`；本隔离工作树的 `ref-mihomo/` 未检出，无法在本轮直接运行 Go 对照。该用例验证 Chimera 自身的禁用缓存契约，不代表完整 Mihomo 互操作。
