@@ -340,17 +340,19 @@ impl Reader {
                 ErrorData::invalid_request("Reconnect with chimera:read.", None)
             })
     }
-    fn check(&self) -> Result<(), ErrorData> {
-        if self.shared.cancel.is_cancelled()
-            || self.expires <= store::now()
-            || self.shared.store.grant(&self.grant).is_none()
-        {
+    pub(super) fn grant(&self) -> Result<store::Grant, ErrorData> {
+        if self.shared.cancel.is_cancelled() || self.expires <= store::now() {
             return Err(ErrorData::invalid_request(
                 "Observation expired. Reconnect.",
                 None,
             ));
         }
-        Ok(())
+        self.shared.store.grant(&self.grant).ok_or_else(|| {
+            ErrorData::invalid_request("Observation expired. Reconnect.", None)
+        })
+    }
+    fn check(&self) -> Result<(), ErrorData> {
+        self.grant().map(|_| ())
     }
     async fn observe(
         &self,

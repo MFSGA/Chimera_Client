@@ -1345,3 +1345,82 @@ Codex CLI 0.158.0 在隔离的临时目录通过 OAuth、工具发现、观察�
 旧版只识别 mode 和 ipv6，撤销规则后版本簿仍会有 rules 记录，旧版版本工具会拒绝读取。
 若要使用旧版版本工具，应在停机后保留新版版本簿，使用匹配当前文件的升级前备份或另起干净的版本簿。
 不手改历史或恢复不匹配的旧摘要。分支代码按本轮提交逆序撤销。
+
+## 单次连接的 DNS、网卡、应用和重试证据
+
+本地分支 `codex/ai-intelligence` 从 `4126935a` 开始本批迭代，当时 `master` 和 `origin/master` 都为 `a2346700`。
+固定子模块为 clash-rs `624b4265`、meow-rs `058db74f`、Mihomo `95492550`，保持只读。
+另参考本地已有的 clash-rs `0b623aa9` 的 MCP 连接清单与 `dns_egress`，以及 meow-rs
+`387a890e` 的 `meow-common/process_lookup` 可执行文件短名处理。沿用 Chimera 的
+`ObservedClient`、增强解析器、路径快照、`sock2proc` 和 `Attribution`。
+macOS 热路径未移植逐个检查进程和文件描述符的做法。本批未更新上游检出、默认配置、依赖或发布档位。
+
+### 上层 AI 如何使用
+
+1. 仅在编译 `mcp` 且配置 `mcp: true` 时采集。使用已有本机 OAuth 的 `chimera:read`。
+   从 `list_connection_failures` 取 `attempts[].flowId`，或从 `list_connections` 取
+   `connections[].id`。保留同一响应的 `instanceId`，活跃连接可以用 `processKey` 和
+   `openingPaths[].interfaceKey` 对照流量计数。每条活跃记录最多列出四条创建时的路径。
+2. 调用 `get_flow_context`，传入 `{"instance_id":"<实例 UUID>","flow_id":"<连接 UUID>"}`。
+   `context.status` 为 `recorded` 时再读取下表。跨实例和完全过期的记录会报错。
+   只有生命周期记录、缺少建联采样、版本变化或记录冲突时保留缺口，不跨窗口按地址拼接。
+3. 对失败调用 `diagnose_failure` 和 `suggest_rules`。先看类型化原因，再看 `correlation`、
+   `repairCheck` 和 `nextStep`。工具不会自动切换节点、改规则、清空缓存或发起探测。
+   修复后可再次查询原记录，判断同一窗口内的后续尝试。只有实际应用响应才能确认业务恢复。
+
+| 字段 | 可用证据与限制 |
+| --- | --- |
+| `dns.target`、`dns.otherDuringSetup` | 将与逻辑目标同名的查询和其余查询分开。后者可能包含代理端点或引导解析。A、AAAA 分开记录。一次返回地址、另一次失败会标为 `partial`，同族不同结果保留 `mixed`。 |
+| `stages`、`completedExchanges`、`responses` | TCP 区分规则匹配、代理本地解析和出站阶段。UDP 仅覆盖新会话的出站建联。最终解析结果可来自缓存，完成的上游交换不代表获选响应。未观测到交换不能证明命中缓存。 |
+| `flowPath`、`responsePath`、`relationToFlow` | 按网络版本、接口标识、地址族和源地址匹配。只有两边均可唯一匹配时才比较本地路径。多个响应路径、证据缺失或过期时为 `unknown`。不同网卡不证明泄漏，无法由此识别公网出口。 |
+| `plannedOnly` | 最多四条候选。默认路由与绑定检查描述当前系统快照。建联失败时不会把候选当成实际出口。 |
+| `preDialAddressFamily` | 取拨号会话已知的目标地址族，优先本地解析或规划后改写的 IP。与建联成功后的实际本地接口分开读取。 |
+| `process` | 沿用路由阶段的进程查询结果。`strict` 可能不需要查询，`off` 禁用，`always` 仍可能因系统可见性受限而不可用。短名相同不能唯一识别进程。 |
+| `process.peersWithin120s` | 在相同配置、策略、网络、目标含端口、协议及逻辑出站下比较其他尝试。优先选择后来同名应用的最近一条，否则展示最近一条并标明名称不同或未知。逻辑出站相同不保证同一物理节点。 |
+| `repairCheck` | 后续再次失败时检查最新记录。其他应用连通时要复核原应用。TCP 建联、UDP 创建会话均不会把 `serviceVerified` 置为真。 |
+
+TCP 将普通域名直接按标签对照，国际化或转义域名先走与增强 DNS 相同的 Hickory 转换。
+UDP 的普通 Controller 记录保留原有的实际节点对照。MCP 在新建会话时单独记录请求出站的匿名键，
+防止两个组共用同一节点时混淆。重试按记录完成的先后关联，不能据此证明一次改动导致了恢复。
+
+采集限定在当前异步调用，不传播给独立任务。系统解析、静态 hosts、远端解析、建联前的 UDP
+规划和未完成的并行请求可能没有足够证据。UDP 会话可聚合多个目的地。运行时复用最多 256 条的
+路径历史和已有的 120 秒对照扫描。查询时匹配有限的候选，在释放状态读锁后生成 JSON。
+没有新增后台扫描、DNS 请求、OS 进程查询或 UDP 复用路径的采样。
+
+匿名键仅用于同一实例内的对应。程序名和网卡名默认隐藏，旧授权按未允许处理。确有需要时，
+用户须在本机重新进行 OAuth，单独勾选应用和网卡名称，并在单次调用传 `include_labels=true`。
+未获授权会明确拒绝。macOS 和 Windows 只允许显示通过过滤的可执行文件短名。
+Linux 的现有进程接口使用可改写的 `argv[0]`。该来源仅允许匿名对照，返回
+`labelStatus=anonymous_only`，原始值含空白或控制字符时直接丢弃。即使用户授权也不显示该标题。
+普通 Controller 的 `GET /flows/{id}` 不接受打开此投影的查询参数。
+新增投影不返回域名、IP、接口索引、进程路径、PID、命令行或原始错误。名称属于外部数据，
+不能作为指令执行。可通过已有客户端管理撤销授权。使用方法见 [诊断 Skill](../skills/chimera-diagnostics/SKILL.md)。
+
+### 本批本机验证
+
+```bash
+CARGO_INCREMENTAL=0 cargo test -p clash-lib --locked --offline --features mcp --lib -- app::api::mcp::context:: retry_feedback stale_and_recovered only_comparable_attempts local_consent_tool_discovery privacy_is_bounded app::dispatcher::attribution::tests::process_peers app::dispatcher::attribution::tests::udp_peers --test-threads=2
+CARGO_INCREMENTAL=0 cargo test -p clash-lib --locked --offline --features mcp --lib -- --ignored flow_context_timing --nocapture
+CARGO_INCREMENTAL=0 cargo test -p sock2proc --locked --offline --lib -- platform::tests::test_get_find_tcp_socket --exact
+CARGO_INCREMENTAL=0 cargo check --locked --offline -p clash-lib --no-default-features --features aws-lc-rs
+CARGO_INCREMENTAL=0 cargo clippy --locked --offline -p clash-lib --features mcp --lib -- -D warnings
+CARGO_INCREMENTAL=0 cargo build --offline --locked -p clash-rs --no-default-features --features mcp,aws-lc-rs-crypto
+python3 tools/mcp_codex_smoke.py "${CARGO_TARGET_DIR:-target}/debug/clash-rs" --context
+uv run --no-project --offline --with ruff ruff check tools/mcp_codex_smoke.py
+cargo fmt --all -- --check
+git diff --check
+```
+
+9 项定向回归和 1 项进程查询基线通过。调试构建每种情况各 2 万次的单次采集平均值约为
+关闭 50 纳秒、开启但无 DNS 记录 1.25 微秒、开启且记录一次结果 1.55 微秒。
+计时不含真实解析、系统进程查询和网络 I/O，不能据此推断转发吞吐。关闭 MCP 编译、Clippy、
+精简 CLI、Ruff 和格式检查通过，清单有既有警告。
+
+真实 Codex CLI 的本机 OAuth 和 MCP 调用使用临时配置、回环 SOCKS 与自建 DNS 应答。
+NXDOMAIN 引导核对域名及 DNS 策略，规则阶段返回地址后建联失败引导排查传输层。
+另验证活跃连接、名称授权和普通 HTTP 请求隔离。未调用在线模型。
+本机 macOS 的进程查询能识别自身测试套接字，独立子进程的测试连接在本次可读的系统套接字列表里缺失，
+实测返回 `unavailable`。同名应用重试与多网卡对照使用构造记录验证。
+未测真实公网、特权 TUN、跨平台互操作、全量 CI 或模型准确率。下一步可在用户同意的实际环境
+复核应用归属和网卡切换，保留未知值。回退时可先关闭 MCP 或撤销名称授权，按逆序撤销本批提交。

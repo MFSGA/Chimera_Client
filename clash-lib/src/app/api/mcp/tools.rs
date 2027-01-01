@@ -35,6 +35,16 @@ struct Connection {
     instance_id: String,
 }
 
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct FlowQuery {
+    flow_id: String,
+    instance_id: String,
+    /// Only request local app and interface names with explicit user consent.
+    #[serde(default)]
+    include_labels: bool,
+}
+
 type ResultData = Result<CallToolResult, ErrorData>;
 
 pub(super) fn summary(v: &Value, keys: &[&str]) -> Value {
@@ -203,13 +213,32 @@ fn key(value: &str) -> Result<uuid::Uuid, ErrorData> {
 #[tool_router]
 impl ChimeraMcp {
     pub(super) async fn read(&self, path: &str) -> Result<Value, ErrorData> {
+        self.read_with(path, None).await
+    }
+
+    async fn flow_evidence(
+        &self,
+        input: &Connection,
+        labels: bool,
+    ) -> Result<Value, ErrorData> {
+        self.read_with(&input.path()?, Some(super::context::Request { labels }))
+            .await
+    }
+
+    async fn read_with(
+        &self,
+        path: &str,
+        context: Option<super::context::Request>,
+    ) -> Result<Value, ErrorData> {
         let failed = || {
             ErrorData::internal_error(
                 "Diagnostic unavailable or response too large",
                 None,
             )
         };
-        let builder = if path == "/__mcp/incidents" {
+        let builder = if let Some(context) = context {
+            Request::get(path).extension(context)
+        } else if path == "/__mcp/incidents" {
             Request::get("/diagnostics")
                 .extension(crate::app::api::handlers::diagnostics::GroupEvidence)
         } else {
@@ -447,7 +476,7 @@ impl ChimeraMcp {
     }
 
     #[tool(
-        description = "Page through active connection IDs, protocols and byte counters. Live membership can change between pages.",
+        description = "Page active connections, byte counts, anonymous application and opening interface keys. Pass id and instanceId to get_flow_context. UDP associations can include multiple destinations.",
         annotations(read_only_hint = true)
     )]
     async fn list_connections(
@@ -562,14 +591,71 @@ impl ChimeraMcp {
     }
 
     #[tool(
-        description = "Explain a recorded failure with its typed evidence, confidence, later recovery and next diagnostic step. Use IDs from list_connection_failures.",
+        description = "Correlate a recorded flow with its local DNS A/AAAA results, response paths, interface, application and other attempts. Use instance and flow UUIDs. Passive only. Names require separate local consent. Unobserved means unknown.",
+        annotations(read_only_hint = true)
+    )]
+    async fn get_flow_context(
+        &self,
+        Parameters(query): Parameters<FlowQuery>,
+        ctx: RequestContext<RoleServer>,
+    ) -> ResultData {
+        let reader = super::monitor::Reader::require(&ctx)?;
+        let check = || {
+            let grant = reader.grant()?;
+            if query.include_labels && !grant.labels {
+                return Err(ErrorData::invalid_request(
+                    "Local app and interface names require separate consent. Omit include_labels for anonymous evidence.",
+                    None,
+                ));
+            }
+            Ok(())
+        };
+        check()?;
+        let input = Connection {
+            flow_id: query.flow_id,
+            instance_id: query.instance_id,
+        };
+        let flow = self.flow_evidence(&input, query.include_labels).await?;
+        check()?;
+        let mut result = summary(
+            &flow,
+            &[
+                "flowId",
+                "instanceId",
+                "networkVersion",
+                "policyVersion",
+                "configVersion",
+                "decision",
+                "attribution",
+                "context",
+            ],
+        );
+        if flow["lifecycle"].is_object() {
+            result["lifecycle"] = summary(
+                &flow["lifecycle"],
+                &[
+                    "protocol",
+                    "state",
+                    "startedAt",
+                    "closedAt",
+                    "endReason",
+                    "upload",
+                    "download",
+                ],
+            );
+        }
+        Ok(CallToolResult::structured(result))
+    }
+
+    #[tool(
+        description = "Explain a recorded failure with typed evidence, DNS and app counterexamples, recovery and next diagnostic step. Use IDs from list_connection_failures. Use get_flow_context for details.",
         annotations(read_only_hint = true)
     )]
     async fn diagnose_failure(
         &self,
         Parameters(input): Parameters<Connection>,
     ) -> ResultData {
-        let flow = self.read(&input.path()?).await?;
+        let flow = self.flow_evidence(&input, false).await?;
         Ok(CallToolResult::structured(super::insight::diagnosis(&flow)))
     }
 
@@ -788,7 +874,7 @@ impl ChimeraMcp {
         &self,
         Parameters(input): Parameters<Connection>,
     ) -> ResultData {
-        let flow = self.read(&input.path()?).await?;
+        let flow = self.flow_evidence(&input, false).await?;
         Ok(CallToolResult::structured(super::insight::rule_advice(
             &flow,
         )))

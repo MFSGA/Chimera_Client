@@ -53,6 +53,7 @@ struct AuthRequest {
 
 struct AuthCode {
     services: bool,
+    labels: bool,
     client: ClientMeta,
     redirect_uri: String,
     code_challenge: String,
@@ -380,6 +381,7 @@ pub async fn authorize_get(
 #[derive(Deserialize)]
 pub struct ConsentForm {
     services: Option<String>,
+    labels: Option<String>,
     operate: Option<String>,
     probe: Option<String>,
     request_id: String,
@@ -458,6 +460,7 @@ pub async fn authorize_post(
             shared.pending.codes.lock().unwrap().insert(
                 code.clone(),
                 AuthCode {
+                    labels: f.labels.as_deref() == Some("yes"),
                     services: req.probe
                         && f.probe.as_deref() == Some("yes")
                         && f.services.as_deref() == Some("yes"),
@@ -537,6 +540,7 @@ pub async fn token(
             }
             let grant = Grant {
                 services: code.services,
+                labels: code.labels,
                 client_id: code.client.client_id,
                 client_name: code.client.name,
                 scope: code.scope,
@@ -722,6 +726,7 @@ fn consent_page(
          network health and redacted connection summaries</label>",
         escape(rid)
     ));
+    b.push_str(r#"<label><input type="checkbox" name="labels" value="yes"> Allow this client to request local application names and network interface names for individual connections. These names may identify apps or networks. No executable paths or process IDs.</label>"#);
     if probe {
         b.push_str(r#"<label><input type="checkbox" name="probe" value="yes"> Allow repeated active DNS, TCP and TLS checks to www.gstatic.com or www.cloudflare.com, including a direct connection that can reveal your public IP and up to three configured proxies. No node switching.</label><label><input type="checkbox" name="services" value="yes"> With active checks, also allow repeated HTTPS HEAD requests to configured diagnostic services via eligible proxies and chains, including direct requests where configured. These can reveal your IP. No redirects or credentials.</label>"#);
     }

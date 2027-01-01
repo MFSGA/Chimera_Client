@@ -572,7 +572,7 @@ pub(super) async fn create_components_with_cache_store(
     let statistics_manager = StatisticsManager::new();
 
     debug!("initializing dispatcher");
-    let dispatcher = Arc::new(Dispatcher::new_with_process_mode(
+    let dispatcher = Dispatcher::new_with_process_mode(
         outbound_manager,
         router,
         dns_resolver.clone(),
@@ -581,7 +581,14 @@ pub(super) async fn create_components_with_cache_store(
         statistics_manager.clone(),
         tcp_buffer_size,
         proxy_resolve_local,
-    ));
+    );
+    #[cfg(feature = "mcp")]
+    let dispatcher = {
+        let mut dispatcher = dispatcher;
+        dispatcher.capture_dials = config.general.controller.mcp;
+        dispatcher
+    };
+    let dispatcher = Arc::new(dispatcher);
 
     debug!("initializing authenticator");
     let authenticator = Arc::new(auth::PlainAuthenticator::new(config.users));

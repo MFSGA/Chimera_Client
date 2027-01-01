@@ -48,17 +48,101 @@ pub(super) fn next_step(cause: &str) -> &'static str {
     }
 }
 
+// The original typed cause is authoritative. An opening does not verify a
+// service, and another application cannot confirm a repair for this one.
+fn retry_state(flow: &Value) -> &'static str {
+    let evidence = &flow["attribution"];
+    if evidence["current"] != true || evidence["certainty"] == "conflict" {
+        return "inconclusive";
+    }
+    let context = &flow["context"];
+    let later = &context["process"]["peersWithin120s"]["latestComparable"];
+    if later.is_object() {
+        return if later["sameName"] == false {
+            "other_application"
+        } else if later["sameName"] != true {
+            "application_unknown"
+        } else if later["cause"] != "opened" {
+            "retry_failed"
+        } else if context["protocol"] == "Udp" {
+            "association_created"
+        } else {
+            "connection_opened"
+        };
+    }
+    if evidence["related"]["laterOpened"] == true {
+        "later_opening"
+    } else {
+        "no_retry_observed"
+    }
+}
+
+fn context_step(flow: &Value, cause: &str) -> &'static str {
+    let ctx = &flow["context"];
+    let target = &ctx["dns"]["target"]["resolution"];
+    let peers = &ctx["process"]["peersWithin120s"];
+    if matches!(cause, "dnsFailure" | "dnsTimeout" | "noAddress") {
+        if ctx["dns"]["target"]["stages"]["outbound"] == false
+            && target != "unobserved"
+        {
+            return "compare_resolution_stages";
+        }
+        return match target.as_str() {
+            Some("nx_domain") => "verify_target_name_and_dns_policy",
+            Some("no_data") => "check_requested_address_family",
+            Some("refused") => "review_resolver_policy",
+            Some("serv_fail") => "check_resolver_availability",
+            Some("partial" | "addresses" | "mixed") => "compare_resolution_stages",
+            Some("unobserved")
+                if matches!(
+                    ctx["dns"]["otherDuringSetup"]["resolution"].as_str(),
+                    Some(
+                        "nx_domain"
+                            | "no_data"
+                            | "exchange_failed"
+                            | "refused"
+                            | "serv_fail"
+                    )
+                ) =>
+            {
+                "inspect_auxiliary_dns"
+            }
+            _ => next_step(cause),
+        };
+    }
+    if matches!(cause, "directDial" | "dial" | "targetUnreachable") {
+        if peers["otherNameOpened"].as_u64().is_some_and(|n| n > 0)
+            && peers["sameNameOpened"] == 0
+        {
+            return "compare_application_settings";
+        }
+        if target == "addresses" || target == "partial" {
+            return "check_transport_after_resolution";
+        }
+    }
+    next_step(cause)
+}
+
 pub(super) fn diagnosis(flow: &Value) -> Value {
     let evidence = &flow["attribution"];
     let cause = evidence["cause"].as_str().unwrap_or("unknown");
+    let retry = retry_state(flow);
     let step = if evidence["current"] == false {
         "refresh_snapshot"
     } else if evidence["certainty"] == "conflict" || cause == "conflict" {
         "verify_flow_identity"
-    } else if evidence["related"]["laterOpened"] == true {
-        "check_for_recurrence"
     } else {
-        next_step(cause)
+        match retry {
+            "retry_failed" => "inspect_latest_failure",
+            "other_application" | "application_unknown"
+                if evidence["related"]["laterOpened"] == true =>
+            {
+                "verify_same_application"
+            }
+            "connection_opened" | "association_created" => "verify_service_response",
+            "later_opening" => "check_for_recurrence",
+            _ => context_step(flow, cause),
+        }
     };
     let mut result = summary(
         flow,
@@ -82,6 +166,24 @@ pub(super) fn diagnosis(flow: &Value) -> Value {
             "recordedAtMs",
         ],
     );
+    if let Some(ctx) = flow.get("context") {
+        let mut facts = summary(
+            ctx,
+            &[
+                "status",
+                "protocol",
+                "inbound",
+                "currentPhase",
+                "process",
+                "flowPath",
+            ],
+        );
+        if let Some(dns) = ctx.get("dns") {
+            facts["dns"] = dns.clone();
+        }
+        result["correlation"] = facts;
+        result["repairCheck"] = json!({"status":retry,"serviceVerified":false});
+    }
     result["nextStep"] = json!(step);
     result
 }
@@ -351,25 +453,34 @@ pub(super) fn rule_advice(flow: &Value) -> Value {
     let evidence = &flow["attribution"];
     let same = evidence["related"]["sameCause"].as_u64().unwrap_or(0);
     let cause = evidence["cause"].as_str().unwrap_or("unknown");
-    let action =
-        if evidence["current"] != true || evidence["certainty"] == "conflict" {
-            "refresh_evidence"
-        } else if evidence["related"]["laterOpened"] == true {
-            "observe_recovery"
-        } else if matches!(cause, "rejected" | "proxyPolicy") {
-            "review_intentional_policy"
-        } else if cause == "outboundMissing" {
-            "repair_missing_rule_target"
-        } else if same >= 2
-            && matches!(
-                cause,
-                "directDial" | "proxyEndpoint" | "proxyServer" | "targetUnreachable"
-            )
-        {
-            "compare_exact_destination_before_changing_rule"
-        } else {
-            "keep_current_rules"
-        };
+    let action = if evidence["current"] != true
+        || evidence["certainty"] == "conflict"
+    {
+        "refresh_evidence"
+    } else if retry_state(flow) == "retry_failed" {
+        "inspect_latest_failure"
+    } else if evidence["related"]["laterOpened"] == true {
+        match retry_state(flow) {
+            "other_application" | "application_unknown" => "verify_same_application",
+            "connection_opened" | "association_created" => "verify_service_response",
+            _ => "observe_recovery",
+        }
+    } else if matches!(cause, "rejected" | "proxyPolicy") {
+        "review_intentional_policy"
+    } else if cause == "outboundMissing" {
+        "repair_missing_rule_target"
+    } else if context_step(flow, cause) == "compare_application_settings" {
+        "compare_application_settings"
+    } else if same >= 2
+        && matches!(
+            cause,
+            "directDial" | "proxyEndpoint" | "proxyServer" | "targetUnreachable"
+        )
+    {
+        "compare_exact_destination_before_changing_rule"
+    } else {
+        "keep_current_rules"
+    };
     json!({"flowId":flow["flowId"],"cause":cause,"sameCause":same,"advice":action,"applied":false})
 }
 
@@ -434,6 +545,28 @@ mod tests {
             assert_eq!(result["route"]["hops"].as_array().unwrap().len(), count);
             assert!(result.get("rule").is_none());
         }
+    }
+
+    #[test]
+    fn retry_feedback_requires_the_same_application_and_service_verification() {
+        let mut flow = json!({"attribution":{"cause":"directDial","current":true,
+            "related":{"sameCause":2,"laterOpened":true}},"context":{"protocol":"Tcp",
+                "process":{"peersWithin120s":{"latestComparable":{"sameName":false,"cause":"opened"}}}}});
+        assert_eq!(diagnosis(&flow)["nextStep"], "verify_same_application");
+        assert_eq!(rule_advice(&flow)["advice"], "verify_same_application");
+        flow["context"]["process"]["peersWithin120s"]["latestComparable"]["sameName"] =
+            json!(true);
+        assert_eq!(diagnosis(&flow)["nextStep"], "verify_service_response");
+        flow["context"]["protocol"] = json!("Udp");
+        assert_eq!(
+            diagnosis(&flow)["repairCheck"]["status"],
+            "association_created"
+        );
+        flow["context"]["process"]["peersWithin120s"]["latestComparable"]["cause"] =
+            json!("dnsFailure");
+        assert_eq!(diagnosis(&flow)["nextStep"], "inspect_latest_failure");
+        flow["attribution"]["current"] = json!(false);
+        assert_eq!(diagnosis(&flow)["repairCheck"]["status"], "inconclusive");
     }
 
     #[test]

@@ -172,6 +172,95 @@ struct Related {
     attempts: usize,
     same_cause: usize,
     later_opened: bool,
+    #[cfg(feature = "mcp")]
+    #[serde(skip)]
+    peers: Option<ProcessPeers>,
+}
+
+/// Same logical destination, protocol, outbound and versions within 120 s.
+/// Compare executable basenames only. They do not identify unique processes.
+#[cfg(feature = "mcp")]
+#[derive(Debug, Default, Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ProcessPeers {
+    same_name_opened: usize,
+    same_name_failed: usize,
+    other_name_opened: usize,
+    other_name_failed: usize,
+    unknown_name: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    latest_comparable: Option<LaterAttempt>,
+}
+
+#[cfg(feature = "mcp")]
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LaterAttempt {
+    flow_id: uuid::Uuid,
+    cause: Cause,
+    same_name: Option<bool>,
+}
+
+#[cfg(feature = "mcp")]
+impl ProcessPeers {
+    fn observe(
+        &mut self,
+        name: Option<&str>,
+        entry: &StoredPathDecision,
+        later: bool,
+    ) {
+        let other = entry.context.as_deref().and_then(|f| f.process.as_deref());
+        let same = name.zip(other).map(|(a, b)| a == b);
+        let opened = entry.decision.outcome == PathExecutionOutcome::Connected;
+        match (same, opened) {
+            (Some(true), true) => self.same_name_opened += 1,
+            (Some(true), false) => self.same_name_failed += 1,
+            (Some(false), true) => self.other_name_opened += 1,
+            (Some(false), false) => self.other_name_failed += 1,
+            (None, _) => self.unknown_name += 1,
+        }
+        // Newest first. Prefer the most recent same-name attempt. An earlier
+        // opening followed by a fresh failure must not imply recovery.
+        if later
+            && self.latest_comparable.is_none_or(|prior| {
+                same == Some(true) && prior.same_name != Some(true)
+            })
+        {
+            self.latest_comparable = Some(LaterAttempt {
+                flow_id: entry.decision.flow_id,
+                cause: entry.cause(),
+                same_name: same,
+            });
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Comparison {
+    Recorded,
+    #[cfg(feature = "mcp")]
+    Logical,
+}
+
+impl Comparison {
+    fn same_outbound(
+        self,
+        selected: &StoredPathDecision,
+        other: &StoredPathDecision,
+    ) -> bool {
+        // Preserve the Controller's existing per-node UDP comparisons. MCP
+        // instead follows the original group, including after a node change.
+        #[cfg(feature = "mcp")]
+        if matches!(self, Self::Logical)
+            && selected.evidence.is_some_and(|e| e.network == Network::Udp)
+        {
+            let group = |entry: &StoredPathDecision| {
+                entry.context.as_ref().and_then(|c| c.udp_group)
+            };
+            return group(selected).is_some_and(|g| Some(g) == group(other));
+        }
+        selected.decision.route.outbound == other.decision.route.outbound
+    }
 }
 
 impl Related {
@@ -179,6 +268,7 @@ impl Related {
         status: &RuntimeStatus,
         versions: DecisionVersions,
         selected: &StoredPathDecision,
+        comparison: Comparison,
     ) -> Option<Self> {
         let d = &selected.decision;
         if !selected.current(versions)
@@ -193,6 +283,8 @@ impl Related {
             attempts: 0,
             same_cause: 0,
             later_opened: false,
+            #[cfg(feature = "mcp")]
+            peers: None,
         };
         let mut newer = true;
         for entry in status.recent_path_decisions() {
@@ -206,7 +298,7 @@ impl Related {
             ) || entry.evidence.is_none_or(|e| e.network != evidence.network)
                 || !entry.current(versions)
                 || other.destination != d.destination
-                || other.route.outbound != d.route.outbound
+                || !comparison.same_outbound(selected, entry)
                 || entry
                     .stored_at
                     .max(selected.stored_at)
@@ -214,6 +306,17 @@ impl Related {
                     > std::time::Duration::from_secs(120)
             {
                 continue;
+            }
+            #[cfg(feature = "mcp")]
+            if matches!(comparison, Comparison::Logical)
+                && other.flow_id != d.flow_id
+                && let Some(c) = selected.context.as_deref()
+            {
+                summary.peers.get_or_insert_default().observe(
+                    c.process.as_deref(),
+                    entry,
+                    newer,
+                );
             }
             summary.attempts += 1;
             if other.outcome == PathExecutionOutcome::Connected {
@@ -239,11 +342,21 @@ pub(crate) struct Attribution {
 }
 
 impl Attribution {
+    #[cfg(feature = "mcp")]
+    pub(crate) fn peers(&self) -> Option<ProcessPeers> {
+        self.related.as_ref()?.peers
+    }
+    #[cfg(feature = "mcp")]
+    pub(crate) fn conflict(&self) -> bool {
+        self.cause == Cause::Conflict
+    }
+
     pub(crate) fn describe(
         status: &RuntimeStatus,
         versions: DecisionVersions,
         attempt: Option<&StoredPathDecision>,
         flow: Option<&FlowLifecycle>,
+        comparison: Comparison,
     ) -> Self {
         let cause = match (attempt.map(|e| e.decision.outcome), flow) {
             (
@@ -288,7 +401,7 @@ impl Attribution {
             current: attempt.map(|e| e.current(versions)),
             related: attempt
                 .filter(|_| flow.is_none())
-                .and_then(|e| Related::for_attempt(status, versions, e)),
+                .and_then(|e| Related::for_attempt(status, versions, e, comparison)),
         }
     }
 }
@@ -398,6 +511,142 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "mcp")]
+    #[tokio::test]
+    async fn udp_peers_follow_the_requested_group_while_http_keeps_the_effective_node()
+     {
+        use crate::{
+            Session, app::flow::evidence::AttemptContext,
+            config::def::FindProcessMode,
+        };
+        let mut status = RuntimeStatus::default();
+        let versions = status.decision_versions();
+        let session = Session {
+            network: Network::Udp,
+            ..Default::default()
+        };
+        for (group, node, opened) in [
+            ("group-one", "node-a", false),
+            ("group-two", "node-a", true),
+            ("group-one", "node-b", false),
+        ] {
+            let mut d = failed(&status);
+            d.route.outbound = node.into();
+            if opened {
+                d.outcome = PathExecutionOutcome::Connected;
+            }
+            let e = AttemptEvidence {
+                started: versions.into(),
+                network: Network::Udp,
+                failure: (!opened).then_some(Cause::DirectDial),
+                smart: None,
+            };
+            let context = AttemptContext::start_udp(
+                true,
+                &session,
+                FindProcessMode::Off,
+                group,
+            );
+            assert!(status.record_dial(d, Some(e), context));
+        }
+        let selected = status.recent_path_decisions().last();
+        let sample = |comparison| {
+            Attribution::describe(&status, versions, selected, None, comparison)
+                .related
+                .unwrap()
+        };
+        let http = sample(Comparison::Recorded);
+        assert!(http.later_opened);
+        let mcp = sample(Comparison::Logical);
+        assert!(!mcp.later_opened);
+        assert_eq!((mcp.attempts, mcp.same_cause), (2, 2));
+    }
+
+    #[cfg(feature = "mcp")]
+    #[tokio::test(start_paused = true)]
+    async fn process_peers_use_latest_same_application_within_the_existing_window() {
+        use crate::{
+            Session, app::flow::evidence::AttemptContext,
+            config::def::FindProcessMode,
+        };
+        let mut status = RuntimeStatus::default();
+        let versions = status.decision_versions();
+        let mut flows = Vec::new();
+        for (name, opened) in [
+            ("Browser", false),
+            ("Browser", true),
+            ("Browser", false),
+            ("Other", true),
+        ] {
+            let session = Session {
+                process_name: Some(name.into()),
+                ..Default::default()
+            };
+            let (_, context) = AttemptContext::capture(
+                true,
+                &session,
+                FindProcessMode::Always,
+                true,
+                async {},
+            )
+            .await;
+            let mut d = failed(&status);
+            if opened {
+                d.outcome = PathExecutionOutcome::Connected;
+            }
+            flows.push(d.flow_id);
+            let e = AttemptEvidence {
+                started: versions.into(),
+                network: Network::Tcp,
+                failure: (!opened).then_some(Cause::DirectDial),
+                smart: None,
+            };
+            assert!(status.record_dial(d, Some(e), context));
+        }
+        let first = status.recent_path_decisions().last();
+        let attribution = Attribution::describe(
+            &status,
+            versions,
+            first,
+            None,
+            Comparison::Logical,
+        );
+        let peers = attribution.peers().unwrap();
+        assert_eq!(peers.other_name_opened, 1);
+        assert_eq!(peers.same_name_failed, 1);
+        assert_eq!(peers.latest_comparable.unwrap().flow_id, flows[2]);
+        assert!(
+            !serde_json::to_string(&attribution)
+                .unwrap()
+                .contains("peers")
+        );
+        tokio::time::advance(Duration::from_secs(121)).await;
+        let new = failed(&status);
+        assert!(status.record_attempt(
+            new,
+            Some(AttemptEvidence {
+                started: versions.into(),
+                network: Network::Tcp,
+                failure: Some(Cause::DirectDial),
+                smart: None
+            })
+        ));
+        let first = status.recent_path_decisions().last();
+        assert_eq!(
+            Attribution::describe(
+                &status,
+                versions,
+                first,
+                None,
+                Comparison::Logical
+            )
+            .peers()
+            .unwrap()
+            .unknown_name,
+            0
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn only_comparable_attempts_contribute_and_recovery_is_ordered() {
         let mut status = RuntimeStatus::default();
@@ -424,6 +673,7 @@ mod tests {
                 status.decision_versions(),
                 Some(entry),
                 None,
+                Comparison::Recorded,
             );
             assert!(!serde_json::to_string(&result).unwrap().contains("private"));
             result.related.unwrap()
@@ -497,6 +747,7 @@ mod tests {
             status.decision_versions(),
             attempt,
             None,
+            Comparison::Recorded,
         );
         assert_eq!(result.cause, Cause::Opened);
         assert_eq!(result.current, Some(false));
@@ -521,6 +772,7 @@ mod tests {
             status.decision_versions(),
             Some(first),
             None,
+            Comparison::Recorded,
         );
         assert_eq!(result.cause, Cause::DecisionChanged);
         assert_eq!(result.current, Some(false));

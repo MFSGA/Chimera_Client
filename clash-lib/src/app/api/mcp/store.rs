@@ -17,6 +17,8 @@ pub const SCOPE_READ: &str = "chimera:read";
 pub struct Grant {
     #[serde(default)]
     pub services: bool,
+    #[serde(default)]
+    pub labels: bool,
     pub client_id: String,
     pub client_name: String,
     pub scope: String,
@@ -310,6 +312,7 @@ mod tests {
         let gid = store
             .insert_grant(Grant {
                 services: false,
+                labels: false,
                 client_id: "https://example.com/client.json".into(),
                 client_name: "Example".into(),
                 scope: SCOPE_READ.into(),

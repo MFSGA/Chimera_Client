@@ -501,6 +501,7 @@ impl Runner for ApiRunner {
                 outbound_manager.clone(),
                 router.clone(),
                 statistics_manager.clone(),
+                instance_id,
             );
             #[cfg(feature = "mcp")]
             let rule_revision = router.rule_revision;
