@@ -10,6 +10,7 @@ mod oauth;
 pub(super) mod operations;
 pub(super) mod privacy;
 mod providers;
+mod rule_plan;
 mod store;
 mod tools;
 pub(super) mod versions;

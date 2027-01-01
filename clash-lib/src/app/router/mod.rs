@@ -97,6 +97,8 @@ impl RuleMatcher for InterfaceRule {
 }
 
 pub struct Router {
+    #[cfg(feature = "mcp")]
+    pub(crate) rule_revision: u64,
     execution: execution::RuleExecution,
     udp_prefix: udp::StaticPrefix,
     rule_providers: HashMap<String, ThreadSafeRuleProvider>,
@@ -296,6 +298,8 @@ impl Router {
         )
         .await?;
 
+        #[cfg(feature = "mcp")]
+        let rule_revision = RuleType::revision(&rules);
         let udp_prefix = udp::StaticPrefix::compile(&rules);
         let compiled = compiled::CompiledRuleSet::compile(&rules);
         let rules = rules
@@ -311,6 +315,8 @@ impl Router {
             .collect::<Result<Vec<_>, _>>()?;
 
         Ok(Self {
+            #[cfg(feature = "mcp")]
+            rule_revision,
             udp_prefix,
             execution: execution::RuleExecution::from_compiled(
                 rules,
