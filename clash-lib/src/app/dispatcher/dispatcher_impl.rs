@@ -4393,7 +4393,8 @@ mod tests {
             ),
             crate::app::outbound::manager::OutboundContext {
                 cwd: temp.path().to_string_lossy().to_string(),
-                ..Default::default()
+                #[cfg(feature = "plugin")]
+                plugins: Default::default(),
             },
             None,
             registry,
