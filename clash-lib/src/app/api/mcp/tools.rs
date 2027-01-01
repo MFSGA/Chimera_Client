@@ -155,7 +155,17 @@ impl Connection {
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
+struct ServiceInput {
+    /// Configured ID from list_probe_options. Never supply a URL.
+    service_id: String,
+    /// Optional chain, with current front and at most one alternative.
+    chain_id: Option<String>,
+    node_ids: Vec<String>,
+}
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct ProbeOptions {
+    chain_id: Option<String>,
     group_id: Option<String>,
 }
 
@@ -570,7 +580,36 @@ impl ChimeraMcp {
     }
 
     #[tool(
-        description = "List eligible diagnostic node and manual group IDs. Repeat with group_id for its members. Requires chimera:probe. No network check yet.",
+        description = "Check a configured service over one to three nodes or up to two chain fronts. Requires explicit service consent. HEAD only, no login, no switching. Compare HTTP results separately from TLS.",
+        annotations(read_only_hint = false, destructive_hint = false)
+    )]
+    async fn check_service(
+        &self,
+        Parameters(input): Parameters<ServiceInput>,
+        ctx: RequestContext<RoleServer>,
+    ) -> ResultData {
+        let access = Access::require(&ctx)?;
+        if !(1..=3).contains(&input.node_ids.len()) {
+            return Err(ErrorData::invalid_params("Select 1 to 3 nodes", None));
+        }
+        let keys = input
+            .node_ids
+            .iter()
+            .map(|s| key(s))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(CallToolResult::structured(
+            access
+                .service(
+                    self,
+                    &input.service_id,
+                    input.chain_id.as_deref().map(key).transpose()?,
+                    &keys,
+                )
+                .await?,
+        ))
+    }
+    #[tool(
+        description = "List eligible nodes, groups, services and chains. Repeat with group_id or chain_id to see members. For chains the first node is the current front. Requires chimera:probe. No network check yet.",
         annotations(read_only_hint = true)
     )]
     async fn list_probe_options(
@@ -581,7 +620,11 @@ impl ChimeraMcp {
         let access = Access::require(&ctx)?;
         Ok(CallToolResult::structured(
             access
-                .list(self, input.group_id.as_deref().map(key).transpose()?)
+                .list(
+                    self,
+                    input.group_id.as_deref().map(key).transpose()?,
+                    input.chain_id.as_deref().map(key).transpose()?,
+                )
                 .await?,
         ))
     }

@@ -52,6 +52,7 @@ struct AuthRequest {
 }
 
 struct AuthCode {
+    services: bool,
     client: ClientMeta,
     redirect_uri: String,
     code_challenge: String,
@@ -374,6 +375,7 @@ pub async fn authorize_get(
 
 #[derive(Deserialize)]
 pub struct ConsentForm {
+    services: Option<String>,
     operate: Option<String>,
     probe: Option<String>,
     request_id: String,
@@ -452,6 +454,9 @@ pub async fn authorize_post(
             shared.pending.codes.lock().unwrap().insert(
                 code.clone(),
                 AuthCode {
+                    services: req.probe
+                        && f.probe.as_deref() == Some("yes")
+                        && f.services.as_deref() == Some("yes"),
                     client: req.client,
                     redirect_uri: req.redirect_uri.clone(),
                     code_challenge: req.code_challenge,
@@ -527,6 +532,7 @@ pub async fn token(
                 return token_error("invalid_grant");
             }
             let grant = Grant {
+                services: code.services,
                 client_id: code.client.client_id,
                 client_name: code.client.name,
                 scope: code.scope,
@@ -713,7 +719,7 @@ fn consent_page(
         escape(rid)
     ));
     if probe {
-        b.push_str(r#"<label><input type="checkbox" name="probe" value="yes"> Allow repeated active DNS, TCP and TLS checks to www.gstatic.com or www.cloudflare.com, including a direct connection that can reveal your public IP and up to three configured proxies. No node switching.</label>"#);
+        b.push_str(r#"<label><input type="checkbox" name="probe" value="yes"> Allow repeated active DNS, TCP and TLS checks to www.gstatic.com or www.cloudflare.com, including a direct connection that can reveal your public IP and up to three configured proxies. No node switching.</label><label><input type="checkbox" name="services" value="yes"> With active checks, also allow repeated HTTPS HEAD requests to configured diagnostic services via eligible proxies and chains, including direct requests where configured. These can reveal your IP. No redirects or credentials.</label>"#);
     }
     if operate {
         b.push_str(r#"<label><input type="checkbox" name="operate" value="yes"> Allow action proposals. Changes, DNS queries, and public exit comparisons require separate local confirmation for each operation.</label>"#);
