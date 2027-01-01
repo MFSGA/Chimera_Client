@@ -3,6 +3,7 @@
 mod actions;
 mod active;
 mod insight;
+pub(crate) mod intelligence;
 pub(super) mod inventory;
 pub(super) mod logs;
 mod oauth;

@@ -27,6 +27,8 @@ pub struct Grant {
 
 #[derive(Serialize, Deserialize, Default, Clone)]
 struct State {
+    #[serde(default)]
+    history: Vec<Event>,
     key: String,
     #[serde(default)]
     grants: HashMap<String, Grant>,
@@ -72,7 +74,62 @@ pub enum Rotation {
     Rejected,
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, Debug)]
+#[serde(rename_all = "camelCase")]
+pub(super) enum EventKind {
+    Switch,
+    Repair,
+    Mode,
+    Config,
+    Reload,
+    Restore,
+    Provider,
+    Dns,
+    Close,
+    Probe,
+    Service,
+    Chain,
+}
+#[derive(Serialize, Deserialize, Clone, Copy)]
+pub(super) struct Event {
+    at: i64,
+    kind: EventKind,
+    verified: Option<bool>,
+}
 impl Store {
+    pub(super) fn events(&self) -> Vec<Event> {
+        self.state
+            .lock()
+            .unwrap()
+            .history
+            .iter()
+            .rev()
+            .take(64)
+            .copied()
+            .collect()
+    }
+    pub(super) async fn record(
+        self: &std::sync::Arc<Self>,
+        kind: EventKind,
+        verified: Option<bool>,
+    ) {
+        let store = self.clone();
+        let saved = tokio::task::spawn_blocking(move || {
+            store.update(|s| {
+                s.history.push(Event {
+                    at: now(),
+                    kind,
+                    verified,
+                });
+                let excess = s.history.len().saturating_sub(64);
+                s.history.drain(..excess);
+            })
+        })
+        .await;
+        if !matches!(saved, Ok(Ok(()))) {
+            warn!("Could not persist diagnostic event");
+        }
+    }
     /// A missing file starts empty and is written on the first grant; an
     /// unreadable one is never replaced.
     pub fn load(path: &Path) -> std::io::Result<Self> {
@@ -83,6 +140,7 @@ impl Store {
                 .map_err(|e| invalid(format!("{}: {e}", path.display())))?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => State {
                 key: random_token(32),
+                history: Vec::new(),
                 grants: HashMap::new(),
             },
             Err(e) => return Err(e),
@@ -276,6 +334,18 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn event_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.yaml");
+        let s = std::sync::Arc::new(Store::load(&path).unwrap());
+        s.record(EventKind::Switch, Some(true)).await;
+        drop(s);
+        assert!(matches!(
+            Store::load(&path).unwrap().events()[0].kind,
+            EventKind::Switch
+        ));
+    }
     #[test]
     fn invalid_state_is_not_replaced() {
         let dir = tempfile::tempdir().unwrap();

@@ -197,9 +197,13 @@ impl ChimeraMcp {
                 None,
             )
         };
-        let request = Request::get(path)
-            .body(Body::empty())
-            .map_err(|_| failed())?;
+        let builder = if path == "/__mcp/incidents" {
+            Request::get("/diagnostics")
+                .extension(crate::app::api::handlers::diagnostics::GroupEvidence)
+        } else {
+            Request::get(path)
+        };
+        let request = builder.body(Body::empty()).map_err(|_| failed())?;
         let response = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             self.api.clone().oneshot(request),
@@ -240,12 +244,13 @@ impl ChimeraMcp {
     }
 
     #[tool(
-        description = "Inspect passive network health and recent failures without sending probes.",
+        description = "Read passive network health, ranked recent failure clusters and bounded operation history. Confidence describes evidence for the observed stage, never proof of root cause.",
         annotations(read_only_hint = true)
     )]
-    async fn diagnose_network(&self) -> ResultData {
-        Ok(CallToolResult::structured(summary(
-            &self.read("/diagnostics").await?,
+    async fn diagnose_network(&self, ctx: RequestContext<RoleServer>) -> ResultData {
+        let state = self.read("/__mcp/incidents").await?;
+        let mut report = summary(
+            &state,
             &[
                 "instanceId",
                 "capturedAtMs",
@@ -253,8 +258,25 @@ impl ChimeraMcp {
                 "dnsStatus",
                 "tunStatus",
                 "attempts",
+                "clusters",
+                "configVersion",
+                "policyVersion",
+                "networkVersion",
             ],
-        )))
+        );
+        if let Some(rows) = report["clusters"].as_array_mut() {
+            for row in rows {
+                row["rankedCauses"] = super::intelligence::rank(row);
+            }
+        }
+        if let Some(store) = ctx
+            .extensions
+            .get::<http::request::Parts>()
+            .and_then(|p| p.extensions.get::<std::sync::Arc<super::store::Store>>())
+        {
+            report["operationHistory"] = json!(store.events());
+        }
+        Ok(CallToolResult::structured(report))
     }
 
     #[tool(
