@@ -51,11 +51,14 @@ flowchart TD
     A -->|无可用地址| E["返回分配错误"]
 ```
 
-[地址池](../clash-lib/src/app/dns/fakeip/mod.rs) 和测试共用 [FakeIpStore](../clash-lib/src/app/profile/fake_ip.rs)。与参考实现的循环分配不同，Chimera 会保留有效租约及 TUN 预留地址。命中会续租，较短的 TTL 不会缩短已有保护期。满池时按最近到期时间和共享缓存的变更计数决定何时重试。未到期的地址不会分给其他域名。客户端在 TTL 过后继续使用旧地址，仍可能遇到已变更的映射。
+[地址池](../clash-lib/src/app/dns/fakeip/mod.rs) 和测试共用 [FakeIpStore](../clash-lib/src/app/profile/fake_ip.rs)。与参考实现的循环分配不同，Chimera 会保留有效租约及 TUN 预留地址。命中会续租，较短的 TTL 不会缩短已有保护期。满池时按最近到期时间和共享缓存的变更计数决定何时重试。对于启动时加载或本进程签发的租约，地址在到期前不会分给其他域名。客户端在 TTL 过后继续使用旧地址，仍可能遇到已变更的映射。
 
 ### 热重载与持久化
 
-[缓存](../clash-lib/src/app/profile/mod.rs) 在同一进程内跨重载共享映射和租约。候选配置在[重载提交](../clash-lib/src/runtime/lifecycle.rs)时启用写盘设置。单独开启 `profile.store-fake-ip` 也能保存映射和租约，无需额外开启 `profile.store-selected`。启用持久化时只复制正反向一致的映射。写盘周期仍为约 10 秒，异常退出可能丢失最近的更改。
+[缓存](../clash-lib/src/app/profile/mod.rs) 在同一进程内跨重载共享映射和租约。候选配置在[重载提交](../clash-lib/src/runtime/lifecycle.rs)时启用写盘设置。单独开启 `profile.store-fake-ip` 也能保存映射和租约，无需额外开启 `profile.store-selected`。启用持久化时只复制正反向一致的映射。
+
+- 如果需要沿用磁盘上的旧租约，请在启动前开启 `profile.store-fake-ip`。启动时关闭、再通过热重载开启，运行时不会补载已忽略的旧租约，旧地址可能被重新分配。
+- 缓存约每 10 秒写盘一次，退出时没有强制写盘。即使正常退出，也可能丢失上次写盘后的更改。
 
 ### 验证与回退
 
